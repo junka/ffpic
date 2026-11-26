@@ -18,6 +18,13 @@
 
 #include "hevc_internal.h"
 
+#ifdef __AVX2__
+void idct_dct2_4x4_hevc_avx2(const int32_t *in, int32_t *out, int bdShift);
+void idct_dct2_8x8_hevc_avx2(const int32_t *in, int32_t *out, int bdShift);
+void hevc_dequant_avx2_plain(const int16_t *coeffs, int stride,
+                             int32_t *out, int nTbS, int C, int bdShift);
+#endif
+
 /* Defined by hevc.c via VLOG_REGISTER(hevc, DEBUG). */
 extern int vlog_hevc;
 
@@ -55,11 +62,22 @@ static void scale_transform_coefficients(struct sps *sps, struct cu *cu,
     int mid = (hevc_get_CuPredMode(sps, p, xTbY, yTbY) == MODE_INTRA) ? cIdx : cIdx - 3;
     if (sps->scaling_list_enabled_flag == 0 ||
         (transform_skip_flag == 1 && nTbS > 4)) {
+        const int C = m * levelScale[qP % 6] * (1 << (qP / 6));
+#ifdef __AVX2__
+        if (__builtin_cpu_supports("avx2")) {
+            /* coeffs is [cIdx][x][y]; a block coefficient (x, y) sits at
+             * coeffs[(xTbY + x - xT0)*64 + (yTbY + y - yT0)]. */
+            hevc_dequant_avx2_plain(
+                &tt->TransCoeffLevel[cIdx][xTbY - tt->xT0][yTbY - tt->yT0],
+                64, d, nTbS, C, bdShift);
+            return;
+        }
+#endif
         for (int y = 0; y < nTbS; y++) {
             for (int x = 0; x < nTbS; x++) {
                 // scaled transform coefficient (no clip per HEVC 8.6.3)
                 int64_t scaled = (int64_t)tt->TransCoeffLevel[cIdx][xTbY + x - tt->xT0][yTbY + y - tt->yT0]
-                                 * m * levelScale[qP % 6] * (1 << (qP / 6));
+                                 * C;
                 d[x + y * nTbS] = (int32_t)((scaled + (1 << (bdShift - 1))) >> bdShift);
             }
         }
@@ -171,6 +189,19 @@ static int transform_scaled_coeffients(struct sps *sps, struct picture *p,
         return 0;
     }
     VDBG(hevc, "trType %d, nTbS %d", trType, nTbS);
+
+#ifdef __AVX2__
+    if (__builtin_cpu_supports("avx2")) {
+        if (nTbS == 4) {
+            idct_dct2_4x4_hevc_avx2(d, r, bdShift);
+            return 0;
+        }
+        if (nTbS == 8) {
+            idct_dct2_8x8_hevc_avx2(d, r, bdShift);
+            return 0;
+        }
+    }
+#endif
     // Each (vertical) column of scaled transform coefficients s d[x][y]  is
     // transformed by invoking the one-dimensional transformation process
     int32_t tmp[32];

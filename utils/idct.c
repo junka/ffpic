@@ -4,6 +4,10 @@
 #include "utils.h"
 #include "idct.h"
 
+#ifdef __AVX2__
+extern void idct_4x4_hevc_avx2(const int32_t *in, int32_t *out, int bitdepth, bool epp);
+#endif
+
 #if 1
 // got from hevc spec 8.6.4.2
 static void
@@ -36,6 +40,12 @@ idct_1d_4_16bit(const int32_t *in, int32_t out[4], int bdShift)
 // hevc spec 8.6.4.1
 void idct_4x4_hevc(const int32_t *in, int32_t *out, int bitdepth, bool epp)
 {
+#ifdef __AVX2__
+    if (__builtin_cpu_supports("avx2")) {
+        idct_4x4_hevc_avx2(in, out, bitdepth, epp);
+        return;
+    }
+#endif
     int bdShift = MAX(20 - bitdepth, (epp ? 11 : 0));
     int32_t tmp[4];
     int32_t e[4][4];

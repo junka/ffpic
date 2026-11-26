@@ -7,6 +7,15 @@
 #include "colorspace.h"
 #include "vlog.h"
 
+#ifdef __AVX2__
+void cs_yuv_to_bgra_avx2(uint8_t *dst, int pitch, int width, int height,
+                         int wide, const int16_t *Yp, const int16_t *Up,
+                         const int16_t *Vp, int y_stride, int uv_stride,
+                         int ss_x, int ss_y, int dc, float y_scale,
+                         float y_offset, float rv, float bu, float gu,
+                         float gv);
+#endif
+
 VLOG_REGISTER(clr, DEBUG)
 
 const float v2r_8bit[] = {
@@ -803,6 +812,16 @@ cs_yuv_to_bgra(uint8_t *dst, int pitch, int width, int height, int wide,
     float gu = 2.0f * kb * (1.0f - kb) / (1.0f - kr - kb) * c_scale;
     float gv = 2.0f * kr * (1.0f - kr) / (1.0f - kr - kb) * c_scale;
     int dc = 1 << (bdc - 1);
+
+#ifdef __AVX2__
+    if (__builtin_cpu_supports("avx2")) {
+        cs_yuv_to_bgra_avx2(dst, pitch, width, height, wide,
+                            in->y, in->u, in->v, in->y_stride, in->uv_stride,
+                            in->ss_x, in->ss_y, dc, y_scale, y_offset,
+                            rv, bu, gu, gv);
+        return;
+    }
+#endif
 
     for (int y = 0; y < height; y++) {
         const int16_t *Y = in->y + (size_t)y * in->y_stride;

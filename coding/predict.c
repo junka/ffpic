@@ -5,6 +5,14 @@
 #include "predict.h"
 #include "utils.h"
 
+#ifdef __AVX2__
+extern void hevc_intra_planar_avx2(uint16_t *dst, uint16_t *left, uint16_t *top,
+                                   int nTbS, int stride);
+extern void hevc_intra_DC_avx2(uint16_t *dst, uint16_t *left, uint16_t *top,
+                               int nTbS, int stride, int cIdx,
+                               int intra_boundary_filtering_disabled_flag);
+#endif
+
 #define DST(y, x) dst[x + y*stride]
 
 
@@ -654,6 +662,12 @@ void pred_chrome(int16_t *coff, int imode, uint8_t *uout, uint8_t *vout, int str
 void hevc_intra_planar(uint16_t *dst, uint16_t *left, uint16_t *top,
                        int nTbS, int stride) // both take top-left included
 {
+#ifdef __AVX2__
+    if (__builtin_cpu_supports("avx2")) {
+        hevc_intra_planar_avx2(dst, left, top, nTbS, stride);
+        return;
+    }
+#endif
     int log2v = log2floor(nTbS);
     for (int y = 0; y < nTbS; y ++) {
         for (int x = 0; x < nTbS; x++) {
@@ -674,6 +688,13 @@ void hevc_intra_planar(uint16_t *dst, uint16_t *left, uint16_t *top,
 void hevc_intra_DC(uint16_t *dst, uint16_t *left, uint16_t *top, int nTbS,
                    int stride, int cIdx,
                    int intra_boundary_filtering_disabled_flag) {
+#ifdef __AVX2__
+    if (__builtin_cpu_supports("avx2")) {
+        hevc_intra_DC_avx2(dst, left, top, nTbS, stride, cIdx,
+                           intra_boundary_filtering_disabled_flag);
+        return;
+    }
+#endif
     uint32_t dc = 0;
     int i;
     for (i = 0; i < nTbS; i++) {

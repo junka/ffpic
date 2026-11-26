@@ -169,7 +169,11 @@ endif()
 list(APPEND FFPIC_ACCL
   "${FFPIC_ROOT}/arch/accl.c"
   "${FFPIC_ROOT}/arch/x86/sse2.c"
-  "${FFPIC_ROOT}/arch/x86/avx.c")
+  "${FFPIC_ROOT}/arch/x86/avx.c"
+  "${FFPIC_ROOT}/arch/x86/colorspace.c"
+  "${FFPIC_ROOT}/arch/x86/idct.c"
+  "${FFPIC_ROOT}/arch/x86/predict.c"
+  "${FFPIC_ROOT}/arch/x86/quant.c")
 if(OpenCL_FOUND)
   SET(CLSOURCE_COMPILER xxd)
   set(OPENCL_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR})

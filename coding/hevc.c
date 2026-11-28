@@ -327,6 +327,9 @@ static int UNUSED ViewIdVal(struct vps *vps, int picX) {
 /* See Annex A: Profiles, tiers and levels*/
 #define JUDGE_PROFILE(name, value) ((name##_idc == value) || (name##_compatibility_flag & (1 << value)))
 
+static void hevc_free_sps(struct sps *sps);
+static void hevc_free_vps(struct vps *vps);
+
 // see 7.3.3 
 static void
 parse_profile_tier_level(struct bits_vec *v, struct profile_tier_level *ptl,
@@ -338,7 +341,7 @@ parse_profile_tier_level(struct bits_vec *v, struct profile_tier_level *ptl,
         ptl->general_tier_flag = READ_BIT(v);
         ptl->general_profile_idc = READ_BITS(v, 5);
         for (int i = 0; i < 32; i ++) {
-            ptl->general_profile_compatibility_flag |= (READ_BIT(v) << i);
+            ptl->general_profile_compatibility_flag |= ((uint32_t)READ_BIT(v) << i);
         }
         VDBG(hevc, "general_profile %d idc %d, flag 0x%x", ptl->general_profile_space, ptl->general_profile_idc, ptl->general_profile_compatibility_flag);
         ptl->general_progressive_source_flag = READ_BIT(v);
@@ -406,7 +409,7 @@ parse_profile_tier_level(struct bits_vec *v, struct profile_tier_level *ptl,
             ptl->sublayers[i].sub_layer_tier_flag = READ_BIT(v);
             ptl->sublayers[i].sub_layer_profile_idc = READ_BITS(v, 5);
             for (int j = 0; j < 32; j ++) {
-                ptl->sublayers[i].sub_layer_profile_compatibility_flag |= READ_BIT(v) << j;
+                ptl->sublayers[i].sub_layer_profile_compatibility_flag |= (uint32_t)READ_BIT(v) << j;
             }
             ptl->sublayers[i].sub_layer_progressive_source_flag = READ_BIT(v);
             ptl->sublayers[i].sub_layer_interlaced_source_flag = READ_BIT(v);
@@ -656,6 +659,13 @@ parse_pps_multilayer_extension(struct bits_vec *v, struct pps_multilayer_extensi
         multilayer->pps_scaling_list_ref_layer_id = READ_BITS(v, 6);
     }
     multilayer->num_ref_loc_offsets = GOL_UE(v);
+    /* F.7.4.3.3.7: at most one per layer, and reflayer[] has 64 entries */
+    if (multilayer->num_ref_loc_offsets > 64) {
+        VERR(hevc, "pps num_ref_loc_offsets %u out of range",
+             multilayer->num_ref_loc_offsets);
+        multilayer->num_ref_loc_offsets = 0;
+        return;
+    }
     for (uint32_t i = 0; i < multilayer->num_ref_loc_offsets; i ++) {
         multilayer->reflayer[i].ref_loc_offset_layer_id = READ_BITS(v, 6);
         multilayer->reflayer[i].scaled_ref_layer_offset_present_flag = READ_BIT(v);
@@ -764,12 +774,21 @@ parse_pps_scc_extension(struct bits_vec *v, struct pps_scc_extension *pps_scc_ex
     }
 }
 
+static void hevc_free_pps(struct pps *pps);
+
 static struct pps*
 parse_pps(struct bits_vec *v)
 {
     struct pps *pps = calloc(1, sizeof(struct pps));
     pps->pps_pic_parameter_set_id = GOL_UE(v);
     pps->pps_seq_parameter_set_id = GOL_UE(v);
+    /* 7.4.3.3.1: ids 0..63 and 0..15, the sizes of hps->pps[] / sps[] */
+    if (pps->pps_pic_parameter_set_id > 63 || pps->pps_seq_parameter_set_id > 15) {
+        VERR(hevc, "pps id %u / sps id %u out of range",
+             pps->pps_pic_parameter_set_id, pps->pps_seq_parameter_set_id);
+        free(pps);
+        return NULL;
+    }
     pps->dependent_slice_segments_enabled_flag = READ_BIT(v);
     pps->output_flag_present_flag = READ_BIT(v);
     pps->num_extra_slice_header_bits = READ_BITS(v, 3);
@@ -797,6 +816,17 @@ parse_pps(struct bits_vec *v)
     if (pps->tiles_enabled_flag) {
         pps->num_tile_columns_minus1 = GOL_UE(v);
         pps->num_tile_rows_minus1 = GOL_UE(v);
+        /* 7.4.3.3.1 bounds them by the picture's CTB columns and rows, which
+         * the SPS only gives later; no picture this decoder can address has
+         * more than 1024 of either, and a count from a damaged PPS otherwise
+         * drives billions of ue(v) reads past the end of the NAL */
+        if (pps->num_tile_columns_minus1 >= 1024 ||
+            pps->num_tile_rows_minus1 >= 1024) {
+            VERR(hevc, "pps: %u x %u tiles is out of range",
+                 pps->num_tile_columns_minus1 + 1, pps->num_tile_rows_minus1 + 1);
+            hevc_free_pps(pps);
+            return NULL;
+        }
         VDBG(hevc, "num_tile_rows_minus1 %d, num_tile_columns_minus1 %d",
              pps->num_tile_rows_minus1, pps->num_tile_columns_minus1);
         pps->uniform_spacing_flag = READ_BIT(v);
@@ -887,9 +917,18 @@ parse_lt_ref_set(struct bits_vec *v, struct sps *sps, struct lt_ref_pic_set *lt)
         and the term "the current picture" in the semantics specified in the remainder of this clause refers to each picture that
         has short_term_ref_pic_set_idx equal to stRpsIdx in a CVS that has the SPS as the active SPS.
     */
-static void
-parse_st_ref_set(struct bits_vec *v, struct st_ref_pic_set *st, int idx, int num_short_term_ref_pic_sets)
+/* sets: the SPS candidate list that an inter predicted set refers into.  For
+ * a set in the slice header (idx == num_short_term_ref_pic_sets) st is not
+ * part of that list, so the reference cannot be found relative to st.
+ * Returns 0, or -EINVAL for a set that breaks the 7.4.8 limits. */
+static int
+parse_st_ref_set(struct bits_vec *v, struct st_ref_pic_set *st, int idx,
+                 int num_short_term_ref_pic_sets,
+                 const struct st_ref_pic_set *sets)
 {
+    /* ref_used[] and the delta arrays hold 16 entries: the DPB limit */
+    const uint32_t max_pics = sizeof(st->delta_poc_s0_minus1) /
+                              sizeof(st->delta_poc_s0_minus1[0]);
     if (idx != 0) {
         st->inter_ref_pic_set_prediction_flag = READ_BIT(v);
     }
@@ -899,8 +938,12 @@ parse_st_ref_set(struct bits_vec *v, struct st_ref_pic_set *st, int idx, int num
         }
         st->delta_rps_sign = READ_BIT(v);
         st->abs_delta_rps_minus1 = GOL_UE(v);
+        if (st->delta_idx_minus1 >= (uint32_t)idx || !sets) {
+            VERR(hevc, "st_ref_pic_set %d predicts from a set that is not there", idx);
+            return -EINVAL;
+        }
         int ref_idx = idx - (st->delta_idx_minus1 + 1);
-        struct st_ref_pic_set *ref_st = st - idx + ref_idx;
+        const struct st_ref_pic_set *ref_st = sets + ref_idx;
         int num_delta_procs = ref_st->num_negative_pics + ref_st->num_positive_pics;
         for (int j = 0; j < num_delta_procs; j ++) {
             st->ref_used[j].used_by_curr_pic_flag = READ_BIT(v);
@@ -911,6 +954,13 @@ parse_st_ref_set(struct bits_vec *v, struct st_ref_pic_set *st, int idx, int num
     } else {
         st->num_negative_pics = GOL_UE(v);
         st->num_positive_pics = GOL_UE(v);
+        if (st->num_negative_pics > max_pics ||
+            st->num_positive_pics > max_pics - st->num_negative_pics) {
+            VERR(hevc, "st_ref_pic_set %d has %u + %u pictures", idx,
+                 st->num_negative_pics, st->num_positive_pics);
+            st->num_negative_pics = st->num_positive_pics = 0;
+            return -EINVAL;
+        }
         //see 7-63
         // NumNegativePics[idx] = st->num_negative_pics;
         //see 7-64
@@ -928,6 +978,7 @@ parse_st_ref_set(struct bits_vec *v, struct st_ref_pic_set *st, int idx, int num
             // UsedByCurrPicS1[idx][i] = used_by_curr_pic_s1_flag[i];
         }
     }
+    return 0;
 }
 
 static void
@@ -1025,8 +1076,13 @@ parse_sps(struct hevc_nalu_header * h, struct bits_vec *v, struct vps *vps)
         parse_profile_tier_level(v, &sps->sps_profile_tier_level, 1, sps->sps_max_sub_layer_minus1);
     }
     sps->sps_seq_parameter_set_id = GOL_UE(v);
-    //less than 16
     VDBG(hevc, "sps: sps_seq_parameter_set_id %d", sps->sps_seq_parameter_set_id);
+    /* 7.4.3.2.1: 0..15, the size of hps->sps[] */
+    if (sps->sps_seq_parameter_set_id > 15) {
+        VERR(hevc, "sps id %u out of range", sps->sps_seq_parameter_set_id);
+        hevc_free_sps(sps);
+        return NULL;
+    }
 
     if (MultiLayerExtSpsFlag) {
         // uint8_t update_rep_format_flag = READ_BIT(v);
@@ -1086,6 +1142,35 @@ parse_sps(struct hevc_nalu_header * h, struct bits_vec *v, struct vps *vps)
     sps->max_transform_hierarchy_depth_intra = GOL_UE(v);
     VDBG(hevc, "sps: log2_min_luma_coding_block_size %d", sps->log2_min_luma_coding_block_size_minus3+3);
 
+    /* 7.4.3.2.1 limits that every per-picture table below is sized by:
+     * CTBs of 16..64, transform blocks inside the smallest CU and no larger
+     * than 32 or the CTB, bit depths up to 16, and a picture that is a whole
+     * number of minimum CUs.  A stream outside them is damaged. */
+    {
+        uint32_t min_cb = sps->log2_min_luma_coding_block_size_minus3 + 3;
+        uint32_t ctb = min_cb + sps->log2_diff_max_min_luma_coding_block_size;
+        uint32_t min_tb = sps->log2_min_luma_transform_block_size_minus2 + 2;
+        uint32_t max_tb = min_tb + sps->log2_diff_max_min_luma_transform_block_size;
+        int bad = ctb < 4 || ctb > 6 || min_tb >= min_cb || max_tb > 5 ||
+                  max_tb > ctb || sps->bit_depth_luma_minus8 > 8 ||
+                  sps->bit_depth_chroma_minus8 > 8;
+        if (!bad && (sps->pic_width_in_luma_samples ||
+                     sps->pic_height_in_luma_samples || !MultiLayerExtSpsFlag)) {
+            bad = sps->pic_width_in_luma_samples == 0 ||
+                  sps->pic_height_in_luma_samples == 0 ||
+                  sps->pic_width_in_luma_samples % (1u << min_cb) ||
+                  sps->pic_height_in_luma_samples % (1u << min_cb);
+        }
+        if (bad) {
+            VERR(hevc, "sps: %ux%u with cb %u..%u, tb %u..%u, depth %u/%u is out of range",
+                 sps->pic_width_in_luma_samples, sps->pic_height_in_luma_samples,
+                 min_cb, ctb, min_tb, max_tb, sps->bit_depth_luma_minus8 + 8,
+                 sps->bit_depth_chroma_minus8 + 8);
+            hevc_free_sps(sps);
+            return NULL;
+        }
+    }
+
     sps->scaling_list_enabled_flag = READ_BIT(v);
     VDBG(hevc, "sps: scaling_list_enabled_flag %d", sps->scaling_list_enabled_flag);
     if (sps->scaling_list_enabled_flag) {
@@ -1127,7 +1212,12 @@ parse_sps(struct hevc_nalu_header * h, struct bits_vec *v, struct vps *vps)
     if (sps->num_short_term_ref_pic_sets) {
         sps->sps_st_ref = calloc(sps->num_short_term_ref_pic_sets, sizeof(struct st_ref_pic_set));
         for (uint32_t i = 0; i < sps->num_short_term_ref_pic_sets; i++) {
-            parse_st_ref_set(v, sps->sps_st_ref + i, i, sps->num_short_term_ref_pic_sets);
+            if (parse_st_ref_set(v, sps->sps_st_ref + i, i,
+                                 sps->num_short_term_ref_pic_sets,
+                                 sps->sps_st_ref) < 0) {
+                hevc_free_sps(sps);
+                return NULL;
+            }
         }
     }
     sps->long_term_ref_pics_present_flag = READ_BIT(v);
@@ -1827,7 +1917,7 @@ parse_vps_vui(struct bits_vec *v, struct vps_vui* vui, struct vps *vps, int NumL
     }
 }
 
-static void
+static int
 parse_vps_timing_info(struct bits_vec *v, struct vps *vps, struct vps_timing_info *vps_tim)
 {
     vps_tim->vps_num_units_in_tick = READ_BITS(v, 32);
@@ -1838,6 +1928,13 @@ parse_vps_timing_info(struct bits_vec *v, struct vps *vps, struct vps_timing_inf
     }
     vps_tim->vps_num_hrd_parameters = GOL_UE(v);
     VDBG(hevc, "vps hrd num %d", vps_tim->vps_num_hrd_parameters);
+    /* 7.4.3.1: at most vps_num_layer_sets_minus1 + 1 */
+    if (vps_tim->vps_num_hrd_parameters > vps->vps_num_layer_sets_minus1 + 1) {
+        VERR(hevc, "vps has %u hrd parameter sets for %u layer sets",
+             vps_tim->vps_num_hrd_parameters, vps->vps_num_layer_sets_minus1 + 1);
+        vps_tim->vps_num_hrd_parameters = 0;
+        return -EINVAL;
+    }
     for (uint32_t i = 0; i < vps_tim->vps_num_hrd_parameters; i ++) {
         vps_tim->hrd_layer_set_idx[i] =  GOL_UE(v);
         if (i > 0) {
@@ -1846,6 +1943,7 @@ parse_vps_timing_info(struct bits_vec *v, struct vps *vps, struct vps_timing_inf
         vps_tim->vps_hrd_para[i] = calloc(1, sizeof(struct hrd_parameters));
         parse_hrd_parameters(v, vps_tim->vps_hrd_para[i], vps_tim->cprms_present_flag[i], vps->vps_max_sub_layers_minus1);
     }
+    return 0;
 }
 
 static void
@@ -2316,6 +2414,14 @@ parse_vps(struct bits_vec *v)
 
     vps->vps_max_layer_id = READ_BITS(v, 6);
     vps->vps_num_layer_sets_minus1 = GOL_UE(v);
+    /* 7.4.3.1: vps_max_layer_id < 63, vps_num_layer_sets_minus1 < 1024;
+     * the layer set tables are sized for exactly that */
+    if (vps->vps_max_layer_id > 62 || vps->vps_num_layer_sets_minus1 > 1023) {
+        VERR(hevc, "vps max_layer_id %u, num_layer_sets_minus1 %u out of range",
+             vps->vps_max_layer_id, vps->vps_num_layer_sets_minus1);
+        hevc_free_vps(vps);
+        return NULL;
+    }
 
     VDBG(hevc, "vps_max_layer_id %d", vps->vps_max_layer_id);
     VDBG(hevc, "vps_num_layer_sets_minus1 %d", vps->vps_num_layer_sets_minus1);
@@ -2324,18 +2430,25 @@ parse_vps(struct bits_vec *v)
         int n = 0;
         for (uint32_t j = 0; j <= vps->vps_max_layer_id; j ++) {
             uint8_t layer_id_included_flag = READ_BIT(v);
-            vps->layer_id_included_flag[i] |= (layer_id_included_flag << j);
-            //(7-3)
-            if (layer_id_included_flag) {
-                vps->LayerSetLayerIdList[i][n++] = j; 
+            vps->layer_id_included_flag[i] |= ((uint64_t)layer_id_included_flag << j);
+            //(7-3); the lists keep the first 64 layer sets, the bits of the
+            // rest are still read so the syntax that follows stays aligned
+            if (layer_id_included_flag && i < 64) {
+                vps->LayerSetLayerIdList[i][n++] = j;
             }
         }
-        vps->NumLayersInIdList[i] = n;
+        if (i < 64) {
+            vps->NumLayersInIdList[i] = n;
+        }
     }
     // vps->vps_timing_info_present_flag = READ_BIT(v);
     if (READ_BIT(v)) {
         vps->vps_timing_info = calloc(1, sizeof(struct vps_timing_info));
-        parse_vps_timing_info(v, vps, vps->vps_timing_info);
+        if (!vps->vps_timing_info ||
+            parse_vps_timing_info(v, vps, vps->vps_timing_info) < 0) {
+            hevc_free_vps(vps);
+            return NULL;
+        }
     }
     // vps->vps_extension_flag = READ_BIT(v);
     if (READ_BIT(v)) {
@@ -2453,6 +2566,36 @@ static int **init_zscan_array(struct sps *sps, int *CtbAddrRsToTs) {
         }
     }
     return MinTbAddrZs;
+}
+
+/* 7.4.3.3.1: every tile column and row is at least one CTB, and explicit
+ * sizes leave at least one CTB for the last column / row.  calc_pps_params
+ * derives the last one by subtraction, so a layout that does not fit would
+ * wrap around and send the tile maps far outside the picture. */
+static bool
+pps_tiles_fit(const struct sps *sps, const struct pps *pps)
+{
+    if (!pps->tiles_enabled_flag) {
+        return true;
+    }
+    int64_t ctb_w = sps->PicWidthInCtbsY, ctb_h = sps->PicHeightInCtbsY;
+    if ((int64_t)pps->num_tile_columns_minus1 >= ctb_w ||
+        (int64_t)pps->num_tile_rows_minus1 >= ctb_h) {
+        return false;
+    }
+    if (!pps->uniform_spacing_flag) {
+        int64_t w = 0, h = 0;
+        for (uint32_t i = 0; i < pps->num_tile_columns_minus1; i++) {
+            w += (int64_t)pps->column_width_minus1[i] + 1;
+        }
+        for (uint32_t j = 0; j < pps->num_tile_rows_minus1; j++) {
+            h += (int64_t)pps->row_height_minus1[j] + 1;
+        }
+        if (w >= ctb_w || h >= ctb_h) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static void calc_pps_params(struct sps *sps, struct pps *pps) {
@@ -2768,7 +2911,25 @@ parse_slice_segment_header(struct bits_vec *v, struct hevc_nalu_header *headr,
     VDBG(hevc, "no_output_of_prior_pics_flag %d", slice->no_output_of_prior_pics_flag);
 
     calc_sps_params(sps);
+    if (!pps_tiles_fit(sps, pps)) {
+        VERR(hevc, "pps tile layout %ux%u does not fit %ux%u CTBs",
+             pps->num_tile_columns_minus1 + 1, pps->num_tile_rows_minus1 + 1,
+             sps->PicWidthInCtbsY, sps->PicHeightInCtbsY);
+        free_slice_segment_header(slice);
+        return NULL;
+    }
     calc_pps_params(sps, pps);
+    /* 7.4.3.3.1: both depths are at most the CTB-to-min-CB depth, so the
+     * quantization group sizes below stay at least the minimum CB */
+    if (pps->diff_cu_qp_delta_depth > sps->log2_diff_max_min_luma_coding_block_size ||
+        pps->pps_range_ext.diff_cu_chroma_qp_offset_depth >
+            sps->log2_diff_max_min_luma_coding_block_size) {
+        VERR(hevc, "pps qp delta depth %u / %u deeper than the CTB",
+             pps->diff_cu_qp_delta_depth,
+             pps->pps_range_ext.diff_cu_chroma_qp_offset_depth);
+        free_slice_segment_header(slice);
+        return NULL;
+    }
     //see 7-36
     slice->Log2MinCuQpDeltaSize = sps->CtbLog2SizeY - pps->diff_cu_qp_delta_depth;
     //see 7-39
@@ -2854,7 +3015,12 @@ parse_slice_segment_header(struct bits_vec *v, struct hevc_nalu_header *headr,
             slice->short_term_ref_pic_set_sps_flag = READ_BIT(v);
             if (!slice->short_term_ref_pic_set_sps_flag) {
                 slice->st = calloc(1, sizeof(struct st_ref_pic_set));
-                parse_st_ref_set(v, slice->st, sps->num_short_term_ref_pic_sets, sps->num_short_term_ref_pic_sets);
+                if (parse_st_ref_set(v, slice->st, sps->num_short_term_ref_pic_sets,
+                                     sps->num_short_term_ref_pic_sets,
+                                     sps->sps_st_ref) < 0) {
+                    free_slice_segment_header(slice);
+                    return NULL;
+                }
             } else if (sps->num_short_term_ref_pic_sets > 1) {
                 slice->short_term_ref_pic_set_idx = READ_BITS(v, log2ceil(sps->num_short_term_ref_pic_sets));
             }
@@ -4226,7 +4392,11 @@ static int scale_and_transform(struct cu *cu, int transform_skip_flag,
 
     int qP;
     int PpsActQpOffsetY = pps->pps_scc_ext.pps_act_y_qp_offset_plus5 - 5;
-    struct quant_pixel q = quatization_parameters(xTbY, yTbY, hps, slice, cu, p);
+    /* 8.6.1 is invoked at the coding block, not the transform block: a
+     * 64x64 CU holds four 32x32 TUs, and keying the CU sized QP store and
+     * the quantization group on a TU corner stamps the CU's QP over the
+     * neighbouring area (and off the end of the map at the picture edge) */
+    struct quant_pixel q = quatization_parameters(cu->x0, cu->y0, hps, slice, cu, p);
     struct trans_tree *tt = &cu->tt;
     // see 8-291, 8-292
     if (cIdx == 0) {
@@ -5958,10 +6128,17 @@ parse_residual_coding(cabac_dec *d, struct cu *cu,
                     //see 9.3.3.11 binarization process for coeff_abs_level_remaining
                     int prefix = -1;
                     int code = 0;
+                    /* the unary prefix of a conforming stream never runs
+                     * past 32 bins, and its suffix never past 22 bits (as
+                     * FFmpeg bounds them); a damaged stream that asks for
+                     * more would shift past the width of an int */
                     do {
                         prefix ++;
                         code = CABAC_BP(d);
-                    } while(code);
+                    } while(code && prefix < 32);
+                    if (prefix > 3 && prefix - 3 + cRiceParam > 22) {
+                        prefix = 22 + 3 - cRiceParam;
+                    }
                     if (prefix <= 3) {
                         if (cRiceParam > 0) {
                             code = CABAC_FL(d, (1 << cRiceParam) - 1);
@@ -7097,6 +7274,11 @@ static void sao_ctb_modification_process(struct slice_segment_header *slice, str
                         break;
                     }
                     struct ctu * ctuk = get_ctu(sps, p, xSik >> sps->CtbLog2SizeY, ySjk >> sps->CtbLog2SizeY);
+                    if (!ctuk) {
+                        /* never decoded: treat like a sample outside */
+                        cond = true;
+                        break;
+                    }
                     if (ctuk->slice_id != ctu->slice_id &&
                             ((pps->MinTbAddrZs[xYik >> sps->MinTbLog2SizeY][yYjk >> sps->MinTbLog2SizeY] <
                             pps->MinTbAddrZs[xYi >> sps->MinTbLog2SizeY][yYj >> sps->MinTbLog2SizeY] &&
@@ -7150,6 +7332,11 @@ void sao_filter(struct slice_segment_header *slice, struct pps *pps, struct sps 
     for (int ry = 0; ry < sps->PicHeightInCtbsY; ry ++) {
         for (int rx = 0; rx < sps->PicWidthInCtbsY; rx ++) {
             ctu = get_ctu(sps, p, rx, ry);
+            /* a damaged slice can end before every CTU was decoded; those
+             * have no SAO parameters and nothing to filter */
+            if (!ctu || !ctu->sao) {
+                continue;
+            }
             if (slice->slice_sao_luma_flag) {
                 //invoke 8.7.3.2 for luma
                 sao_ctb_modification_process(slice, pps, sps, p, p->pixel, p->y_stride, ctu, 0, rx, ry, sps->CtbSizeY, sps->CtbSizeY);
@@ -7742,8 +7929,11 @@ static void hevc_free_sps(struct sps *sps)
 
 static void hevc_free_vps(struct vps *vps)
 {
-    if (vps->vps_timing_info)
+    if (vps->vps_timing_info) {
+        for (uint32_t i = 0; i < vps->vps_timing_info->vps_num_hrd_parameters; i++)
+            free(vps->vps_timing_info->vps_hrd_para[i]);
         free(vps->vps_timing_info);
+    }
     if (vps->vps_ext)
         free(vps->vps_ext);
     if (vps->vps_3d_ext)
@@ -7921,7 +8111,8 @@ parse_nalu(uint8_t *data, int len, uint8_t *pixels, int dst_pitch,
 
 void free_hevc_param_set(struct hevc_param_set *hps)
 {
-    for (int i = 0; i < 16; i++) {
+    /* pps[] has 64 slots, not 16 like sps[] and vps[] */
+    for (size_t i = 0; i < sizeof(hps->pps) / sizeof(hps->pps[0]); i++) {
         if (hps->pps[i]) {
             hevc_free_pps(hps->pps[i]);
             hps->pps[i] = NULL;

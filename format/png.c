@@ -1319,6 +1319,8 @@ PNG_free(struct pic* p)
         free(b->freqs);
     if (b->data)
         free(b->data);
+    /* the IDAT stream, still held when the load failed before inflating */
+    free(b->compressed);
     pic_free(p);
 }
 

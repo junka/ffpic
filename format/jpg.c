@@ -1535,6 +1535,12 @@ void JPG_encode(struct pic *p, const char *fname)
     for (int i = 0; i < 3; i++) {
         destroy_decoder(d[i]);
     }
+    /* the lookup tables are built by now; the symbol lists can go */
+    struct huffman_symbol *syms[4] = {y_dc, y_ac, uv_dc, uv_ac};
+    for (int i = 0; i < 4; i++) {
+        free(syms[i]->syms);
+        free(syms[i]);
+    }
 
     write_sos(f);
     // write compressed data here

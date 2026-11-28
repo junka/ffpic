@@ -35,6 +35,12 @@ int main(int argc, char *argv[])
         printf("No decoded image\n");
         return -1;
     }
+    if (!p->pixels) {
+        /* parsed but not rasterized (SVG): there is nothing to write */
+        printf("No pixels to write\n");
+        file_free(ops, p);
+        return -1;
+    }
     snprintf(bmpfile, 128, "%s (%d * %d)", filename, p->width, p->height);
 
     struct display *d = display_get("bmpwriter");

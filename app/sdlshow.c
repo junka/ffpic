@@ -112,6 +112,14 @@ main(int argc, const char *argv[])
         }
         file_enqueue_pic(p);
     }
+    if (!p->pixels) {
+        /* a format this build parses but does not rasterize (SVG) */
+        printf("nothing to display, the decoder produced no pixels\n");
+        file_info(ops, p);
+        file_free(ops, p);
+        p = NULL;
+        goto quit;
+    }
 
 #if 0
     // pthread_t tid;

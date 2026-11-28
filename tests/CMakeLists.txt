@@ -134,3 +134,12 @@ target_compile_definitions(test_bpg_real PRIVATE
     TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 target_link_libraries(test_bpg_real ffpic m)
 add_test(NAME test_bpg_real COMMAND test_bpg_real)
+
+# damaged inputs that once crashed or hung a decoder; see tests/data/fuzz
+set(FUZZ_REGRESS_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_fuzz_regress.c)
+add_executable(test_fuzz_regress ${FUZZ_REGRESS_TEST})
+target_include_directories(test_fuzz_regress PRIVATE ${FFPIC_DIRS})
+target_compile_definitions(test_fuzz_regress PRIVATE
+    TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_fuzz_regress ffpic m)
+add_test(NAME test_fuzz_regress COMMAND test_fuzz_regress)

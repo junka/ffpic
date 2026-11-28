@@ -1,0 +1,63 @@
+# Longer mutation fuzzing than the pull request check: a new seed every run
+# and more mutants per sample.  When it fails, the inputs that crashed or hung
+# a decoder are attached to the run; fix the bug and copy them into
+# tests/data/fuzz so test_fuzz_regress keeps them fixed.
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Mutants per sample"
+        default: "16"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install SDL3 build dependencies
+      # SDL3 comes from FetchContent and refuses to configure without X11 or
+      # Wayland development headers.
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+          libxfixes-dev libxss-dev libxkbcommon-dev libwayland-dev \
+          libdecor-0-dev
+
+    - name: Configure CMake
+      run: >
+        cmake -B ${{ github.workspace }}/san-build
+        -DCMAKE_C_COMPILER=clang
+        -DCMAKE_CXX_COMPILER=clang++
+        -DCMAKE_BUILD_TYPE=Debug
+        -DFFPIC_ENABLE_SANITIZERS=ON
+        -S ${{ github.workspace }}
+
+    - name: Build
+      run: cmake --build ${{ github.workspace }}/san-build -j 4 --target picinfo
+
+    - name: Fuzz
+      # the run number makes every scheduled run try different mutants; it
+      # is printed so a failure can be reproduced with the same --seed
+      run: >
+        python3 tests/fuzz_decode.py
+        --picinfo ${{ github.workspace }}/san-build/picinfo
+        --seeds tests/data tests/data/fuzz_seeds tests/data/fuzz
+        --out ${{ github.workspace }}/fuzz-failures
+        --iterations ${{ github.event.inputs.iterations || '16' }}
+        --seed ${{ github.run_number }}
+
+    - name: Keep the inputs that failed
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: fuzz-failures-${{ github.run_number }}
+        path: ${{ github.workspace }}/fuzz-failures
+        if-no-files-found: ignore

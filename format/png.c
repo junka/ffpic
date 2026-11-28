@@ -247,17 +247,44 @@ calc_png_bits_per_pixel(PNG *p)
     return p->ihdr.bit_depth * channels;
 }
 
+/* Adam7 (8.2): pass starting column/row and steps */
+static const uint8_t adam7_x0[7] = {0, 4, 0, 2, 0, 1, 0};
+static const uint8_t adam7_y0[7] = {0, 0, 4, 0, 2, 0, 1};
+static const uint8_t adam7_dx[7] = {8, 8, 4, 4, 2, 2, 1};
+static const uint8_t adam7_dy[7] = {8, 8, 8, 4, 4, 2, 2};
+
+/* the size of one pass (or of the whole image when not interlaced) */
+static void
+png_pass_size(const PNG *p, int pass, uint32_t *w, uint32_t *h)
+{
+    if (!p->ihdr.interlace) {
+        *w = p->ihdr.width;
+        *h = p->ihdr.height;
+        return;
+    }
+    *w = p->ihdr.width > adam7_x0[pass] ?
+         (p->ihdr.width - adam7_x0[pass] + adam7_dx[pass] - 1) / adam7_dx[pass] : 0;
+    *h = p->ihdr.height > adam7_y0[pass] ?
+         (p->ihdr.height - adam7_y0[pass] + adam7_dy[pass] - 1) / adam7_dy[pass] : 0;
+}
+
 static int 
 calc_image_raw_size(PNG *p)
 {
     int depth = calc_png_bits_per_pixel(p);
-    uint64_t raw_pitch, size;
+    uint64_t size = 0;
 
     if (depth <= 0) {
         return -1;
     }
-    raw_pitch = ((uint64_t)p->ihdr.width * depth + 7) / 8;
-    size = (raw_pitch + 1) * p->ihdr.height;
+    for (int pass = 0; pass < (p->ihdr.interlace ? 7 : 1); pass++) {
+        uint32_t w, h;
+        png_pass_size(p, pass, &w, &h);
+        if (w && h) {
+            /* each row: a filter type byte, then the packed samples */
+            size += (((uint64_t)w * depth + 7) / 8 + 1) * h;
+        }
+    }
     if (size > INT_MAX) {
         return -1;
     }
@@ -346,60 +373,144 @@ unfilter_scanline(uint8_t *recon, const uint8_t *scanline,
     }
 }
 
+/* Sample k (counting all channels across the row) of an unfiltered row */
+static uint16_t
+png_sample(const uint8_t *row, int bit_depth, size_t k)
+{
+    if (bit_depth == 16) {
+        return (uint16_t)(row[2 * k] << 8 | row[2 * k + 1]);
+    }
+    if (bit_depth == 8) {
+        return row[k];
+    }
+    size_t bit = k * bit_depth;     /* packed most significant bits first */
+    return (row[bit >> 3] >> (8 - bit_depth - (bit & 7))) & ((1 << bit_depth) - 1);
+}
+
+static uint8_t
+png_to_8(uint16_t v, int bit_depth)
+{
+    if (bit_depth == 16) {
+        return (uint8_t)(v >> 8);
+    }
+    return (uint8_t)(v * 255 / ((1 << bit_depth) - 1));
+}
+
+/* Pixel x of an unfiltered row as B, G, R, A, whatever the colour type */
+static void
+png_pixel_bgra(const PNG *p, const uint8_t *row, uint32_t x, uint8_t out[4])
+{
+    int d = p->ihdr.bit_depth;
+    uint16_t s0, s1, s2;
+
+    out[3] = 0xFF;
+    switch (p->ihdr.color_type) {
+    case GREYSCALE:
+        s0 = png_sample(row, d, x);
+        out[0] = out[1] = out[2] = png_to_8(s0, d);
+        if (p->has_trns_key && s0 == p->trns_key[0]) {
+            out[3] = 0;
+        }
+        break;
+    case GREYSCALE_ALPHA:
+        out[0] = out[1] = out[2] = png_to_8(png_sample(row, d, 2 * (size_t)x), d);
+        out[3] = png_to_8(png_sample(row, d, 2 * (size_t)x + 1), d);
+        break;
+    case TRUECOLOR:
+        s0 = png_sample(row, d, 3 * (size_t)x);
+        s1 = png_sample(row, d, 3 * (size_t)x + 1);
+        s2 = png_sample(row, d, 3 * (size_t)x + 2);
+        out[2] = png_to_8(s0, d);
+        out[1] = png_to_8(s1, d);
+        out[0] = png_to_8(s2, d);
+        if (p->has_trns_key && s0 == p->trns_key[0] && s1 == p->trns_key[1] &&
+            s2 == p->trns_key[2]) {
+            out[3] = 0;
+        }
+        break;
+    case TRUECOLOR_ALPHA:
+        for (int c = 0; c < 3; c++) {
+            out[2 - c] = png_to_8(png_sample(row, d, 4 * (size_t)x + c), d);
+        }
+        out[3] = png_to_8(png_sample(row, d, 4 * (size_t)x + 3), d);
+        break;
+    case INDEXEDCOLOR:
+        s0 = png_sample(row, d, x);
+        /* an index past the palette is an error libpng reports; draw it
+         * black rather than read past the table */
+        if (s0 < p->npalette) {
+            out[2] = p->palette[s0].red;
+            out[1] = p->palette[s0].green;
+            out[0] = p->palette[s0].blue;
+        } else {
+            out[0] = out[1] = out[2] = 0;
+        }
+        if (s0 < p->ntrns) {
+            out[3] = p->trns_alpha[s0];
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* Unfilter every pass (one when not interlaced) of the inflated data and
+ * write each pixel, as B,G,R,A, to where Adam7 puts it in p->data, whose
+ * rows are width * 4 bytes. */
 static int
-PNG_unfilter(PNG *p, const uint8_t *buf, int buflen)
+PNG_decode_pixels(PNG *p, const uint8_t *buf, int buflen)
 {
     int depth = calc_png_bits_per_pixel(p);
-    int bytewidth;
-    uint64_t raw_pitch, out_pitch, need, out_size;
-    uint8_t *prev, *cur;
+    int bytewidth = (depth + 7) / 8;
+    size_t pitch = (size_t)p->ihdr.width * 4;
+    size_t pos = 0;
 
     if (depth <= 0) {
         return -1;
     }
-    bytewidth = (depth + 7) / 8;
-
-    raw_pitch = ((uint64_t)p->ihdr.width * depth + 7) / 8;
-    out_pitch = (((uint64_t)p->ihdr.width * depth + 31) >> 5) << 2;
-    need = (raw_pitch + 1) * p->ihdr.height;
-    out_size = out_pitch * p->ihdr.height;
-
-    if (raw_pitch > INT_MAX || out_pitch > INT_MAX || out_size > INT_MAX ||
-        need > (uint64_t)buflen) {
+    if (p->ihdr.color_type == INDEXEDCOLOR && !p->palette) {
+        VERR(png, "indexed image without PLTE");
         return -1;
     }
-
-    prev = calloc(1, (size_t)raw_pitch);
-    cur = malloc((size_t)raw_pitch);
-    if (prev == NULL || cur == NULL) {
-        free(prev);
-        free(cur);
-        return -1;
-    }
-
-    for (uint32_t y = 0; y < p->ihdr.height; y++) {
-        size_t pos = (size_t)(raw_pitch + 1) * y;
-        uint8_t filterType = buf[pos];
-        uint8_t *dst = p->data + (size_t)out_pitch * y;
-
-        if (filterType > FILTER_PAETH) {
+    for (int pass = 0; pass < (p->ihdr.interlace ? 7 : 1); pass++) {
+        uint32_t w, h;
+        png_pass_size(p, pass, &w, &h);
+        if (!w || !h) {
+            continue;
+        }
+        size_t raw_pitch = ((size_t)w * depth + 7) / 8;
+        uint8_t *prev = calloc(1, raw_pitch);
+        uint8_t *cur = malloc(raw_pitch);
+        if (!prev || !cur) {
             free(prev);
             free(cur);
             return -1;
         }
-        unfilter_scanline(cur, &buf[pos + 1], prev, bytewidth, filterType,
-                          (unsigned long)raw_pitch);
-        /* rows handed to the rest of the library are aligned to 4 bytes */
-        memset(dst, 0, (size_t)out_pitch);
-        memcpy(dst, cur, (size_t)raw_pitch);
-
-        uint8_t *tmp = prev;
-        prev = cur;
-        cur = tmp;
+        int x0 = p->ihdr.interlace ? adam7_x0[pass] : 0;
+        int y0 = p->ihdr.interlace ? adam7_y0[pass] : 0;
+        int dx = p->ihdr.interlace ? adam7_dx[pass] : 1;
+        int dy = p->ihdr.interlace ? adam7_dy[pass] : 1;
+        for (uint32_t y = 0; y < h; y++) {
+            if (pos + raw_pitch + 1 > (size_t)buflen || buf[pos] > FILTER_PAETH) {
+                free(prev);
+                free(cur);
+                return -1;
+            }
+            /* the row above within the same pass predicts this one */
+            unfilter_scanline(cur, &buf[pos + 1], prev, bytewidth, buf[pos],
+                              (unsigned long)raw_pitch);
+            pos += raw_pitch + 1;
+            uint8_t *dst = p->data + (size_t)(y0 + y * dy) * pitch;
+            for (uint32_t x = 0; x < w; x++) {
+                png_pixel_bgra(p, cur, x, dst + (size_t)(x0 + x * dx) * 4);
+            }
+            uint8_t *tmp = prev;
+            prev = cur;
+            cur = tmp;
+        }
+        free(prev);
+        free(cur);
     }
-
-    free(prev);
-    free(cur);
     return 0;
 }
 
@@ -454,10 +565,6 @@ read_ihdr(PNG *b, FILE *f, uint32_t crc32, uint32_t length)
         VERR(png, "unsupported IHDR %ux%u depth %d color %d",
              b->ihdr.width, b->ihdr.height, bit_depth, color_type);
         b->malformed = 1;
-    } else if (interlace != 0) {
-        /* this decoder only implements the non-interlaced layout */
-        VERR(png, "interlaced PNG is not supported");
-        b->malformed = 1;
     }
     return crc32;
 }
@@ -479,6 +586,51 @@ read_plte(PNG *b, FILE *f, uint32_t crc32, uint32_t length)
         return crc32;
     }
     crc32 = update_crc(crc32, (uint8_t *)b->palette, (int)length);
+    b->npalette = (int)(length / sizeof(struct color));
+    return crc32;
+}
+
+/* tRNS (11.3.2.1): an alpha per palette entry, or the one grey or RGB
+ * sample value that is fully transparent.  It is ancillary, so a tRNS that
+ * does not fit the colour type is dropped rather than failing the image. */
+static uint32_t
+read_trns(PNG *b, FILE *f, uint32_t crc32, uint32_t length)
+{
+    uint8_t buf[256];
+    if (length > sizeof(buf) || fread(buf, 1, length, f) != length) {
+        b->malformed = length > sizeof(buf) ? 0 : 1;
+        if (length > sizeof(buf)) {
+            /* skip what we will not use, keeping the CRC honest */
+            for (uint32_t i = 0; i < length; i++) {
+                uint8_t c = (uint8_t)fgetc(f);
+                crc32 = update_crc(crc32, &c, 1);
+            }
+        }
+        return crc32;
+    }
+    crc32 = update_crc(crc32, buf, (int)length);
+    switch (b->ihdr.color_type) {
+    case INDEXEDCOLOR:
+        memcpy(b->trns_alpha, buf, length);
+        b->ntrns = (int)length;
+        break;
+    case GREYSCALE:
+        if (length == 2) {
+            b->trns_key[0] = (uint16_t)(buf[0] << 8 | buf[1]);
+            b->has_trns_key = 1;
+        }
+        break;
+    case TRUECOLOR:
+        if (length == 6) {
+            for (int c = 0; c < 3; c++) {
+                b->trns_key[c] = (uint16_t)(buf[2 * c] << 8 | buf[2 * c + 1]);
+            }
+            b->has_trns_key = 1;
+        }
+        break;
+    default:
+        break;
+    }
     return crc32;
 }
 
@@ -986,6 +1138,9 @@ PNG_load(const char* filename, int skip_flag)
             case CHUNK_TYPE_TIME:
                 crc32 = read_time(b, f, crc32, length);
                 break;
+            case CHUNK_TYPE_TRNS:
+                crc32 = read_trns(b, f, crc32, length);
+                break;
             default:
                 if (length) {
                     VDBG(png, "length %d", length);
@@ -1033,7 +1188,8 @@ PNG_load(const char* filename, int skip_flag)
 
     depth = calc_png_bits_per_pixel(b);
     b->size = calc_image_raw_size(b);
-    out_pitch = (((uint64_t)b->ihdr.width * depth + 31) >> 5) << 2;
+    /* every colour type and bit depth comes out as B,G,R,A bytes */
+    out_pitch = (uint64_t)b->ihdr.width * 4;
     out_size = out_pitch * b->ihdr.height;
     VDBG(png, "compressed size %d, pre allocate %d", b->compressed_size, b->size);
     if (depth <= 0 || b->size <= 0 || b->ihdr.width == 0 ||
@@ -1067,7 +1223,7 @@ PNG_load(const char* filename, int skip_flag)
         if (b->data == NULL) {
             goto fail;
         }
-        if (PNG_unfilter(b, udata, decomp_len) != 0) {
+        if (PNG_decode_pixels(b, udata, decomp_len) != 0) {
             goto fail;
         }
         free(udata);
@@ -1075,15 +1231,9 @@ PNG_load(const char* filename, int skip_flag)
     }
     p->width = b->ihdr.width;
     p->height = b->ihdr.height;
-    p->depth = depth;
+    p->depth = 32;
     p->pixels = b->data;
-    // PNG in RGB/RGBA order ?
-    if (p->depth == 32) {
-        p->format = CS_PIXELFORMAT_ABGR8888;
-        // CS_MasksToPixelFormatEnum(p->depth, 0xFF000000, 0x00FF0000, 0x0000FF00, 0x000000FF);
-    } else if (p->depth <= 24) {
-        p->format = CS_MasksToPixelFormatEnum(p->depth, 0, 0, 0, 0x000000FF);
-    }
+    p->format = CS_PIXELFORMAT_BGRA_BYTES;
     VDBG(png, "depth %d, format %s", p->depth, CS_GetPixelFormatName(p->format));
     p->pitch = (int)out_pitch;
     return p;

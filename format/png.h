@@ -32,6 +32,7 @@ enum png_chuck_type {
     CHUNK_TYPE_HIST = FOUR2UINT('h', 'I', 'S', 'T'),
     CHUNK_TYPE_BKGD = FOUR2UINT('b', 'K', 'G', 'D'),
     CHUNK_TYPE_TIME = FOUR2UINT('t', 'I', 'M', 'E'),
+    CHUNK_TYPE_TRNS = FOUR2UINT('t', 'R', 'N', 'S'),
 };
 
 struct png_file_header {
@@ -159,6 +160,13 @@ typedef struct PNG {
     int malformed;
     
     struct color * palette;
+    int npalette;
+
+    /* tRNS: alpha per palette entry, or one transparent grey / RGB sample */
+    uint8_t trns_alpha[256];
+    int ntrns;
+    uint16_t trns_key[3];
+    int has_trns_key;
     
     int size;
     uint8_t *data;

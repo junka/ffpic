@@ -678,6 +678,57 @@ emit_bmp_os2(void)
     return write_file("bmp_os2.bmp", file, w.n);
 }
 
+/* tests/gen_png_samples.py writes Adam7 PNGs and the exact B,G,R,A bytes
+ * each decodes to; compare all of them */
+static int
+check_png_bgra_file(const char *name, int w, int h)
+{
+    char path[512], refpath[512];
+    size_t n = (size_t)w * h * 4;
+    uint8_t *ref = malloc(n);
+    int rc = 0;
+
+    snprintf(path, sizeof(path), "%s/%s.png", TEST_DATA_DIR, name);
+    snprintf(refpath, sizeof(refpath), "%s/%s.bgra", TEST_DATA_DIR, name);
+    FILE *f = fopen(refpath, "rb");
+    if (!ref || !f || fread(ref, 1, n, f) != n) {
+        printf("%s: cannot read %s\n", name, refpath);
+        if (f) {
+            fclose(f);
+        }
+        free(ref);
+        return -1;
+    }
+    fclose(f);
+    struct file_ops *ops = file_probe(path);
+    struct pic *p = ops ? file_load(ops, path, 0) : NULL;
+    if (!p || p->width != w || p->height != h ||
+        p->format != CS_PIXELFORMAT_BGRA_BYTES) {
+        printf("%s: did not decode to %dx%d B,G,R,A\n", name, w, h);
+        rc = -1;
+    }
+    for (int y = 0; y < h && !rc; y++) {
+        const uint8_t *got = (const uint8_t *)p->pixels + (size_t)y * p->pitch;
+        if (memcmp(got, ref + (size_t)y * w * 4, (size_t)w * 4)) {
+            for (int x = 0; x < w; x++) {
+                if (memcmp(got + x * 4, ref + ((size_t)y * w + x) * 4, 4)) {
+                    printf("%s: pixel (%d,%d) differs\n", name, x, y);
+                    break;
+                }
+            }
+            rc = -1;
+        }
+    }
+    if (p) {
+        file_free(ops, p);
+    }
+    free(ref);
+    if (!rc) {
+        printf("%s: ok\n", name);
+    }
+    return rc;
+}
+
 /* Odd widths: a file row is padded to 32 bits of the file's own pixel size,
  * which is not the decoder's 4-pixel-aligned pitch.  Every earlier BMP case
  * is 4 pixels wide, where the two happen to agree.  The colour of (x, y) is
@@ -1262,7 +1313,7 @@ emit_png_gray(void)
                           filters, NULL, 0, 0);
 }
 
-/* one bit indexed rows are handed back packed, the palette is not applied */
+/* one bit indexed rows, expanded through the palette */
 static int
 emit_png_indexed(void)
 {
@@ -3831,50 +3882,71 @@ int main(void)
     }
 
     /* png */
+    /* every PNG decodes to B,G,R,A bytes, whatever its colour type */
     if (emit_png_rgba() || check_pixels("png_rgba.png", "PNG", 2, 2,
-            (const struct want_px[]){{0, 0, 1}, {0, 1, 2}, {0, 2, 3},
-                                     {0, 3, 4}, {0, 4, 5}, {0, 5, 6},
-                                     {0, 6, 7}, {0, 7, 8}, {1, 0, 9},
-                                     {1, 1, 10}, {1, 2, 11}, {1, 3, 12},
-                                     {1, 4, 13}, {1, 5, 14}, {1, 6, 15},
+            (const struct want_px[]){{0, 0, 3}, {0, 1, 2}, {0, 2, 1},
+                                     {0, 3, 4}, {0, 4, 7}, {0, 5, 6},
+                                     {0, 6, 5}, {0, 7, 8}, {1, 0, 11},
+                                     {1, 1, 10}, {1, 2, 9}, {1, 3, 12},
+                                     {1, 4, 15}, {1, 5, 14}, {1, 6, 13},
                                      {1, 7, 16}},
             16, 0)) {
         failed++;
     }
     if (emit_png_rgb() || check_pixels("png_rgb.png", "PNG", 2, 2,
-            (const struct want_px[]){{0, 0, 10}, {0, 1, 20}, {0, 2, 30},
-                                     {0, 3, 40}, {0, 4, 50}, {0, 5, 60},
-                                     {0, 6, 0}, {0, 7, 0}, {1, 0, 70},
-                                     {1, 1, 80}, {1, 2, 90}, {1, 3, 100},
-                                     {1, 4, 110}, {1, 5, 120}, {1, 6, 0},
-                                     {1, 7, 0}},
+            (const struct want_px[]){{0, 0, 30}, {0, 1, 20}, {0, 2, 10},
+                                     {0, 3, 255}, {0, 4, 60}, {0, 5, 50},
+                                     {0, 6, 40}, {0, 7, 255}, {1, 0, 90},
+                                     {1, 1, 80}, {1, 2, 70}, {1, 3, 255},
+                                     {1, 4, 120}, {1, 5, 110}, {1, 6, 100},
+                                     {1, 7, 255}},
             16, 0)) {
         failed++;
     }
     if (emit_png_gray() || check_pixels("png_gray.png", "PNG", 4, 2,
-            (const struct want_px[]){{0, 0, 5}, {0, 1, 6}, {0, 2, 7},
-                                     {0, 3, 8}, {1, 0, 9}, {1, 1, 10},
-                                     {1, 2, 11}, {1, 3, 12}},
+            (const struct want_px[]){{0, 0, 5}, {0, 2, 5}, {0, 3, 255},
+                                     {0, 4, 6}, {0, 8, 7}, {0, 12, 8},
+                                     {1, 0, 9}, {1, 4, 10}, {1, 8, 11},
+                                     {1, 14, 12}},
+            10, 0)) {
+        failed++;
+    }
+    /* 0xAA: indices 1,0,1,0,... into a red, green palette */
+    if (emit_png_indexed() || check_pixels("png_idx.png", "PNG", 8, 1,
+            (const struct want_px[]){{0, 0, 0}, {0, 1, 255}, {0, 2, 0},
+                                     {0, 3, 255}, {0, 4, 0}, {0, 5, 0},
+                                     {0, 6, 255}, {0, 31, 255}},
             8, 0)) {
         failed++;
     }
-    if (emit_png_indexed() || check_pixels("png_idx.png", "PNG", 8, 1,
-            (const struct want_px[]){{0, 0, 0xAA}, {0, 1, 0}, {0, 2, 0},
-                                     {0, 3, 0}},
-            4, 0)) {
-        failed++;
-    }
     if (emit_png_gray16() || check_pixels("png_gray16.png", "PNG", 2, 1,
-            (const struct want_px[]){{0, 0, 0x12}, {0, 1, 0x34},
-                                     {0, 2, 0xAB}, {0, 3, 0xCD}},
+            (const struct want_px[]){{0, 0, 0x12}, {0, 2, 0x12},
+                                     {0, 4, 0xAB}, {0, 7, 255}},
             4, 0)) {
         failed++;
     }
+    /* the interlace flag over flat rows: Adam7 needs 19 bytes here, the
+     * stream holds 18, so the file is refused */
     if (emit_png_interlaced() || check_reject("png_interlace.png", "PNG")) {
         failed++;
     }
     if (emit_png_bad_filter() || check_reject("png_badfilter.png", "PNG")) {
         failed++;
+    }
+    {
+        static const struct {
+            const char *name;
+            int w, h;
+        } adam7[] = {
+            {"png_adam7_rgba16", 9, 11},    {"png_adam7_gray2_trns", 17, 5},
+            {"png_adam7_pal4_trns", 13, 9}, {"png_adam7_rgb8_trns", 7, 7},
+            {"png_adam7_graya8", 3, 2},
+        };
+        for (size_t i = 0; i < sizeof(adam7) / sizeof(adam7[0]); i++) {
+            if (check_png_bgra_file(adam7[i].name, adam7[i].w, adam7[i].h)) {
+                failed++;
+            }
+        }
     }
 
     /* tiff */

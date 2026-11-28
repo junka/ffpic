@@ -171,8 +171,9 @@ def make_iloc(items):
 
 
 def make_iloc_v2(items):
-    """iloc version 2: 32-bit item IDs plus the construction method."""
-    body = struct.pack(">BBH", 0x44, 0x00, len(items))
+    """iloc version 2: 32-bit item count and IDs plus the construction
+    method (ISO/IEC 14496-12 8.11.3)."""
+    body = struct.pack(">BBI", 0x44, 0x00, len(items))
     for item_id, extents in items:
         body += struct.pack(">IHHH", item_id, 0, 0, len(extents))
         for offset, length in extents:

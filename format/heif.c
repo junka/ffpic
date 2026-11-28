@@ -165,8 +165,10 @@ int read_HEVCSampleEntry(FILE *f, struct SampleEntry **b)
     struct HEVCSampleEntry *e = (struct HEVCSampleEntry *)*b;
     long entry_start = ftell(f);
     read_VisualSampleEntry(f, &e->sample);
-    assert(e->sample.entry.type == FOURCC2UINT('h', 'v', 'c', '1') ||
-           e->sample.entry.type == FOURCC2UINT('h', 'e', 'v', '1'));
+    if (e->sample.entry.type != FOURCC2UINT('h', 'v', 'c', '1') &&
+        e->sample.entry.type != FOURCC2UINT('h', 'e', 'v', '1')) {
+        return -EINVAL;
+    }
     /* read_hvcc_box() expects a pointer slot, but config is inline here:
      * parse into a temporary and copy the struct so lengthSizeMinusOne and
      * the parameter sets actually land in e->config. */
@@ -362,8 +364,20 @@ pre_read_item(HEIF * h, FILE *f, uint32_t idx)
     if (loc->extent_count <= 0) {
         return;
     }
+    long here = ftell(f);
+    fseek(f, 0, SEEK_END);
+    uint64_t file_size = (uint64_t)ftell(f);
+    fseek(f, here, SEEK_SET);
     for (int i = 0; i < loc->extent_count; i++) {
         total += loc->extents[i].extent_length;
+        /* every extent is a slice of this file (or of idat inside it), so
+         * an item longer than the file is a damaged iloc, not a request
+         * for a multi-gigabyte buffer */
+        if (loc->extents[i].extent_length > file_size || total > file_size) {
+            VERR(heif, "item %u claims %" PRIu64 " bytes of a %" PRIu64 " byte file",
+                 loc->item_id, total, file_size);
+            return;
+        }
     }
     h->items[idx].data = malloc(total ? (size_t)total : 1);
     if (!h->items[idx].data) {
@@ -538,7 +552,10 @@ heif_output_bits(const struct hvcC_box *conf)
 static struct pic *
 heif_pic_alloc(int width, int height, int bits)
 {
-    if (width <= 0 || height <= 0) {
+    /* every item, not only the primary, takes its size from its own ispe;
+     * keep the int pitch arithmetic below in range */
+    if (width <= 0 || height <= 0 || width > 65536 || height > 65536 ||
+        (int64_t)width * height > (1 << 28)) {
         VERR(heif, "item has no usable size: %dx%d", width, height);
         return NULL;
     }
@@ -2044,17 +2061,27 @@ heif_has_sequence_frames(const HEIF *h)
 static struct pic*
 HEIF_load(const char *filename, int skip_flag)
 {
+    FILE *f = mfile_open(filename);
+    if (f == NULL) {
+        return NULL;
+    }
     struct pic *p = pic_alloc(sizeof(HEIF));
     HEIF *h = p->pic;
-    FILE *f = mfile_open(filename);
     fseek(f, 0, SEEK_END);
     int64_t size = ftell(f);
     fseek(f, 0, SEEK_SET);
 
     size -= read_ftyp(f, &h->ftyp);
-    while (size > 0) {
+    while (size >= 8) {
         struct box b;
         uint32_t type = probe_box(f, &b);
+        /* probe_box zeroes the size of a box that is shorter than its own
+         * header or runs past EOF; subtracting 0 would never end the loop */
+        if (b.size < 8 || (int64_t)b.size > size) {
+            VERR(heif, "box %s size %" PRIu64 " runs past the file",
+                 UINT2TYPE(type), b.size);
+            break;
+        }
         VDBG(heif, "TOP: %s, left %"PRIu64", box %"PRIu64"", type2name(type), size, b.size);
         switch (type) {
         case FOURCC2UINT('m', 'e', 't', 'a'):
@@ -2118,6 +2145,15 @@ HEIF_load(const char *filename, int skip_flag)
     if (!skip_flag && has_primary_item(h) &&
         (p->width <= 0 || p->height <= 0)) {
         VERR(heif, "no image size for the primary item");
+        HEIF_free(p);
+        return NULL;
+    }
+    /* ispe is two 32 bit fields; the output buffer is indexed with int
+     * pitches, so refuse a size that cannot be addressed that way (8 bytes
+     * a pixel at 16 bit depth) */
+    if (p->width > 65536 || p->height > 65536 ||
+        (int64_t)p->width * p->height > (1 << 28)) {
+        VERR(heif, "image size %dx%d is too large", p->width, p->height);
         HEIF_free(p);
         return NULL;
     }
@@ -2411,7 +2447,12 @@ HEIF_info(FILE *f, struct pic* p)
                 fprintf(f, "\n\t\tchunk count: %d\n", m->trak[i].mdia.minf.stbl.stco.entry_count);
                 for (uint32_t j = 0; j< m->trak[i].mdia.minf.stbl.stco.entry_count; j++) {
                     fprintf(f, "\t\toffset: 0x%lx\n", (unsigned long)m->trak[i].mdia.minf.stbl.stco.chunk_offset[j]);
-                    fprintf(f, "\t\tsize: 0x%x\n", m->trak[i].mdia.minf.stbl.stsz.entry_size[j]);
+                    /* stco counts chunks and stsz samples; they only line up
+                     * one to one in a well formed one-sample-per-chunk file */
+                    if (j < m->trak[i].mdia.minf.stbl.stsz.sample_count &&
+                        m->trak[i].mdia.minf.stbl.stsz.entry_size) {
+                        fprintf(f, "\t\tsize: 0x%x\n", m->trak[i].mdia.minf.stbl.stsz.entry_size[j]);
+                    }
 
                 }
             }

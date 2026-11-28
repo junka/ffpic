@@ -623,7 +623,9 @@ int read_AV1SampleEntry(FILE *f, struct SampleEntry **b)
     struct AV1SampleEntry *e = (struct AV1SampleEntry *)*b;
     long entry_start = ftell(f);
     read_VisualSampleEntry(f, &e->sample);
-    assert(e->sample.entry.type == FOURCC2UINT('a', 'v', '0', '1'));
+    if (e->sample.entry.type != FOURCC2UINT('a', 'v', '0', '1')) {
+        return -EINVAL;
+    }
     /* read_av1c_box() expects a pointer slot, but config is inline here */
     struct av1C_box *ab = NULL;
     read_av1c_box(f, (struct box **)&ab);

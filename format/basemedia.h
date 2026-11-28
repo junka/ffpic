@@ -6,6 +6,7 @@
 extern "C" {
 #endif
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -119,7 +120,7 @@ struct item_location {
     uint16_t data_ref_id;
 
     uint64_t base_offset;
-    int16_t extent_count;
+    uint16_t extent_count;
     struct item_extent * extents;
 };
 
@@ -750,13 +751,22 @@ int read_moov_box(FILE *f, struct moov_box *b);
 
 int read_meta_box(FILE *f, struct meta_box *meta);
 
+/* Read a box header and insist it is the box the caller expects.  A damaged
+ * file can put anything where a box should be; that is an input error for
+ * the reader to report, not an assertion to abort on (and in a release
+ * build, where assert() is compiled out, not something to parse as if it
+ * matched). */
 #define FFREAD_BOX_ST(b, f, fourcc) \
     read_box(f, b); \
-    assert(b->type == fourcc)
+    if ((b)->type != (fourcc)) { \
+        return -EINVAL; \
+    }
 
 #define FFREAD_BOX_FULL(b, f, fourcc) \
     read_full_box(f, b); \
-    assert(b->type == fourcc)
+    if ((b)->type != (fourcc)) { \
+        return -EINVAL; \
+    }
 
 void free_meta_box(struct meta_box *b);
 void free_moov_box(struct moov_box *b);

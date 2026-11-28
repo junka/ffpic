@@ -86,6 +86,28 @@ read_box(FILE *f, void * d)
     return b->type;
 }
 
+/* A count read from a box says how many entries follow it, and no more than
+ * the rest of the file can hold are real.  Clamping to that keeps a damaged
+ * count from driving a huge allocation, or a loop that spends minutes
+ * "reading" zeros past EOF.  A valid file is never affected. */
+static uint32_t
+fit_count(FILE *f, const char *what, uint64_t count, size_t entry_bytes)
+{
+    long cur = ftell(f);
+    fseek(f, 0, SEEK_END);
+    long end = ftell(f);
+    fseek(f, cur, SEEK_SET);
+    uint64_t left = (cur >= 0 && end > cur) ? (uint64_t)(end - cur) : 0;
+    uint64_t max = left / (entry_bytes ? entry_bytes : 1);
+    (void)what;   /* only the error log uses it */
+    if (count > max) {
+        VERR(basemedia, "%s: %" PRIu64 " entries, the file has room for %" PRIu64,
+             what, count, max);
+        return (uint32_t)max;
+    }
+    return (uint32_t)count;
+}
+
 uint32_t
 probe_box(FILE *f, void *d)
 {
@@ -191,7 +213,12 @@ read_hdlr_box(FILE *f, struct hdlr_box *b)
     FFREAD(&b->handler_type, 4, 1, f);
     FFREAD(b->reserved, 4, 3, f);
     if (b->size > 32) {
-        b->name = malloc(b->size - 32);
+        /* the name is meant to be NUL terminated but a file need not be;
+         * keep one extra byte so it is always safe to print */
+        b->name = calloc(1, b->size - 32 + 1);
+        if (!b->name) {
+            return -ENOMEM;
+        }
         FFREAD(b->name, 1, b->size - 32, f);
     } else {
         fseek(f, 1, SEEK_CUR);
@@ -211,10 +238,24 @@ read_iloc_box(FILE *f, struct iloc_box *b)
     b->base_offset_size = a >> 4;
     b->index_size = a & 0xf;
 
-    b->item_count = read_u16(f);
+    /* item_count is 32 bits from version 2 on; nothing here indexes more
+     * than 16 bits worth of items, so a larger count is refused */
+    uint32_t count = b->version < 2 ? read_u16(f) : read_u32(f);
+    if (count > UINT16_MAX) {
+        VERR(basemedia, "iloc: %u items is more than supported", count);
+        count = 0;
+    }
+    /* every item carries at least its id, data_reference_index and
+     * extent_count */
+    b->item_count = (uint16_t)fit_count(f, "iloc items", count,
+                                        (b->version < 2 ? 2 : 4) + 2 + 2);
     VDBG(basemedia, "iloc: item count %d", b->item_count);
 
-    b->items = calloc(b->item_count, sizeof(struct item_location));
+    b->items = calloc(b->item_count ? b->item_count : 1, sizeof(struct item_location));
+    if (!b->items) {
+        b->item_count = 0;
+        return b->size;
+    }
     for (int i = 0; i < b->item_count; i ++) {
         if (b->version < 2) {
             b->items[i].item_id = read_u16(f);
@@ -230,8 +271,16 @@ read_iloc_box(FILE *f, struct iloc_box *b)
         } else if (b->base_offset_size == 8) {
             b->items[i].base_offset =  read_u64(f);
         }
-        b->items[i].extent_count = read_u16(f);
-        b->items[i].extents = calloc(b->items[i].extent_count, sizeof(struct item_extent));
+        b->items[i].extent_count = (uint16_t)fit_count(f, "iloc extents",
+            read_u16(f), b->offset_size + b->length_size +
+            ((b->version == 1 || b->version == 2) ? b->index_size : 0));
+        b->items[i].extents = calloc(b->items[i].extent_count ? b->items[i].extent_count : 1,
+                                     sizeof(struct item_extent));
+        if (!b->items[i].extents) {
+            b->items[i].extent_count = 0;
+            b->item_count = (uint16_t)(i + 1);
+            break;
+        }
         for (int j = 0; j < b->items[i].extent_count; j ++) {
             if ((b->version == 1 || b->version == 2) && b->index_size > 0) {
                 if (b->index_size == 4) {
@@ -347,10 +396,22 @@ read_iinf_box(FILE *f, struct iinf_box *b)
     } else {
         b->entry_count = read_u16(f);
     }
+    b->entry_count = fit_count(f, "iinf", b->entry_count, 12);
     b->item_infos = calloc(b->entry_count, sizeof(struct infe_box));
     VDBG(basemedia, "IINF: entry_count %d", b->entry_count);
     for (uint32_t i = 0; i < b->entry_count; i ++) {
+        /* the entries are back to back infe boxes; stop at the first one
+         * that is not, rather than parse whatever is there as one */
+        struct box c;
+        long pos = ftell(f);
+        if (probe_box(f, &c) != FOURCC2UINT('i', 'n', 'f', 'e')) {
+            VERR(basemedia, "IINF: entry %u of %u is not an infe box", i,
+                 b->entry_count);
+            b->entry_count = i;
+            break;
+        }
         read_infe_box(f, b->item_infos + i);
+        fseek(f, pos + (long)c.size, SEEK_SET);
     }
     return b->size;
 }
@@ -398,7 +459,7 @@ read_itemtype_box(FILE *f, struct itemtype_ref_box *b, int version)
     } else if (version == 1) {
         b->from_item_id = read_u32(f);
     }
-    b->ref_count = read_u16(f);
+    b->ref_count = (uint16_t)fit_count(f, "iref", read_u16(f), version ? 4 : 2);
     VDBG(basemedia, "from_item_id %d, itemtype count %d",
            b->from_item_id, b->ref_count);
     b->to_item_ids = calloc(b->ref_count, sizeof(uint32_t));
@@ -418,19 +479,29 @@ int
 read_iref_box(FILE *f, struct iref_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('i', 'r', 'e', 'f'));
-    int sz = b->size - 12;
+    /* walk the child boxes by their own declared sizes and stop at the first
+     * one that is too short or overruns the iref box: counting down a size
+     * that a lying child overshoots never reaches zero */
+    int64_t end = (int64_t)ftell(f) + (b->size > 12 ? (int64_t)b->size - 12 : 0);
 
-    while (sz) {
-        if (b->refs_count == 0) {
-            b->refs = calloc(1, sizeof(struct itemtype_ref_box));
-        } else {
-            b->refs = realloc(b->refs, sizeof(struct itemtype_ref_box) *
-                                           (b->refs_count+1));
+    while ((int64_t)ftell(f) + 8 <= end && !feof(f)) {
+        int64_t pos = ftell(f);
+        struct itemtype_ref_box *refs = realloc(
+            b->refs, sizeof(struct itemtype_ref_box) * (b->refs_count + 1));
+        if (!refs) {
+            break;
         }
-        int l = read_itemtype_box(f, b->refs + b->refs_count, b->version);
+        b->refs = refs;
+        struct itemtype_ref_box *r = b->refs + b->refs_count;
+        memset(r, 0, sizeof(*r));
+        read_itemtype_box(f, r, b->version);
         b->refs_count++;
-        sz -= l;
+        if (r->size < 8 || pos + (int64_t)r->size > end) {
+            break;
+        }
+        fseek(f, (long)(pos + r->size), SEEK_SET);
     }
+    fseek(f, (long)end, SEEK_SET);
     return b->size;
 }
 
@@ -635,7 +706,7 @@ static int
 read_ipma_box(FILE *f, struct ipma_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('i', 'p', 'm', 'a'));
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "ipma", read_u32(f), (b->version < 1 ? 2 : 4) + 1);
     b->entries = calloc(b->entry_count, sizeof(struct ipma_item));
     VDBG(basemedia, "IPMA: entry_count %d", b->entry_count);
     for (uint32_t i = 0; i < b->entry_count; i ++) {
@@ -729,7 +800,7 @@ read_ipro_box(FILE *f, struct ipro_box *b)
 int read_dref_box(FILE *f, struct dref_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('d', 'r', 'e', 'f'));
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "dref", read_u32(f), 12);
     // VDBG(basemedia, "dinf %d, dref %d, count %d", b->size, b->size, b->entry_count);
     b->entries = calloc(b->entry_count, sizeof(struct DataEntryBox));
     for (int i = 0; i < (int)b->entry_count; i++) {
@@ -832,7 +903,9 @@ int read_VisualSampleEntry(FILE *f, struct VisualSampleEntry *e) {
     FFREAD(e->compressorname, 1, 32, f);
     e->depth = read_u16(f);
     e->pre_defined2 = read_u16(f);
-    assert(e->pre_defined2 == -1);
+    if (e->pre_defined2 != -1) {
+        VDBG(basemedia, "sample entry pre_defined %d, spec says -1", e->pre_defined2);
+    }
     // probe_box(f, void *d)
 
     return 0;
@@ -844,9 +917,20 @@ int read_stsd_box(FILE *f, struct stsd_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('s', 't', 's', 'd'));
     b->entry_count = read_u32(f);
+    /* entries[] is a fixed table; a still image track has one entry, so a
+     * count beyond the table is a damaged box, not something to honour */
+    if (b->entry_count > sizeof(b->entries) / sizeof(b->entries[0])) {
+        VERR(basemedia, "stsd: %u sample entries, at most %zu supported",
+             b->entry_count, sizeof(b->entries) / sizeof(b->entries[0]));
+        b->entry_count = 0;
+        return b->size;
+    }
     for (uint32_t i = 0; i < b->entry_count; i++) {
         struct box p;
-        probe_box(f, &p);
+        if (!probe_box(f, &p)) {
+            b->entry_count = i;
+            break;
+        }
         struct SampleEntry *e = NULL;
         if (p.type == FOURCC2UINT('h', 'v', 'c', '1') ||
             p.type == FOURCC2UINT('h', 'e', 'v', '1')) {
@@ -868,7 +952,7 @@ int read_stsd_box(FILE *f, struct stsd_box *b)
 int read_co64_box(FILE *f, struct stco_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('c', 'o', '6', '4'));
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "co64", read_u32(f), 8);
     free(b->chunk_offset);
     b->chunk_offset = calloc(b->entry_count, sizeof(uint64_t));
     for (uint32_t i = 0; i < b->entry_count; i++) {
@@ -882,6 +966,7 @@ int read_co64_box(FILE *f, struct stco_box *b)
 int read_stdp_box(FILE *f, struct stdp_box *b, int sample_count)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('s', 't', 'd', 'p'));
+    sample_count = (int)fit_count(f, "stdp", sample_count > 0 ? (uint64_t)sample_count : 0, 2);
     b->priority = calloc(sample_count, 2);
     for (int i = 0; i < sample_count; i++) {
         b->priority[i] = read_u16(f);
@@ -892,7 +977,7 @@ int read_stdp_box(FILE *f, struct stdp_box *b, int sample_count)
 int read_stts_box(FILE *f, struct stts_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('s', 't', 't', 's'));
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "stts", read_u32(f), 8);
     VDBG(basemedia, "%s size %" PRIu64 ", entry_count %d", type2name(b->type), b->size,
            b->entry_count);
     if (b->entry_count) {
@@ -909,7 +994,7 @@ int read_stts_box(FILE *f, struct stts_box *b)
 int read_ctts_box(FILE *f, struct ctts_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('c', 't', 't', 's'));
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "ctts", read_u32(f), 8);
     b->sample_count = calloc(b->entry_count, 4);
     b->sample_offset = calloc(b->entry_count, 4);
     for (uint32_t i = 0; i < b->entry_count; i++) {
@@ -922,7 +1007,7 @@ int read_ctts_box(FILE *f, struct ctts_box *b)
 int read_stsc_box(FILE *f, struct stsc_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('s', 't', 's', 'c'));
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "stsc", read_u32(f), 12);
     VDBG(basemedia, "%s size %" PRIu64 ", entry_count %d", type2name(b->type), b->size,
            b->entry_count);
 
@@ -941,7 +1026,7 @@ int read_stsc_box(FILE *f, struct stsc_box *b)
 int read_stco_box(FILE *f, struct stco_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('s', 't', 'c', 'o'));
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "stco", read_u32(f), 4);
     VDBG(basemedia, "%s size %" PRIu64 ", entry_count %d", type2name(b->type), b->size,
            b->entry_count);
 
@@ -956,7 +1041,7 @@ int read_stsz_box(FILE *f, struct stsz_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('s', 't', 's', 'z'));
     b->sample_size = read_u32(f);
-    b->sample_count = read_u32(f);
+    b->sample_count = fit_count(f, "stsz", read_u32(f), b->sample_size ? 1 : 4);
     VDBG(basemedia, "%s size %" PRIu64 ", sample_size %d, sample_count %d",
            type2name(b->type), b->size, b->sample_size, b->sample_count);
 
@@ -976,7 +1061,7 @@ int read_stsz_box(FILE *f, struct stsz_box *b)
 int read_stss_box(FILE *f, struct stss_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('s', 't', 's', 's'));
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "stss", read_u32(f), 4);
     b->sample_number = calloc(b->entry_count, 4);
     for (uint32_t i = 0; i < b->entry_count; i++) {
         b->sample_number[i] = read_u32(f);
@@ -998,7 +1083,7 @@ int read_sgpd_box(FILE *f, struct sgpd_box *b)
     VDBG(basemedia, "SGPD: version %d, name %s, default_length %d", b->version,
            type2name(b->grouping_type), b->default_length);
 
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "sgpd", read_u32(f), 1);
     VDBG(basemedia, "size %" PRIu64 ", name %s, count %d", b->size,
            type2name(b->grouping_type), b->entry_count);
     b->description_length = calloc(b->entry_count, 4);
@@ -1024,7 +1109,7 @@ int read_sbgp_box(FILE *f, struct sbgp_box *b)
     if (b->version == 1) {
         b->grouping_type_parameter = read_u32(f);
     }
-    b->entry_count = read_u32(f);
+    b->entry_count = fit_count(f, "sbgp", read_u32(f), 8);
     VDBG(basemedia, "size %" PRIu64 ", name %s, count %d", b->size,
            type2name(b->grouping_type), b->entry_count);
     if (b->entry_count) {
@@ -1041,7 +1126,13 @@ int read_sbgp_box(FILE *f, struct sbgp_box *b)
 int read_stbl_box(FILE *f, struct stbl_box *b)
 {
     FFREAD_BOX_ST(b, f, FOURCC2UINT('s', 't', 'b', 'l'));
+    long stsd_pos = ftell(f);
     read_stsd_box(f, &b->stsd);
+    /* continue after the stsd box as declared, however much of it the
+     * sample entry readers consumed (or refused to) */
+    if (b->stsd.size >= 8) {
+        fseek(f, stsd_pos + (long)b->stsd.size, SEEK_SET);
+    }
     int64_t s = b->size - 8 - b->stsd.size;
     while (s > 0) {
         struct box p;
@@ -1141,7 +1232,12 @@ int read_mdia_box(FILE *f, struct mdia_box *b)
         read_elng_box(f, &b->elng);
     }
     read_minf_box(f, &b->minf);
-    assert(b->size - b->minf.size - b->mdhd.size - b->hdlr.size == 8);
+    /* mdhd + hdlr + minf should fill the box exactly; a file where they do
+     * not is damaged or carries boxes we skip, neither a reason to abort */
+    if (b->size - b->minf.size - b->mdhd.size - b->hdlr.size != 8) {
+        VDBG(basemedia, "MDIA: %" PRIu64 " bytes not covered by mdhd/hdlr/minf",
+             b->size - b->minf.size - b->mdhd.size - b->hdlr.size - 8);
+    }
     return b->size;
 }
 
@@ -1336,17 +1432,15 @@ void free_iloc_box(struct iloc_box *b)
 
 void free_iinf_box(struct iinf_box *b)
 {
-    if (b->entry_count) {
-        for (uint32_t i = 0; i < b->entry_count; i++) {
-            if (b->item_infos[i].item_name)
-                free(b->item_infos[i].item_name);
-            if (b->item_infos[i].content_type)
-                free(b->item_infos[i].content_type);
-            if (b->item_infos[i].content_encoding)
-                free(b->item_infos[i].content_encoding);
-        }
-        free(b->item_infos);
+    /* the table is allocated for the count the box declared, which a
+     * damaged box may have cut down to zero since */
+    for (uint32_t i = 0; b->item_infos && i < b->entry_count; i++) {
+        free(b->item_infos[i].item_name);
+        free(b->item_infos[i].content_type);
+        free(b->item_infos[i].content_encoding);
     }
+    free(b->item_infos);
+    b->item_infos = NULL;
 }
 
 void free_idat_box(struct idat_box *b)

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "colorspace.h"
 #include "file.h"
 #include "jp2.h"
 #include "utils.h"
@@ -3213,6 +3214,72 @@ check_webp_lossless_file(const char *name, int want_w, int want_h)
     return rc;
 }
 
+/* WebP alpha is lossless at the default alpha quality, so the decoded alpha
+ * byte of every pixel must equal the source plane exactly.  Fixtures come
+ * from tests/gen_webp_alpha_samples.py: lossy frames with ALPH chunks (VP8L
+ * compressed, and raw under each of the four filter methods) and a VP8L
+ * image with is_alpha_used.  37x23 keeps the lossy pitch wider than the
+ * width. */
+static int
+check_webp_alpha_file(const char *name)
+{
+    enum { W = 37, H = 23 };
+    char path[512], refpath[512];
+    uint8_t ref[W * H];
+    struct file_ops *ops;
+    struct pic *p;
+    FILE *f;
+    int rc = 0;
+
+    snprintf(path, sizeof(path), "%s/%s.webp", TEST_DATA_DIR, name);
+    snprintf(refpath, sizeof(refpath), "%s/%s.alpha", TEST_DATA_DIR, name);
+    f = fopen(refpath, "rb");
+    if (!f || fread(ref, 1, sizeof(ref), f) != sizeof(ref)) {
+        printf("%s: cannot read %s\n", name, refpath);
+        if (f) {
+            fclose(f);
+        }
+        return -1;
+    }
+    fclose(f);
+
+    ops = file_probe(path);
+    if (!ops || strcmp(ops->name, "WEBP") != 0) {
+        printf("%s: not detected as WEBP\n", name);
+        return -1;
+    }
+    p = file_load(ops, path, 0);
+    if (!p) {
+        printf("%s: WEBP decoder rejected it\n", name);
+        return -1;
+    }
+    if (p->width != W || p->height != H || !p->pixels) {
+        printf("%s: got %dx%d, expected %dx%d\n", name, p->width, p->height,
+               W, H);
+        rc = -1;
+    } else if (p->format != CS_PIXELFORMAT_BGRA_BYTES) {
+        printf("%s: pixel format 0x%x does not carry alpha\n", name,
+               (unsigned)p->format);
+        rc = -1;
+    }
+    for (int y = 0; y < H && !rc; y++) {
+        const uint8_t *row = (const uint8_t *)p->pixels + (size_t)y * p->pitch;
+        for (int x = 0; x < W; x++) {
+            if (row[4 * x + 3] != ref[y * W + x]) {
+                printf("%s: alpha at (%d,%d) is %d, source %d\n", name, x, y,
+                       row[4 * x + 3], ref[y * W + x]);
+                rc = -1;
+                break;
+            }
+        }
+    }
+    file_free(ops, p);
+    if (!rc) {
+        printf("%s: ok\n", name);
+    }
+    return rc;
+}
+
 /* A VP8X canvas larger than the VP8L image under it: every consumer walks
  * p->height rows of p->pitch bytes, so the reader has to refuse the container
  * instead of handing out rows that run past the decoded pixels.  The fixture
@@ -3965,6 +4032,18 @@ int main(void)
     }
     if (check_webp_lossless_file("webp_lossless_cache", 32, 24)) {
         failed++;
+    }
+    {
+        static const char *const alpha_samples[] = {
+            "webp_alpha_vp8l",   "webp_alpha_raw_f0", "webp_alpha_raw_f1",
+            "webp_alpha_raw_f2", "webp_alpha_raw_f3", "webp_lossless_alpha",
+        };
+        for (size_t i = 0; i < sizeof(alpha_samples) / sizeof(alpha_samples[0]);
+             i++) {
+            if (check_webp_alpha_file(alpha_samples[i])) {
+                failed++;
+            }
+        }
     }
     if (emit_webp_truncated() || check_reject("webp_short.webp", "WEBP")) {
         failed++;

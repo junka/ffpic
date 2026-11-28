@@ -385,8 +385,13 @@ static int vp8l_read_huff_code(struct bits_vec *v, int alphabet_size,
     int ok = 0;
     int size = 0;
 
-    /* code_lengths buffer: alphabet_size ints, 0 means "not used" */
-    int *code_lengths = calloc(alphabet_size, sizeof(int));
+    /* code_lengths buffer, 0 means "not used".  A simple code names its
+     * symbols with up to 8 bits whatever the alphabet, and the distance
+     * alphabet only has 40 entries, so keep room for 256 like libwebp does;
+     * the table below is built from the first alphabet_size entries only,
+     * which drops a symbol that is out of range. */
+    int *code_lengths = calloc(alphabet_size > 256 ? alphabet_size : 256,
+                               sizeof(int));
     if (!code_lengths) return -1;
 
     int simple_code = READ_BIT(v);

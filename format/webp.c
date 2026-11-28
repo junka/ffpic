@@ -2035,6 +2035,7 @@ int WEBP_read_lossless(WEBP *w, FILE *f)
     }
     VINFO(webp, "VP8L %dx%d alpha %d version %d", width, height,
           is_alpha_used, version_num);
+    w->has_alpha = is_alpha_used;
     w->fi.width = width;
     w->fi.height = height;
     w->data = malloc((size_t)width * height * 4);
@@ -2057,19 +2058,148 @@ int WEBP_read_lossless(WEBP *w, FILE *f)
     return 0;
 }
 
-static struct pic* 
+/* Read the ALPH chunk whose fourcc has already been consumed.  The chunk is
+ * [size (4B)][header (1B)][alpha bitstream (size - 1 B)][pad to even]; only
+ * the bitstream is kept, decoding waits for the VP8 frame after it. */
+static int WEBP_read_alpha(WEBP *w, FILE *f)
+{
+    fseek(f, -4, SEEK_CUR);
+    FFREAD(&w->alpha, sizeof(struct webp_alpha), 1, f);
+    if (w->alpha.size < 1 || w->alpha_data) {
+        VERR(webp, "bad or duplicate ALPH chunk, size %u", w->alpha.size);
+        return -1;
+    }
+    w->alpha_len = w->alpha.size - 1;
+    w->alpha_data = malloc(w->alpha_len ? w->alpha_len : 1);
+    if (!w->alpha_data) {
+        return -1;
+    }
+    if (w->alpha_len && fread(w->alpha_data, w->alpha_len, 1, f) != 1) {
+        VERR(webp, "ALPH chunk runs past the file");
+        return -1;
+    }
+    if (w->alpha.size & 1) {
+        fseek(f, 1, SEEK_CUR);
+    }
+    VINFO(webp, "ALPH compression %d filter %d, %u bytes", w->alpha.compression,
+          w->alpha.filter, w->alpha_len);
+    return 0;
+}
+
+/* Decode the ALPH plane into byte 3 of each BGRA pixel of the lossy frame.
+ * compression 0 is raw bytes, 1 is a VP8L image stream without its header
+ * whose green channel holds alpha.  Filtering is undone afterwards. */
+static int WEBP_apply_alpha(WEBP *w, uint8_t *pixels, int pitch, int width,
+                            int height)
+{
+    size_t n = (size_t)width * height;
+    uint8_t *plane = malloc(n);
+    if (!plane) {
+        return -1;
+    }
+    if (w->alpha.compression == 0) {
+        if (w->alpha_len < n) {
+            VERR(webp, "raw alpha has %u bytes, need %zu", w->alpha_len, n);
+            free(plane);
+            return -1;
+        }
+        memcpy(plane, w->alpha_data, n);
+    } else if (w->alpha.compression == 1) {
+        uint32_t *argb = malloc(n * sizeof(uint32_t));
+        /* bits_vec takes ownership of the payload and frees it */
+        struct bits_vec *v = argb ? bits_vec_alloc(w->alpha_data, (int)w->alpha_len,
+                                                   BITS_LSB) : NULL;
+        if (!v) {
+            free(argb);
+            free(plane);
+            return -1;
+        }
+        w->alpha_data = NULL;
+        w->alpha_len = 0;
+        int ret = vp8l_decode_image(v, width, height, 0, argb);
+        bits_vec_free(v);
+        if (ret < 0) {
+            VERR(webp, "lossless alpha bitstream failed to decode");
+            free(argb);
+            free(plane);
+            return -1;
+        }
+        for (size_t i = 0; i < n; i++) {
+            plane[i] = (argb[i] >> 8) & 0xff;
+        }
+        free(argb);
+    } else {
+        VERR(webp, "unknown alpha compression %d", w->alpha.compression);
+        free(plane);
+        return -1;
+    }
+
+    /* filter 1 horizontal, 2 vertical, 3 gradient.  Whatever the method, the
+     * top row predicts from the left and the left column from above; (0,0)
+     * predicts from 0. */
+    int filter = w->alpha.filter;
+    for (int y = 0; y < height && filter; y++) {
+        uint8_t *row = plane + (size_t)y * width;
+        uint8_t *up = row - width;
+        for (int x = 0; x < width; x++) {
+            int pred;
+            if (x == 0 && y == 0) {
+                pred = 0;
+            } else if (y == 0) {
+                pred = row[x - 1];
+            } else if (x == 0) {
+                pred = up[0];
+            } else if (filter == 1) {
+                pred = row[x - 1];
+            } else if (filter == 2) {
+                pred = up[x];
+            } else {
+                pred = row[x - 1] + up[x] - up[x - 1];
+                pred = pred < 0 ? 0 : (pred > 255 ? 255 : pred);
+            }
+            row[x] = (uint8_t)(row[x] + pred);
+        }
+    }
+
+    for (int y = 0; y < height; y++) {
+        uint8_t *dst = pixels + (size_t)y * pitch + 3;
+        const uint8_t *src = plane + (size_t)y * width;
+        for (int x = 0; x < width; x++) {
+            dst[4 * x] = src[x];
+        }
+    }
+    free(plane);
+    w->has_alpha = 1;
+    return 0;
+}
+
+static struct pic *
+WEBP_load_fail(struct pic *p, FILE *f)
+{
+    WEBP *w = p->pic;
+    free(w->alpha_data);
+    free(w->data);
+    pic_free(p);
+    if (f) {
+        fclose(f);
+    }
+    return NULL;
+}
+
+static struct pic*
 WEBP_load(const char *filename, int skip_flag UNUSED)
 {
+    FILE *f = mfile_open(filename);
+    if (f == NULL) {
+        return NULL;
+    }
     struct pic *p = pic_alloc(sizeof(WEBP));
     WEBP *w = p->pic;
-    FILE *f = mfile_open(filename);
     // read riff 12 bytes header
     FFREAD_IGNORE(&w->header, sizeof(w->header), 1, f);
     if (w->header.riff != CHUNCK_HEADER("RIFF") ||
         w->header.webp != CHUNCK_HEADER("WEBP")) {
-        pic_free(p);
-        fclose(f);
-        return NULL;
+        return WEBP_load_fail(p, f);
     }
 
     uint32_t chead;
@@ -2077,36 +2207,26 @@ WEBP_load(const char *filename, int skip_flag UNUSED)
     /* the two payloads below lay their pixels out differently: VP8 works on
      * 16 pixel macroblocks and pads, VP8L stores the image tight */
     int lossless = 0;
-    while (!feof(f)) {
-        FFREAD_IGNORE(&chead, 4, 1, f);
+    while (fread(&chead, 4, 1, f) == 1) {
         if (chead == CHUNCK_HEADER("VP8X")) {
             fseek(f, -4, SEEK_CUR);
-            FFREAD_IGNORE(&w->vp8x, sizeof(struct webp_vp8x), 1, f);
-            VINFO(webp, "VP8X\n");
-            if (w->vp8x.size != sizeof(struct webp_vp8x) - 8) {
-                pic_free(p);
-                fclose(f);
-                return NULL;
+            if (fread(&w->vp8x, sizeof(struct webp_vp8x), 1, f) != 1 ||
+                w->vp8x.size != sizeof(struct webp_vp8x) - 8) {
+                return WEBP_load_fail(p, f);
             }
-            p->height = READ_UINT24(w->vp8x.canvas_height);
-            p->width = READ_UINT24(w->vp8x.canvas_width);
+            VINFO(webp, "VP8X\n");
+            p->height = READ_UINT24(w->vp8x.canvas_height) + 1;
+            p->width = READ_UINT24(w->vp8x.canvas_width) + 1;
         } else if (chead == CHUNCK_HEADER("ALPH")) {
-            fseek(f, -4, SEEK_CUR);
-            FFREAD_IGNORE(&w->alpha, sizeof(struct webp_alpha), 1, f);
-            VINFO(webp, "ALPH\n");
-            if (w->alpha.size != sizeof(struct webp_alpha) - 8) {
-                pic_free(p);
-                fclose(f);
-                return NULL;
+            if (WEBP_read_alpha(w, f) < 0) {
+                return WEBP_load_fail(p, f);
             }
         } else if (chead == CHUNCK_HEADER("VP8 ")) {
             //VP8 data chuck
             fseek(f, -4, SEEK_CUR);
             FFREAD_IGNORE(&w->vp8, sizeof(struct webp_vp8), 1, f);
             if (WEBP_read_frame(w, f) < 0) {
-                pic_free(p);
-                fclose(f);
-                return NULL;
+                return WEBP_load_fail(p, f);
             }
             break;
         } else if (chead == CHUNCK_HEADER("VP8L")) {
@@ -2115,9 +2235,7 @@ WEBP_load(const char *filename, int skip_flag UNUSED)
             FFREAD_IGNORE(&w->vp8l, sizeof(struct webp_vp8l), 1, f);
             VINFO(webp, "VP8L\n");
             if (WEBP_read_lossless(w, f) < 0) {
-                pic_free(p);
-                fclose(f);
-                return NULL;
+                return WEBP_load_fail(p, f);
             }
             /* VP8L header carries exact dims, no macroblock padding */
             if (!p->width)  p->width  = w->fi.width;
@@ -2125,9 +2243,11 @@ WEBP_load(const char *filename, int skip_flag UNUSED)
             lossless = 1;
             break;
         } else {
-            // skip other chuck as optional
-            FFREAD_IGNORE(&chunk_size, 4, 1, f);
-            fseek(f, chunk_size, SEEK_CUR);
+            // skip other chuck as optional; RIFF pads odd sized chunks
+            if (fread(&chunk_size, 4, 1, f) != 1) {
+                break;
+            }
+            fseek(f, (long)chunk_size + (chunk_size & 1), SEEK_CUR);
         }
     }
 
@@ -2157,12 +2277,18 @@ WEBP_load(const char *filename, int skip_flag UNUSED)
     if ((size_t)p->pitch * (size_t)p->height > w->data_len) {
         VERR(webp, "canvas %dx%d does not fit the %zu decoded bytes\n",
              p->width, p->height, w->data_len);
-        free(w->data);
-        pic_free(p);
-        return NULL;
+        return WEBP_load_fail(p, NULL);
     }
+    /* ALPH only accompanies a lossy frame; its plane covers the canvas */
+    if (w->alpha_data && !lossless) {
+        if (WEBP_apply_alpha(w, w->data, p->pitch, p->width, p->height) < 0) {
+            return WEBP_load_fail(p, NULL);
+        }
+    }
+    free(w->alpha_data);
+    w->alpha_data = NULL;
     p->pixels = w->data;
-    p->format = CS_PIXELFORMAT_RGB888;
+    p->format = w->has_alpha ? CS_PIXELFORMAT_BGRA_BYTES : CS_PIXELFORMAT_RGB888;
 
     return p;
 }
@@ -2170,9 +2296,8 @@ WEBP_load(const char *filename, int skip_flag UNUSED)
 void WEBP_free(struct pic *p)
 {
     WEBP *w = (WEBP *)p->pic;
-    if (w->data) {
-        free(w->data);
-    }
+    free(w->data);
+    free(w->alpha_data);
     pic_free(p);
 }
 
@@ -2188,8 +2313,8 @@ WEBP_info(FILE *f, struct pic* p)
         fprintf(f, "Chunk VP8X length %d:\n", w->vp8x.size);
         fprintf(f, "\tVP8X icc %d, alpha %d, exif %d, xmp %d, animation %d\n",
             w->vp8x.icc, w->vp8x.alpha, w->vp8x.exif_metadata, w->vp8x.xmp_metadata, w->vp8x.animation);
-        fprintf(f, "\tVP8X canvas witdth %d, height %d\n", READ_UINT24(w->vp8x.canvas_width),
-            READ_UINT24(w->vp8x.canvas_height));
+        fprintf(f, "\tVP8X canvas width %d, height %d\n", READ_UINT24(w->vp8x.canvas_width) + 1,
+            READ_UINT24(w->vp8x.canvas_height) + 1);
     }
     if (w->vp8.vp8 == CHUNCK_HEADER("VP8 ")) {
         fprintf(f, "Chunk VP8  length %d:\n", w->vp8.size);

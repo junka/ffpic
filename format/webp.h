@@ -310,6 +310,12 @@ typedef struct {
 
     uint8_t *data;
     size_t data_len;  /* bytes actually allocated for data */
+
+    /* ALPH payload after its one byte header, kept until the VP8 frame that
+     * follows it has been decoded and the plane can be written into it */
+    uint8_t *alpha_data;
+    uint32_t alpha_len;
+    int has_alpha;    /* decoded pixels carry a meaningful alpha byte */
 } WEBP;
 
 void WEBP_init(void);

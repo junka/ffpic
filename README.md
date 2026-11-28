@@ -32,7 +32,7 @@ JPEG as they do not require DCT or entropy coding.
 
 | Name  |          Status          | Notes |
 |:-----:|:------------------------:|:------|
-|  GIF  |          Partial          | Graphics Interchange Format: static decode fully correct — animated frames are queued for downstream consumers but do **not** honour disposal methods (spec 89a methods 2/3/4), do **not** expose per-frame `duration_ms` from the delay-time field, do **not** skip transparent-colour indices, and do **not** de-interlace interlaced frames |
+|  GIF  |            Full           | Graphics Interchange Format: static and animated; frames are composed on the logical screen honouring the 89a disposal methods, transparent-colour index and interlace flag, and carry their delay time as the frame duration |
 |  PNG  |            Full           | Portable Network Graphics (deflate + predictor filter) |
 |  BMP  |            Full           | Microsoft BMP image (also used as the bundled writer) |
 |  PBM  |            Full           | Portable BitMap (black/white) |
@@ -40,20 +40,20 @@ JPEG as they do not require DCT or entropy coding.
 |  PPM  |            Full           | Portable PixelMap |
 |  PAM  |            Full           | Portable Arbitrary Map |
 |  TGA  |            Full           | Truevision Targa |
-| TIFF  |            Full           | Tag Image File Format (little-endian II only) |
+| TIFF  |            Full           | Tag Image File Format, little- (II) and big-endian (MM): 8-bit RGB / grey / bilevel strips, uncompressed, LZW or PackBits, horizontal predictor |
 |  JPG  |            Full           | JPEG: baseline, sequential and progressive, 8-bit, DC and AC Huffman tables |
-|  ICO  |            Full           | Windows icon directory + embedded BMP |
+|  ICO  |          Partial          | Windows icon directory + embedded BMP; PNG-compressed entries (what most current tools write) are not decoded |
 |  EXR  |            Full           | OpenEXR half/float pixel channels |
-| WEBP  |            Full           | Google WebP: lossy (VP8 bitstream) + lossless (VP8L substream; meta Huffman and compressed alpha plane paths are intentionally unimplemented) |
+| WEBP  |            Full           | Google WebP stills: lossy (VP8) with its `ALPH` alpha plane (raw or VP8L-compressed, all four filters), and lossless (VP8L) with alpha; VP8L meta Huffman codes and animation (`ANIM`/`ANMF`) are not implemented |
 | HEIF  |            Full           | HEIF / HEVC: still image (H.265 intra) plus animated-track decode from `moov`/`stbl`; animated sequences must be all-intra (limits under Known Limitations below) |
 | AVIF  |            Full           | AVIF: still image plus animated-track decode from `moov`/`stbl` (all-intra only); built-in AV1 intra decoder (8/10/12-bit, film grain, PQ/HLG tone map with CLLI/MDCV metadata forwarding, irot/imir/clap, alpha plane, Exif/XMP/thumbnail; uniformly spaced multi-tile items supported, non-uniform layouts explicitly -ENOTSUP) |
-|  JP2  | Container + header only  | JPEG 2000: parses JP2H codestream header markers (SIZ/COD/QCD/etc.) but does **not** run the DWT or entropy decoder — metadata only |
+|  JP2  |          Partial         | JPEG 2000: built-in decoder for reversible 5-3 and irreversible 9-7 codestreams with one tile part per tile, LRCP order, a single quality layer, no SOP/EPH or code-block style flags, 8-bit, no subsampling, one or three components (plus `pclr`/`cmap` palettes); anything else is refused with `-ENOTSUP` and only the header metadata is reported |
 |  PSD  |          Partial         | Adobe PhotoShop: file header + layer info + **uncompressed (compression 0)** channel/image data only; RLE (`compression 1`) not implemented |
-|  BPG  |          Skeleton        | Bellard's BPG: reads the file header, width, height and payload length only — no HEVC decode path wired in; `extension_present_flag` branches into an unimplemented `while(1)` stub |
+|  BPG  |          Partial         | Bellard's BPG: stills whose HEVC stream carries ordinary VPS/SPS/PPS are decoded through the HEVC decoder, including the `alpha1` auxiliary plane and `alpha2` premultiplication; files from `bpgenc`, which moves a modified SPS into the BPG header, are refused, as is animation |
 |  SVG  |         Probe-only        | SVG 1.1: a hand-rolled XML lexer that builds an attribute tree; **no rasterizer** — used only for format detection and structure dump |
 
-Everything above the line is actively used by the test suite; everything below ships so you can
-see what a codec scaffold looks like before diving into the real thing.
+Every format above is exercised by the test suite.  All of them except EXR, PSD and SVG, which
+have no sample files to mutate yet, are also fuzzed with damaged input (see Testing below).
 
 [Format reference (legacy)](http://www.martinreddy.net/gfx/2d-hi.html)
 
@@ -115,12 +115,33 @@ After build, the main binaries land in the build directory:
 | `transcode` | Decodes one image and re-encodes it through a named encoder (see Encoding Capability above) | `./transcode --codec <bmp\|jpg\|png> path/to/file` |
 
 Run the unit test suite with ctest (only after `-DBUILD_TESTING=ON`; the registered suite is
-13 tests, including `test_tile_map` — a math-only unit test for HEVC CT-address remapping that
+18 tests, including `test_tile_map` — a math-only unit test for HEVC CT-address remapping that
 does **not** link libffpic and therefore does not exercise the actual decode path):
 
 ```bash
 cd build && ctest --output-on-failure
 ```
+
+#### Testing with damaged input
+
+A decoder that only ever sees valid files is half tested.  `tests/fuzz_decode.py` mutates every
+sample (a few flipped bytes, sometimes a truncation) and runs `picinfo` on the result; refusing
+the file is fine, but a crash, a sanitizer report or a hang fails the run.  Build with the
+sanitizers so memory errors are caught, not just the crashes they happen to cause:
+
+```bash
+cmake -B san -DFFPIC_ENABLE_SANITIZERS=ON -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON .
+cmake --build san -j
+python3 tests/fuzz_decode.py --picinfo san/picinfo \
+    --seeds tests/data tests/data/fuzz_seeds --iterations 4 --seed 1
+```
+
+The run is reproducible from `--seed`, and failing inputs are kept in `fuzz-failures/`.  Every
+input that has found a bug lives in `tests/data/fuzz` (named after the bug) and is replayed by
+`test_fuzz_regress` on each test run.  CI runs a short fixed-seed pass on every pull request;
+`.github/workflows/fuzz.yml` runs a longer one with a fresh seed every night.
+`tests/data/fuzz_seeds` (from `tests/gen_fuzz_seeds.py`) supplies PNG, BMP, TIFF, TGA, ICO and
+GIF seeds for formats the decoder tests otherwise build inline.
 
 #### Known Limitations
 
@@ -135,8 +156,8 @@ This is a teaching project, so gaps are documented in public rather than hidden:
   are ignored, variable-frame-rate files have not been verified in practice, and **all
   animated sequences must be all-intra** — any P/B or AV1 inter frame returns `-ENOTSUP`
   from the decoder (`coding/av1.c:525` for AV1, HEVC P/B slices are never entered).
-  Progressive download (`iden`, `iovl`) is still absent — every item payload must be present
-  up-front in `mdat`.
+  Derived image items `grid`, `iden` and `iovl` are composed; every item payload must be
+  present up-front in the file (no progressive download).
 - **AVIF** / AV1 is intra-frame only: no inter-frame reference, no reference picture queue,
   no `ref_frame_mvs`-style motion information.  The AV1 sequence header is parsed faithfully
   but the decoder ignores every syntax element that touches inter prediction.
@@ -144,8 +165,7 @@ This is a teaching project, so gaps are documented in public rather than hidden:
   supported — the decoder splits `tile_group` payloads per `mi_row_starts[]` / `mi_col_starts[]`
   and reconstructs each SB-range independently — but **non-uniform** tile layouts are an
   explicit `-ENOTSUP` at `coding/av1.c:653` (range-decoder-driven tile width CDF is
-  unimplemented).  Multiple items (`grid`, `auxl` references) still reconstruct one at a time
-  with no item-wide assembly.
+  unimplemented).
   **OBU_METADATA** items of type `CLLI` (3) and `MDCV` (2) are parsed in the production
   decoder (`coding/av1.c:1312–1346`, metadata-type enum corrected to spec values in
   `format/avif.h:64–69`) and their numeric fields are forwarded through
@@ -159,18 +179,18 @@ This is a teaching project, so gaps are documented in public rather than hidden:
   (`CtbAddrRsToTs`, `CtbAddrTsToRs`, `TileId`, `MinTbAddrZs`) are built correctly in
   `calc_pps_params`, exercised by `test_tile_map` (`tests/test_tile_map.c`), and have been run
   end-to-end on a real x265-encoded multi-tile bitstream in the CI suite
-  (`tests/data/hevc_tiles_real.265`).  The in-loop **deblocking filter**
-  (`coding/hevc.c:7276`) and **SAO filter** are implemented and invoked in spec order
-  (`deblock → SAO` inside `inloop_filter` at `coding/hevc.c:7428`).  Simplifications: with no
-  inter slice the boundary strength is always derived as B_S = 2, chroma filtering uses the
-  3-tap weak path only, and the cross-slice boundary condition (spec `SlcAddrRs` comparison)
-  is still a FIXME; loop filtering across tile and PCM boundaries is correctly gated.
-- **GIF** static (single-frame) and **WEBP** lossy (VP8) decode fully cover the specified
-  input space.  Remaining gaps in the animated / lossless paths are called out in the format
-  table above (GIF: disposal methods, transparent-colour skip, de-interlace, per-frame
-  duration; WEBP / VP8L: meta Huffman groups and the compressed alpha substream).
-- **WEBP** lossy (VP8) alpha blending is also not implemented — a file with an alpha chunk
-  (`ALPH`) is decoded with the alpha plane ignored.
+  (`tests/data/hevc_tiles_real.265`).  The in-loop **deblocking filter** and **SAO filter**
+  are implemented and invoked in spec order (`deblock → SAO` inside `inloop_filter`).
+  Simplifications: with no inter slice the boundary strength is always derived as B_S = 2,
+  chroma filtering uses the 3-tap weak path only, and the cross-slice boundary condition (spec
+  `SlcAddrRs` comparison) is still a FIXME; loop filtering across tile and PCM boundaries is
+  correctly gated.  **Known bug:** `sao_filter` runs the Cb and Cr planes with `cIdx = 0`,
+  i.e. with the luma SAO type, offsets and bit depth, and `sao_ctb_modification_process` maps
+  chroma sample positions to luma ones incorrectly; output stays within the test tolerances
+  but chroma SAO is not spec exact.
+- **WEBP**: VP8L images that use meta Huffman codes are refused, and animated WebP
+  (`ANIM`/`ANMF`) is not decoded.
+- **ICO** entries stored as PNG are not decoded; only BMP entries are.
 - **JP2**, **PSD**, **BPG**, and **SVG** are only partially supported; see the format table for
   the exact scope of each.
 

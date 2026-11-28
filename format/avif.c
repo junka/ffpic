@@ -2530,7 +2530,11 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
     avif_build_items(h);
     VINFO(avif, "no AV1 item decoded, using the ispe size %dx%d", p->width,
           p->height);
-    p->width = ((p->width + 3) >> 2) << 2;
+    /* ispe is two 32 bit fields; keep the int pitch arithmetic in range */
+    if (p->width <= 0 || p->height <= 0 || p->width > 65536 ||
+        p->height > 65536 || (int64_t)p->width * p->height > (1 << 28)) {
+        p->width = p->height = 0;
+    }
     p->depth = 32;
     p->pitch = ((((p->width + 15) >> 4) * 16 * p->depth + p->depth - 1) >> 5) << 2;
     p->pixels = calloc(1, (size_t)p->pitch * p->height);

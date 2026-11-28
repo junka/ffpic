@@ -329,6 +329,11 @@ int bits_vec_aligned(struct bits_vec *v) {
 
 int bits_vec_test_bit(struct bits_vec *v) {
   int shift;
+  /* past the last byte there is nothing to peek at; read it as 0 like
+   * the reader does */
+  if (v->ptr >= v->start + v->len) {
+    return 0;
+  }
   if (v->msb)
     shift = 7 - v->offset;
   else

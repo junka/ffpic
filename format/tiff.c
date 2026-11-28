@@ -514,8 +514,10 @@ TIFF_info(FILE *f, struct pic* p)
             t->ifd[n].bitpersample[1],t->ifd[n].bitpersample[2], t->ifd[n].rows_per_strip);
         fprintf(f, "\t%dth IFD: predictor %d\n", n, t->ifd[n].predictor);
         fprintf(f, "\t%dth IFD: %s\n", n, ((t->ifd[n].description[0] == '\0')? "":t->ifd[n].description));
-        for(uint32_t i = 0; i < t->ifd[n].strips_num; i ++) {
-            fprintf(f, "\tstrip offset: %d, bytes %d\n", t->ifd[n].strip_offsets[i], t->ifd[n].strip_byte_counts[i]);
+        /* a file may carry offsets without byte counts (or the reverse) */
+        for(uint32_t i = 0; t->ifd[n].strip_offsets && t->ifd[n].strip_byte_counts &&
+                            i < t->ifd[n].strips_num && i < t->ifd[n].byte_counts_num; i ++) {
+            fprintf(f, "\tstrip offset: %u, bytes %u\n", t->ifd[n].strip_offsets[i], t->ifd[n].strip_byte_counts[i]);
         }
     }
     fprintf(f, "\n");

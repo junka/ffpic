@@ -50,14 +50,36 @@ TGA_probe(FILE *f)
 static void 
 read_color_map(TGA *t, FILE *f)
 {
-    int num = t->head.color_map_length;
-    //a non-zero first entry index allows to store only a required part of the color map in the file
-    if (t->head.color_map_first_index) {
-        num -= t->head.color_map_first_index;
+    /* The file holds color_map_length entries for the indices starting at
+     * color_map_first_index.  Pixels are 8 bit indices, so keep a 256
+     * entry table (unlisted indices stay black) and turn 15/16, 24 and 32
+     * bit entries, stored B,G,R(,A) or as 5:5:5, into the same 3 bytes in
+     * file order: blue, green, red. */
+    int esize = (t->head.color_map_entry_size + 7) / 8;
+    t->cmap = calloc(256, sizeof(struct tga_color));
+    if (!t->cmap || esize < 2 || esize > 4) {
+        return;
     }
-    t->cmap = malloc(num * t->head.color_map_entry_size>>3);
-    for (int i = 0; i < num; i ++) {
-        FFREAD_IGNORE(t->cmap + i, t->head.color_map_entry_size/8, 1, f);
+    for (int i = 0; i < t->head.color_map_length; i++) {
+        uint8_t e[4];
+        if (fread(e, (size_t)esize, 1, f) != 1) {
+            return;
+        }
+        int idx = t->head.color_map_first_index + i;
+        if (idx > 255) {
+            continue;
+        }
+        struct tga_color *c = &t->cmap[idx];
+        if (esize == 2) {
+            unsigned v = (unsigned)(e[0] | e[1] << 8);
+            c->r = (uint8_t)((v & 0x1F) * 255 / 31);           /* blue */
+            c->g = (uint8_t)(((v >> 5) & 0x1F) * 255 / 31);
+            c->b = (uint8_t)(((v >> 10) & 0x1F) * 255 / 31);   /* red */
+        } else {
+            c->r = e[0];
+            c->g = e[1];
+            c->b = e[2];
+        }
     }
 }
 
@@ -77,9 +99,9 @@ read_uncompress_data(TGA *t, FILE *f)
                     uint16_t svalue;
                     FFREAD_IGNORE(&svalue, 2, 1, f);
                     /* the pixels are XRGB8888, so the blue bits come first */
-                    t->data[pitch * i + j * 4] = (svalue) & 0x1F;
-                    t->data[pitch * i + j * 4 + 1] = (svalue >> 5) & 0x1F;
-                    t->data[pitch * i + j * 4 + 2] = (svalue >> 10) & 0x1F;
+                    t->data[pitch * i + j * 4] = (uint8_t)((svalue & 0x1F) * 255 / 31);
+                    t->data[pitch * i + j * 4 + 1] = (uint8_t)(((svalue >> 5) & 0x1F) * 255 / 31);
+                    t->data[pitch * i + j * 4 + 2] = (uint8_t)(((svalue >> 10) & 0x1F) * 255 / 31);
                 }
             }
         }
@@ -87,6 +109,9 @@ read_uncompress_data(TGA *t, FILE *f)
         for (int i = t->head.height-1; i >= 0; i --) {
             for (int j = 0; j < t->head.width; j ++) {
                 int k = fgetc(f);
+                if (k == EOF || !t->cmap) {
+                    return;
+                }
                 t->data[pitch * i + j * 4] = t->cmap[k].r;
                 t->data[pitch * i + j * 4 + 1] = t->cmap[k].g;
                 t->data[pitch * i + j * 4 + 2] = t->cmap[k].b;

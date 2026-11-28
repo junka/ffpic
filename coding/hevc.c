@@ -321,7 +321,7 @@ ViewIdxfromvps(int picX)
 }
 /* see (I-11)*/
 static int UNUSED ViewIdVal(struct vps *vps, int picX) {
-    return vps->vps_ext->view_id_val[ViewIdxfromvps(picX)];
+    return vps->vps_ext ? vps->vps_ext->view_id_val[ViewIdxfromvps(picX)] : 0;
 }
 
 /* See Annex A: Profiles, tiers and levels*/
@@ -1481,13 +1481,13 @@ process_reference_picture_set(bool idr, struct hevc_slice *hslice, struct hevc_p
     /* step 1 */
     for (int i = 0; i < rps->NumPocLtCurr; i++) {
         if (!rps->CurrDeltaPocMsbPresentFlag[i]) {
-            if (is_ref_pic_in_dpb(picX, PicOrderCntVal & (MaxPicOrderCntLsb-1), rps->PocLtCurr[i], vps->vps_ext->layer_id_in_nuh[i], currPicLayerId)) {
+            if (is_ref_pic_in_dpb(picX, PicOrderCntVal & (MaxPicOrderCntLsb-1), rps->PocLtCurr[i], (vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0), currPicLayerId)) {
                 rps->RefPicSetLtCurr[i] = picX;
             } else {
                 rps->RefPicSetLtCurr[i] = -1; //means no reference picture
             }
         } else {
-            if (is_ref_pic_in_dpb(picX, PicOrderCntVal, rps->PocLtCurr[i], vps->vps_ext->layer_id_in_nuh[i], currPicLayerId)) {
+            if (is_ref_pic_in_dpb(picX, PicOrderCntVal, rps->PocLtCurr[i], (vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0), currPicLayerId)) {
                 rps->RefPicSetLtCurr[i] = picX;
             } else {
                 rps->RefPicSetLtCurr[i] = -1;
@@ -1496,13 +1496,13 @@ process_reference_picture_set(bool idr, struct hevc_slice *hslice, struct hevc_p
     }
     for (int i = 0; i < rps->NumPocLtFoll; i ++) {
         if (!rps->FollDeltaPocMsbPresentFlag[i]) {
-            if (is_ref_pic_in_dpb(picX, PicOrderCntVal & (MaxPicOrderCntLsb-1), rps->PocLtFoll[i], vps->vps_ext->layer_id_in_nuh[i], currPicLayerId)) {
+            if (is_ref_pic_in_dpb(picX, PicOrderCntVal & (MaxPicOrderCntLsb-1), rps->PocLtFoll[i], (vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0), currPicLayerId)) {
                 rps->RefPicSetLtFoll[i] = picX;
             } else {
                 rps->RefPicSetLtFoll[i] = -1;
             }
         } else {
-            if (is_ref_pic_in_dpb(picX, PicOrderCntVal, rps->PocLtFoll[i], vps->vps_ext->layer_id_in_nuh[i], currPicLayerId)) {
+            if (is_ref_pic_in_dpb(picX, PicOrderCntVal, rps->PocLtFoll[i], (vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0), currPicLayerId)) {
                 rps->RefPicSetLtFoll[i] = picX;
             } else {
                 rps->RefPicSetLtFoll[i] = -1;
@@ -1515,21 +1515,21 @@ process_reference_picture_set(bool idr, struct hevc_slice *hslice, struct hevc_p
     
     /* step 3*/
     for (int i = 0; i < rps->NumPocStCurrBefore; i++ ) {
-        if (is_ref_pic_in_dpb(picX, PicOrderCntVal & (MaxPicOrderCntLsb-1), rps->PocStCurrBefore[i], vps->vps_ext->layer_id_in_nuh[i], currPicLayerId)) {
+        if (is_ref_pic_in_dpb(picX, PicOrderCntVal & (MaxPicOrderCntLsb-1), rps->PocStCurrBefore[i], (vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0), currPicLayerId)) {
             rps->RefPicSetStCurrBefore[i] = picX;
         } else {
             rps->RefPicSetStCurrBefore[i] = -1;
         }
     }
     for (int i = 0; i < rps->NumPocStCurrAfter; i++ ) {
-        if (is_ref_pic_in_dpb(picX, PicOrderCntVal, rps->PocStCurrAfter[i], vps->vps_ext->layer_id_in_nuh[i], currPicLayerId)) {
+        if (is_ref_pic_in_dpb(picX, PicOrderCntVal, rps->PocStCurrAfter[i], (vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0), currPicLayerId)) {
             rps->RefPicSetStCurrAfter[i] = picX;
         } else {
             rps->RefPicSetStCurrAfter[i] = -1;
         }
     }
     for (int i = 0; i < rps->NumPocStFoll; i++ ) {
-        if (is_ref_pic_in_dpb(picX, PicOrderCntVal, rps->PocStFoll[i], vps->vps_ext->layer_id_in_nuh[i], currPicLayerId)) {
+        if (is_ref_pic_in_dpb(picX, PicOrderCntVal, rps->PocStFoll[i], (vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0), currPicLayerId)) {
             rps->RefPicSetStFoll[i] = picX;
         } else {
             rps->RefPicSetStFoll[i] = -1;
@@ -1992,11 +1992,12 @@ parse_vps_extension(struct bits_vec *v, struct vps *vps, struct vps_extension *v
 
     // vps_ext->vps_nuh_layer_id_present_flag = READ_BIT(v);
     uint8_t vps_nuh_layer_id_present_flag = READ_BIT(v);
-    if (vps_nuh_layer_id_present_flag) {
-        vps_ext->layer_id_in_nuh = calloc(MaxLayersMinus1 + 1, 1);
-    }
-    if (!vps_ext->splitting_flag) {
-        vps_ext->dimension_id = calloc((MaxLayersMinus1+1), sizeof(uint8_t *));
+    /* both tables are filled for every layer below whatever the flags say,
+     * so they always exist */
+    vps_ext->layer_id_in_nuh = calloc(MaxLayersMinus1 + 1, 1);
+    vps_ext->dimension_id = calloc((MaxLayersMinus1+1), sizeof(uint8_t *));
+    if (!vps_ext->layer_id_in_nuh || !vps_ext->dimension_id) {
+        return;
     }
     for (int i = 0; i <= MaxLayersMinus1; i ++) {
         if(vps_nuh_layer_id_present_flag && i > 0) {
@@ -2316,10 +2317,10 @@ parse_vps_extension(struct bits_vec *v, struct vps *vps, struct vps_extension *v
     int idx = 0;
     vps->ViewOIdxList[idx++] = 0;
     for (int i = 0; i <= MaxLayersMinus1; i ++) {
-        int lId = vps->vps_ext->layer_id_in_nuh[i];
+        int lId = (vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0);
         int newViewFlag = 1;
         for (int j = 0; j < i; j++) {
-            if (vps->ViewOrderIdx[vps->vps_ext->layer_id_in_nuh[i]] ==
+            if (vps->ViewOrderIdx[(vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0)] ==
                 vps->ViewOrderIdx[vps->vps_ext->layer_id_in_nuh[j]]) {
                 newViewFlag = 0;
             }
@@ -2450,28 +2451,12 @@ parse_vps(struct bits_vec *v)
             return NULL;
         }
     }
-    // vps->vps_extension_flag = READ_BIT(v);
-    if (READ_BIT(v)) {
-        while (!BYTE_ALIGNED(v)) {
-            SKIP_BITS(v, 1);
-        }
-        vps->vps_ext = calloc(1, sizeof(struct vps_extension));
-        parse_vps_extension(v, vps, vps->vps_ext);
-        /* 3d extension flag */
-        if (READ_BIT(v)) {
-            while (!BYTE_ALIGNED(v)) {
-                SKIP_BITS(v, 1);
-            }
-            vps->vps_3d_ext = calloc(1, sizeof(struct vps_3d_extension));
-            parse_vps_3d_extension(v, vps, vps->vps_3d_ext);
-        }
-        /* vps_extension3_flag */
-        if (READ_BIT(v)) {
-            while (more_rbsp_data(v)) {
-                SKIP_BITS(v, 1);
-            }
-        }
-    }
+    /* vps_extension_flag: the multi-layer (F.7.3.2.1.1) and 3D extensions
+     * describe layers beyond the base one, which this decoder never
+     * decodes.  A single layer decoder may ignore them (7.4.3.1), and their
+     * parsers trusted every count in them, so they are not read at all. */
+    (void)parse_vps_extension;
+    (void)parse_vps_3d_extension;
     // rbsp_trailing_bits(v);
     return vps;
 }
@@ -4445,8 +4430,9 @@ static int scale_and_transform(struct cu *cu, int transform_skip_flag,
         if (transform_skip_flag == 1) {
             for (int y = 0; y < nTbS; y++) {
                 for (int x = 0; x < nTbS; x++) {
+                    /* residuals are signed: the spec's << is a multiply */
                     r[x + y*nTbS] =
-                        (rotateCoeffs ? d[nTbS - x - 1 + (nTbS - y - 1)*nTbS] : d[x+y*nTbS]) << tsShift;
+                        (rotateCoeffs ? d[nTbS - x - 1 + (nTbS - y - 1)*nTbS] : d[x+y*nTbS]) * (1 << tsShift);
                 }
             }
         } else {
@@ -6486,7 +6472,7 @@ static void parse_prediction_unit(cabac_dec *d,
     /* see (I-34) */
     /* changed IdRefListLayer to IdDirectRefLayer in F-54 */
     for (int i = 0; i < slice->NumActiveRefLayerPics; i++) {
-        slice->RefPicLayerId[i] = vps->IdRefListLayer[vps->vps_ext->layer_id_in_nuh[i]][slice->inter_layer_pred_layer_idc[i]];
+        slice->RefPicLayerId[i] = vps->IdRefListLayer[(vps->vps_ext ? vps->vps_ext->layer_id_in_nuh[i] : 0)][slice->inter_layer_pred_layer_idc[i]];
     }
 
     int numCurCmpLIds = DepthFlag ? 1 : slice->NumActiveRefLayerPics;

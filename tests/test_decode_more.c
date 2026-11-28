@@ -1109,8 +1109,8 @@ emit_tga16(void)
     return write_file("tga16.tga", file, w.n);
 }
 
-/* indexed image whose colour map starts at index one: only three entries are
- * in the file, so the pixels stay at 0..2 */
+/* indexed image whose colour map starts at index one: the three entries in
+ * the file (the length counts what is stored, TGA 2.0) are indices 1..3 */
 static int
 emit_tga_indexed(void)
 {
@@ -1118,11 +1118,11 @@ emit_tga_indexed(void)
     static const uint8_t pal[3][3] = {
         {11, 22, 33}, {44, 55, 66}, {77, 88, 99},
     };
-    static const uint8_t rows[2][4] = {{0, 1, 2, 0}, {2, 1, 0, 2}};
+    static const uint8_t rows[2][4] = {{1, 2, 3, 1}, {3, 2, 1, 3}};
     uint8_t file[256];
     struct wbuf w = {file, 0};
 
-    tga_head(&w, 1, 1, 1, 4, 24, TW, TH, 8);
+    tga_head(&w, 1, 1, 1, 3, 24, TW, TH, 8);
     for (int i = 0; i < 3; i++) {
         wb_bytes(&w, pal[i], 3);
     }
@@ -3865,12 +3865,13 @@ int main(void)
             16, 0)) {
         failed++;
     }
+    /* 5 bit channels scaled to 8 bits: v * 255 / 31 */
     if (emit_tga16() || check_pixels("tga16.tga", "TGA", 4, 2,
-            (const struct want_px[]){{0, 0, 0}, {0, 1, 2}, {0, 2, 1},
-                                     {0, 3, 0}, {0, 12, 21}, {0, 13, 17},
-                                     {0, 14, 10}, {0, 15, 0}, {1, 0, 3},
-                                     {1, 1, 2}, {1, 2, 1}, {1, 3, 0},
-                                     {1, 12, 24}, {1, 13, 17}, {1, 14, 10},
+            (const struct want_px[]){{0, 0, 0}, {0, 1, 16}, {0, 2, 8},
+                                     {0, 3, 0}, {0, 12, 172}, {0, 13, 139},
+                                     {0, 14, 82}, {0, 15, 0}, {1, 0, 24},
+                                     {1, 1, 16}, {1, 2, 8}, {1, 3, 0},
+                                     {1, 12, 197}, {1, 13, 139}, {1, 14, 82},
                                      {1, 15, 0}},
             16, 0)) {
         failed++;

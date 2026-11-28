@@ -28,7 +28,7 @@ import sys
 import time
 
 # files under the seed dirs that are references, not images to mutate
-SKIP_SUFFIXES = (".ref", ".alpha", ".icc", ".265", ".py", ".md", ".txt")
+SKIP_SUFFIXES = (".ref", ".alpha", ".bgra", ".icc", ".265", ".py", ".md", ".txt")
 MAX_SEED_BYTES = 400_000
 
 

@@ -563,9 +563,17 @@ int read_auxc_box(FILE *f, struct auxC_box *b) {
 
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('a', 'u', 'x', 'C'));
     int l = read_till_null(f, &b->aux_type);
-    b->aux_subtype = malloc(b->size - l - 12);
+    /* what is left of the box after its header and the type string */
+    if (l < 0 || b->size < (uint64_t)l + 12 || b->size - l - 12 > (1u << 20)) {
+        return -EINVAL;
+    }
+    size_t rest = (size_t)(b->size - l - 12);
+    b->aux_subtype = malloc(rest ? rest : 1);
+    if (!b->aux_subtype) {
+        return -ENOMEM;
+    }
     VDBG(basemedia, "aux_type %s", b->aux_type);
-    FFREAD(b->aux_subtype, 1, b->size - l - 12, f);
+    FFREAD(b->aux_subtype, 1, rest, f);
     // VDBG(heif, "aux_subtype %s", b->aux_subtype);
     return b->size;
 }

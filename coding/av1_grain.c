@@ -189,6 +189,11 @@ build_scaling(struct grain_ctx *g)
         for (int i = 0; i < num - 1; i++) {
             int delta_y = scales[i + 1] - scales[i];
             int delta_x = values[i + 1] - values[i];
+            /* conforming points increase strictly (7.18.3.3); a damaged
+             * stream's repeated or falling point has no segment to fill */
+            if (delta_x <= 0) {
+                continue;
+            }
             int delta = delta_y * ((65536 + (delta_x >> 1)) / delta_x);
             for (int x = 0; x < delta_x; x++) {
                 g->scaling[plane][values[i] + x] =

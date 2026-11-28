@@ -2099,3 +2099,117 @@ void blend_BGRA32_8bit_alpha(uint8_t *fg, uint8_t *bg, int pitch, int height) {
         }
     }
 }
+
+/* ---- any decoded format to B,G,R,A bytes --------------------------------- */
+
+/* Component letters of each packed order, high bits first (enum values
+ * 1..8: XRGB RGBX ARGB RGBA XBGR BGRX ABGR BGRA) */
+static const char cs_packed_orders[9][5] = {
+    "", "XRGB", "RGBX", "ARGB", "RGBA", "XBGR", "BGRX", "ABGR", "BGRA",
+};
+/* Bit widths of the four slots, high bits first, per packed layout (enum
+ * 1..7: 332 4444 1555 5551 565 8888 2101010 1010102); a layout with three
+ * components has an empty first slot */
+static const uint8_t cs_packed_bits[9][4] = {
+    {0, 0, 0, 0}, {0, 3, 3, 2}, {4, 4, 4, 4}, {1, 5, 5, 5}, {5, 5, 5, 1},
+    {0, 5, 6, 5}, {8, 8, 8, 8}, {2, 10, 10, 10}, {10, 10, 10, 2},
+};
+/* Array orders (enum 1..6: RGB RGBA ARGB BGR BGRA ABGR), first byte first */
+static const char cs_array_orders[7][5] = {
+    "", "RGB", "RGBA", "ARGB", "BGR", "BGRA", "ABGR",
+};
+
+static uint8_t
+cs_scale_to_8(uint32_t v, int bits)
+{
+    uint32_t max = (1u << bits) - 1;
+    return (uint8_t)((v * 255u + max / 2) / max);
+}
+
+static void
+cs_store(uint8_t out[4], char letter, uint8_t v)
+{
+    switch (letter) {
+    case 'B': out[0] = v; break;
+    case 'G': out[1] = v; break;
+    case 'R': out[2] = v; break;
+    case 'A': out[3] = v; break;
+    default: break;    /* X: padding */
+    }
+}
+
+uint8_t *
+cs_to_bgra32(const void *pixels, int width, int height, int pitch,
+             uint32_t format)
+{
+    uint32_t type = (format >> 24) & 0xF;
+    uint32_t order = (format >> 20) & 0xF;
+    uint32_t layout = (format >> 16) & 0xF;
+    uint32_t bytes = format & 0xFF;
+    int packed = type >= CS_PIXELTYPE_PACKED8 && type <= CS_PIXELTYPE_PACKED32;
+    int array = type == CS_PIXELTYPE_ARRAYU8 || type == CS_PIXELTYPE_ARRAYU16;
+
+    if (!pixels || width <= 0 || height <= 0 || pitch <= 0 ||
+        (!packed && !array) ||
+        (packed && (order < 1 || order > 8 || layout < 1 || layout > 8 ||
+                    bytes < 1 || bytes > 4)) ||
+        (array && (order < 1 || order > 6))) {
+        return NULL;
+    }
+    size_t comps = array ? strlen(cs_array_orders[order]) : 0;
+    size_t sample = type == CS_PIXELTYPE_ARRAYU16 ? 2 : 1;
+    size_t in_bpp = array ? comps * sample : bytes;
+    if ((size_t)width * in_bpp > (size_t)pitch) {
+        return NULL;
+    }
+    uint8_t *out = malloc((size_t)width * height * 4);
+    if (!out) {
+        return NULL;
+    }
+    for (int y = 0; y < height; y++) {
+        const uint8_t *src = (const uint8_t *)pixels + (size_t)y * pitch;
+        uint8_t *dst = out + (size_t)y * width * 4;
+        for (int x = 0; x < width; x++, dst += 4) {
+            const uint8_t *s = src + (size_t)x * in_bpp;
+            dst[0] = dst[1] = dst[2] = 0;
+            dst[3] = 0xFF;
+            if (array) {
+                for (size_t c = 0; c < comps; c++) {
+                    uint8_t v;
+                    if (sample == 2) {
+                        uint16_t w16;
+                        memcpy(&w16, s + 2 * c, 2);   /* host order samples */
+                        v = (uint8_t)(w16 >> 8);
+                    } else {
+                        v = s[c];
+                    }
+                    cs_store(dst, cs_array_orders[order][c], v);
+                }
+                continue;
+            }
+            /* packed: a host order value of 1, 2 or 4 bytes */
+            uint32_t v = 0;
+            if (bytes == 1) {
+                v = s[0];
+            } else if (bytes == 2) {
+                uint16_t w16;
+                memcpy(&w16, s, 2);
+                v = w16;
+            } else {
+                memcpy(&v, s, 4);
+            }
+            const uint8_t *bits = cs_packed_bits[layout];
+            int shift = bits[0] + bits[1] + bits[2] + bits[3];
+            for (int c = 0; c < 4; c++) {
+                shift -= bits[c];
+                if (!bits[c]) {
+                    continue;
+                }
+                uint32_t field = (v >> shift) & ((1u << bits[c]) - 1);
+                cs_store(dst, cs_packed_orders[order][c],
+                         cs_scale_to_8(field, bits[c]));
+            }
+        }
+    }
+    return out;
+}

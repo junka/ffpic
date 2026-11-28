@@ -325,6 +325,15 @@ void cs_profile_apply_bgra16(const struct cs_profile *p, uint8_t *pixels,
                              int width, int height, int pitch);
 void cs_profile_free(struct cs_profile *p);
 
+/* Convert decoded pixels in any packed (332 ... 1010102, every channel
+ * order) or 8/16 bit array format into tightly packed B,G,R,A bytes, a row
+ * of width * 4.  Channels the format lacks come out as 0xFF alpha.  Returns
+ * a malloc'd buffer, or NULL for formats with no direct colour (indexed,
+ * YUV, float) or bad arguments.  Encoders and writers use it so they need
+ * not know each decoder's layout. */
+uint8_t *cs_to_bgra32(const void *pixels, int width, int height, int pitch,
+                      uint32_t format);
+
 #ifdef __cplusplus
 }
 #endif

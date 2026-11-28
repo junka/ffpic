@@ -152,9 +152,64 @@ test_hdr(void)
     return rc;
 }
 
+/* One pixel of the colour (R, G, B, A) = (0x11, 0x22, 0x33, 0x44) laid out
+ * in each format decoders produce must come back as the bytes B,G,R,A. */
+static int
+test_to_bgra32(void)
+{
+    static const uint8_t want[4] = {0x33, 0x22, 0x11, 0x44};
+    static const uint8_t want_opaque[4] = {0x33, 0x22, 0x11, 0xFF};
+    uint32_t argb = 0x44112233u, abgr = 0x44332211u, rgba = 0x11223344u,
+             bgra = 0x33221144u, xrgb = 0x00112233u;
+    uint16_t bgra16[4] = {0x3399, 0x2299, 0x1199, 0x4499};
+    const uint8_t rgb24[3] = {0x11, 0x22, 0x33}, bgr24[3] = {0x33, 0x22, 0x11};
+    /* RGB565 of (0x10, 0x20, 0x30) scales back to (0x10, 0x20, 0x31) */
+    uint16_t rgb565 = (uint16_t)((0x10 >> 3) << 11 | (0x20 >> 2) << 5 | (0x30 >> 3));
+    static const uint8_t want565[4] = {0x31, 0x20, 0x10, 0xFF};
+    struct {
+        const char *name;
+        const void *px;
+        int bpp;
+        uint32_t format;
+        const uint8_t *want;
+    } cases[] = {
+        {"ARGB8888", &argb, 4, CS_PIXELFORMAT_ARGB8888, want},
+        {"ABGR8888", &abgr, 4, CS_PIXELFORMAT_ABGR8888, want},
+        {"RGBA8888", &rgba, 4, CS_PIXELFORMAT_RGBA8888, want},
+        {"BGRA8888", &bgra, 4, CS_PIXELFORMAT_BGRA8888, want},
+        {"XRGB8888", &xrgb, 4, CS_PIXELFORMAT_XRGB8888, want_opaque},
+        {"RGB24", rgb24, 3, CS_PIXELFORMAT_RGB24, want_opaque},
+        {"BGR24", bgr24, 3, CS_PIXELFORMAT_BGR24, want_opaque},
+        {"BGRA64", bgra16, 8, CS_PIXELFORMAT_BGRA64, want},
+        {"RGB565", &rgb565, 2, CS_PIXELFORMAT_RGB565, want565},
+    };
+    int rc = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t *out = cs_to_bgra32(cases[i].px, 1, 1, cases[i].bpp,
+                                    cases[i].format);
+        if (!out || memcmp(out, cases[i].want, 4)) {
+            printf("to_bgra32 %s: got %02x %02x %02x %02x\n", cases[i].name,
+                   out ? out[0] : 0, out ? out[1] : 0, out ? out[2] : 0,
+                   out ? out[3] : 0);
+            rc = -1;
+        }
+        free(out);
+    }
+    /* indexed pixels carry no colour without their palette */
+    uint8_t idx = 1;
+    if (cs_to_bgra32(&idx, 1, 1, 1, CS_PIXELFORMAT_INDEX8) != NULL) {
+        printf("to_bgra32 accepted an indexed format\n");
+        rc = -1;
+    }
+    return rc;
+}
+
 int
 main(void)
 {
+    if (test_to_bgra32()) {
+        return -1;
+    }
     if (test_icc()) {
         return -1;
     }

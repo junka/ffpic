@@ -32,323 +32,274 @@ PSD_probe(FILE *f)
     return -EINVAL;
 }
 
-static void
-read_color_mode_data(PSD *s, FILE *f)
+static void PSD_free(struct pic* p);
+
+/* The composite (merged) image is what a viewer shows, and the only part
+ * this loader decodes.  File layout (Adobe PSD spec, version 1):
+ *   26 byte header, then three length prefixed sections
+ *   colour mode data (the 768 byte palette of an indexed image),
+ *   image resources and layer and mask information, which are skipped,
+ *   then the image data: a compression word (0 raw, 1 PackBits) and every
+ *   channel as a plane, row by row, a PackBits image first listing the
+ *   byte count of each row of each channel. */
+
+static uint32_t
+psd_be32(const uint8_t *b)
 {
-    FFREAD_IGNORE(&s->color, 4, 1, f);
-    s->color.length = SWAP(s->color.length);
-    if (s->color.length) {
-        //TBD
-    }
+    return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
 }
 
+/* expand one PackBits row; returns 0 when it filled dst exactly */
 static int
-read_str_till_null(FILE *f, char * str)
+psd_unpackbits(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstlen)
 {
-    int i = 0;
-    char c = fgetc(f);
-    i ++;
-    while (c != '\0') {
-        str[i-1] = c;
-        c = fgetc(f);
-        i ++;
-    }
-    str[i-1] = '\0';
-    return i;
-}
-
-static int
-read_image_resource_block(PSD *s, FILE *f)
-{
-    char name[32];
-    // if (s->res.num == 0)
-    //     s->res.block = malloc(sizeof(struct image_resource_block));
-    // else
-    //     s->res.block = realloc(s->res.block, (s->res.num + 1) * sizeof(struct image_resource_block));
-    s->res.num ++;
-    // fread(&s->res.block[s->res.num-1], 6, 1, f);
-    uint32_t sig; /* 8BIM */
-    uint16_t id;
-    uint32_t size;
-    FFREAD_IGNORE(&sig, 4, 1, f);
-    FFREAD_IGNORE(&id, 2, 1, f);
-    id = SWAP(id);
-    // s->res.block[s->res.num-1].id = SWAP(s->res.block[s->res.num-1].id);
-    int l = read_str_till_null(f, name);
-    if (l % 2) {
-        fgetc(f);
-        l += 1;
-    }
-    l += 6;
-    FFREAD_IGNORE(&size, 4, 1, f);
-    size = SWAP(size);
-    l += 4;
-    uint8_t *d;
-
-    switch (id) {
-        case RESOLUTION_INFO:
-            FFREAD_IGNORE(&s->res.resolution, sizeof(struct resolution_info), 1, f);
-            break;
-        default:
-            d = malloc(size);
-            FFREAD_IGNORE(d, size, 1, f);
-            free(d);
-            break;
-    }
-    if (size % 2) {
-        fgetc(f);
-        l += 1;
-    }
-
-    return l + size;
-}
-
-static void
-read_image_resource(PSD *s, FILE *f)
-{
-    FFREAD_IGNORE(&s->res, 4, 1, f);
-    s->res.length = SWAP(s->res.length);
-    int l = s->res.length;
-    while (l) {
-        l -= read_image_resource_block(s, f);
-    }
-}
-
-static void
-read_layer_record(struct channel_record *r, FILE *f)
-{
-    FFREAD_IGNORE(r, 16+2, 1, f);
-    r->top = SWAP(r->top);
-    r->left = SWAP(r->left);
-    r->bottom = SWAP(r->bottom);
-    r->right = SWAP(r->right);
-    r->num = SWAP(r->num);
-
-    r->info = malloc(r->num * 6);
-    FFREAD_IGNORE(r->info, 6* r->num, 1, f);
-    for (int i = 0; i < r->num; i ++) {
-        r->info[i].id = SWAP(r->info[i].id);
-        r->info[i].len = SWAP(r->info[i].len);
-    }
-
-    FFREAD_IGNORE(&r->blend, 16, 1, f);
-
-    r->extra_len = SWAP(r->extra_len);
-
-    FFREAD_IGNORE(&r->mask_data, 4, 1, f);
-    r->mask_data.size = SWAP(r->mask_data.size);
-    if (r->mask_data.size > 0) {
-        FFREAD_IGNORE(&r->mask_data.top, 18, 1, f);
-        r->mask_data.top = SWAP(r->mask_data.top);
-        r->mask_data.left = SWAP(r->mask_data.left);
-        r->mask_data.bottom = SWAP(r->mask_data.bottom);
-        r->mask_data.right = SWAP(r->mask_data.right);
-        VDBG(psd, "reserv %x\n", r->mask_data.reserv);
-        if (r->mask_data.applied == 1) {
-            r->mask_data.mask_parameter = fgetc(f);
-        }
-        if (r->mask_data.size == 20) {
-            r->mask_data.mask_parameter = fgetc(f);
-            if (r->mask_data.mask_parameter & 0x1) {
-                fgetc(f);
-            } else if (r->mask_data.mask_parameter & 0x4) {
-                fgetc(f);
-            } else {
-                fgetc(f);
-                fgetc(f);
-                fgetc(f);
-                fgetc(f);
-                fgetc(f);
-                fgetc(f);
-                fgetc(f);
-                fgetc(f);
+    size_t i = 0, j = 0;
+    while (i < srclen && j < dstlen) {
+        int8_t n = (int8_t)src[i++];
+        if (n >= 0) {
+            size_t run = (size_t)n + 1;
+            if (run > srclen - i || run > dstlen - j) {
+                return -1;
             }
-        } else {
-            FFREAD_IGNORE(&r->mask_data.real_flag, 18, 1, f);
-            r->mask_data.real_top = SWAP(r->mask_data.real_top);
-            r->mask_data.real_left = SWAP(r->mask_data.real_left);
-            r->mask_data.real_bottom = SWAP(r->mask_data.real_bottom);
-            r->mask_data.real_right = SWAP(r->mask_data.real_right);
+            memcpy(dst + j, src + i, run);
+            i += run;
+            j += run;
+        } else if (n != -128) {
+            size_t run = (size_t)(1 - n);
+            if (i >= srclen || run > dstlen - j) {
+                return -1;
+            }
+            memset(dst + j, src[i++], run);
+            j += run;
         }
     }
-
-    FFREAD_IGNORE(&r->blend_data, 4, 1, f);
-    r->blend_data.length = SWAP(r->blend_data.length);
-
-    VDBG(psd, "extra_len %d , %d\n", r->extra_len, r->blend_data.length);
-    if (r->blend_data.length) {
-        FFREAD_IGNORE(&r->blend_data.source, 8, 1, f);
-        r->blend_data.ranges = malloc(8 * r->num);
-        FFREAD_IGNORE(r->blend_data.ranges, 8, r->num, f);
-    }
-    int len_left = r->extra_len - r->mask_data.size - 4 - r->blend_data.length - 4;
-    r->name = malloc(len_left);
-    FFREAD_IGNORE(r->name, len_left, 1, f);
-    VDBG(psd, "%d name %s\n",len_left , r->name);
+    return j == dstlen ? 0 : -1;
 }
 
-static void
-read_channel_image(struct channel_record *r, struct channel_image *c, FILE *f)
+/* Read every channel's plane at its own bit depth into planes, one byte per
+ * sample (16 bit samples keep their high byte, bitmap pixels become 0/255) */
+static int
+psd_read_planes(PSD *s, FILE *f, uint64_t left, uint8_t *planes, int nchan)
 {
-    FFREAD_IGNORE(&c->compression, 2, 1, f);
-    c->compression = SWAP(c->compression);
-    if (c->compression == 0) {
-        int tsize = 0, offset = 0;
-        for (int i = 0; i < r->num; i ++) {
-            tsize += r->info[i].len;
-        }
-        c->data = malloc(tsize);
-        for (int i = 0; i < r->num; i ++) {
-            VDBG(psd, "tsize %d, %d\n", tsize, SWAP(r->info[i].len));
-            FFREAD_IGNORE(c->data + offset, r->info[i].len, 1, f);
-            offset += r->info[i].len;
-            VDBG(psd, "offset %lx\n", ftell(f));
-        }
-    } else {
-        //TBD
+    uint32_t w = s->h.width, h = s->h.height;
+    size_t row = s->h.depth == 1 ? (w + 7) / 8 : (size_t)w * (s->h.depth / 8);
+    uint8_t *buf = malloc(row);
+    uint16_t *counts = NULL;
+    int rc = -1;
+
+    if (!buf) {
+        return -1;
     }
+    if (s->compression == 1) {
+        /* one big endian 16 bit byte count per row of every channel */
+        size_t n = (size_t)s->h.chan_num * h;
+        if (n * 2 > left) {
+            goto out;
+        }
+        counts = malloc(n * sizeof(uint16_t));
+        if (!counts) {
+            goto out;
+        }
+        for (size_t i = 0; i < n; i++) {
+            uint8_t c2[2];
+            if (fread(c2, 2, 1, f) != 1) {
+                goto out;
+            }
+            counts[i] = (uint16_t)(c2[0] << 8 | c2[1]);
+        }
+    }
+    uint8_t *packed = s->compression == 1 ? malloc(65536) : NULL;
+    if (s->compression == 1 && !packed) {
+        goto out;
+    }
+    for (int c = 0; c < nchan; c++) {
+        for (uint32_t y = 0; y < h; y++) {
+            if (s->compression == 1) {
+                uint16_t n = counts[(size_t)c * h + y];
+                if (fread(packed, 1, n, f) != n ||
+                    psd_unpackbits(packed, n, buf, row) < 0) {
+                    free(packed);
+                    goto out;
+                }
+            } else if (fread(buf, row, 1, f) != 1) {
+                free(packed);
+                goto out;
+            }
+            uint8_t *dst = planes + ((size_t)c * h + y) * w;
+            for (uint32_t x = 0; x < w; x++) {
+                if (s->h.depth == 1) {
+                    /* bitmap: a set bit is black */
+                    dst[x] = (buf[x >> 3] >> (7 - (x & 7))) & 1 ? 0 : 255;
+                } else {
+                    dst[x] = buf[(size_t)x * (s->h.depth / 8)];
+                }
+            }
+        }
+    }
+    free(packed);
+    rc = 0;
+out:
+    free(counts);
+    free(buf);
+    return rc;
 }
-
-static void
-read_extra_layer_info(PSD *s, FILE *f)
-{
-    uint32_t sig;
-    FFREAD_IGNORE(&sig, 4, 1, f);
-    fseek(f, -4, SEEK_CUR);
-    if (strcmp((char *)&sig, "8BIM") == 0 || strcmp((char *)&sig, "8B64") == 0) {
-        if (s->layer.extra_num == 0) {
-            s->layer.extra = malloc(sizeof(struct extra_layer_info));
-        } else {
-            s->layer.extra = realloc(s->layer.extra, (s->layer.extra_num + 1) *sizeof(struct extra_layer_info));
-        }
-        FFREAD_IGNORE(&s->layer.extra + s->layer.extra_num, 12, 1, f);
-        s->layer.extra[s->layer.extra_num].length = SWAP(s->layer.extra[s->layer.extra_num].length);
-        VDBG(psd, "left %d", s->layer.mask.length);
-        if (s->layer.extra[s->layer.extra_num].length) {
-            s->layer.extra[s->layer.extra_num].data = malloc(s->layer.extra[s->layer.extra_num].length);
-            FFREAD_IGNORE(s->layer.extra[s->layer.extra_num].data, s->layer.extra[s->layer.extra_num].length, 1, f);
-        }
-        s->layer.extra_num ++;
-    }
-}
-
-
-static void
-read_layer_and_mask(PSD *s, FILE *f)
-{
-    FFREAD_IGNORE(&s->layer.length, 4, 1, f);
-    s->layer.length = SWAP(s->layer.length);
-    FFREAD_IGNORE(&s->layer.info, 6, 1, f);
-    s->layer.info.length = SWAP(s->layer.info.length);
-    s->layer.info.count = SWAP(s->layer.info.count);
-    s->layer.info.records = malloc(sizeof(struct channel_record) * s->layer.info.count);
-    s->layer.info.chan_data = malloc(sizeof(struct channel_image) * s->layer.info.count);
-
-    for (int i = 0; i < s->layer.info.count; i ++) {
-        read_layer_record(&s->layer.info.records[i], f);
-    }
-
-    for (int i = 0; i < s->layer.info.count; i ++) {
-        read_channel_image(&s->layer.info.records[i], &s->layer.info.chan_data[i], f);
-    }
-
-    /* FIXME */
-    fseek(f, -2, SEEK_CUR);
-    //read mask info
-    FFREAD_IGNORE(&s->layer.mask, 4, 1, f);
-    s->layer.mask.length = SWAP(s->layer.mask.length);
-    VDBG(psd, "left %d, offset 0x%lx", s->layer.mask.length, ftell(f));
-    if (s->layer.mask.length) {
-        FFREAD_IGNORE(&s->layer.mask.overlay_cs, 13, 1, f);
-        fgetc(f);
-    }
-
-    // read extra layer info
-    read_extra_layer_info(s, f);
-}
-
-static void
-read_image_chan(PSD *s, FILE *f, int chan, int size)
-{
-    int i = 0;
-    int id = 2 - chan; //RGB -> BGR
-    while (i < size) {
-        s->data[4*i + id] = fgetc(f);
-        i ++;
-    }
-}
-
-static void
-read_image_data(PSD *s, FILE *f)
-{
-    FFREAD_IGNORE(&s->compression, 2, 1, f);
-    s->compression = SWAP(s->compression);
-    if (s->compression == 0) {
-        int size = 0;
-        for (int i = 0; i < s->layer.info.count; i ++) {
-            size += (s->layer.info.records[i].bottom - s->layer.info.records[i].top) * (s->layer.info.records[i].right - s->layer.info.records[i].left);
-        }
-        s->data = malloc(size * 4);
-        for (int i = 0; i < s->h.chan_num; i ++) {
-            read_image_chan(s, f, i, size);
-        }
-    }
-}
-
 
 static struct pic* 
 PSD_load(const char* filename, int skip_flag UNUSED)
 {
+    FILE *f = mfile_open(filename);
+    if (f == NULL) {
+        return NULL;
+    }
     struct pic * p = pic_alloc(sizeof(PSD));
     PSD * s = p->pic;
-    FILE *f = mfile_open(filename);
-    FFREAD_IGNORE(&s->h, sizeof(struct psd_file_header), 1, f);
-    s->h.height = SWAP(s->h.height);
-    s->h.width = SWAP(s->h.width);
-    s->h.depth = SWAP(s->h.depth);
-    s->h.chan_num = SWAP(s->h.chan_num);
-    s->h.version = SWAP(s->h.version);
-    s->h.mode = SWAP(s->h.mode);
+    uint8_t hdr[26], len4[4];
+    uint8_t *planes = NULL;
 
-    p->depth = 32;
-    p->width = ((s->h.width + 3) >> 2) << 2;
-    p->height = s->h.height;
-    p->pitch = ((p->width * p->depth + p->depth - 1) >> 5) << 2;
-    p->format = CS_PIXELFORMAT_RGB888;
+    fseek(f, 0, SEEK_END);
+    uint64_t file_size = (uint64_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fread(hdr, sizeof(hdr), 1, f) != 1) {
+        goto fail;
+    }
+    memcpy(&s->h.signature, hdr, 4);
+    s->h.version = (uint16_t)(hdr[4] << 8 | hdr[5]);
+    s->h.chan_num = (uint16_t)(hdr[12] << 8 | hdr[13]);
+    s->h.height = psd_be32(hdr + 14);
+    s->h.width = psd_be32(hdr + 18);
+    s->h.depth = (uint16_t)(hdr[22] << 8 | hdr[23]);
+    s->h.mode = (uint16_t)(hdr[24] << 8 | hdr[25]);
 
-    read_color_mode_data(s, f);
+    /* the modes with a direct colour mapping: bitmap, grey, indexed, RGB,
+     * CMYK; 1, 8 or 16 bits; 30000 is the largest PSD dimension */
+    int mode = s->h.mode, depth = s->h.depth, nchan = s->h.chan_num;
+    int need = mode == 3 ? 3 : mode == 4 ? 4 : 1;
+    if (s->h.version != 1 || s->h.width == 0 || s->h.height == 0 ||
+        s->h.width > 30000 || s->h.height > 30000 ||
+        (uint64_t)s->h.width * s->h.height > (1u << 28) ||
+        nchan < need || nchan > 56 ||
+        !(mode == 0 || mode == 1 || mode == 2 || mode == 3 || mode == 4) ||
+        (mode == 0 ? depth != 1 : mode == 2 ? depth != 8 : (depth != 8 && depth != 16))) {
+        VERR(psd, "unsupported PSD %ux%u, mode %d, depth %d, %d channels",
+             s->h.width, s->h.height, mode, depth, nchan);
+        goto fail;
+    }
 
-    read_image_resource(s, f);
+    /* colour mode data: the palette of an indexed image, otherwise skipped */
+    if (fread(len4, 4, 1, f) != 1) {
+        goto fail;
+    }
+    s->color.length = psd_be32(len4);
+    if (s->color.length > file_size - (uint64_t)ftell(f) ||
+        (mode == 2 && s->color.length != 768)) {
+        goto fail;
+    }
+    if (mode == 2) {
+        s->color.data = malloc(768);
+        if (!s->color.data || fread(s->color.data, 768, 1, f) != 1) {
+            goto fail;
+        }
+    } else {
+        fseek(f, (long)s->color.length, SEEK_CUR);
+    }
+    /* image resources, then layer and mask information */
+    for (int sect = 0; sect < 2; sect++) {
+        if (fread(len4, 4, 1, f) != 1) {
+            goto fail;
+        }
+        uint32_t len = psd_be32(len4);
+        if (len > file_size - (uint64_t)ftell(f)) {
+            goto fail;
+        }
+        if (sect == 0) {
+            s->res.length = len;
+        } else {
+            s->layer.length = len;
+        }
+        fseek(f, (long)len, SEEK_CUR);
+    }
+    uint8_t c2[2];
+    if (fread(c2, 2, 1, f) != 1) {
+        goto fail;
+    }
+    s->compression = (uint16_t)(c2[0] << 8 | c2[1]);
+    if (s->compression > 1) {
+        VERR(psd, "composite compression %d (ZIP) not supported", s->compression);
+        goto fail;
+    }
 
-    read_layer_and_mask(s, f);
-
-    read_image_data(s, f);
-    p->pixels = s->data;
+    /* colour from the first channels, an extra one is alpha (merged
+     * transparency) for grey and RGB */
+    int use = need + ((mode == 1 || mode == 3) && nchan > need ? 1 : 0);
+    size_t npx = (size_t)s->h.width * s->h.height;
+    planes = malloc(npx * use);
+    s->data = malloc(npx * 4);
+    if (!planes || !s->data ||
+        psd_read_planes(s, f, file_size - (uint64_t)ftell(f), planes, use) < 0) {
+        VERR(psd, "composite image data is short or damaged");
+        goto fail;
+    }
+    for (size_t i = 0; i < npx; i++) {
+        uint8_t *d = s->data + i * 4;
+        const uint8_t *c0 = planes + i;
+        d[3] = 0xFF;
+        switch (mode) {
+        case 0:
+        case 1:
+            d[0] = d[1] = d[2] = c0[0];
+            break;
+        case 2: {
+            /* the palette is 256 reds, then 256 greens, then 256 blues */
+            uint8_t k = c0[0];
+            d[2] = s->color.data[k];
+            d[1] = s->color.data[256 + k];
+            d[0] = s->color.data[512 + k];
+            break;
+        }
+        case 3:
+            d[2] = c0[0];
+            d[1] = c0[npx];
+            d[0] = c0[2 * npx];
+            break;
+        case 4: {
+            /* PSD stores CMYK inverted (255 is no ink), so each channel
+             * times the black one gives the light left over */
+            unsigned k = c0[3 * npx];
+            d[2] = (uint8_t)((c0[0] * k + 127) / 255);
+            d[1] = (uint8_t)((c0[npx] * k + 127) / 255);
+            d[0] = (uint8_t)((c0[2 * npx] * k + 127) / 255);
+            break;
+        }
+        default:
+            break;
+        }
+        if (use > need) {
+            d[3] = c0[(size_t)need * npx];
+        }
+    }
+    free(planes);
     fclose(f);
-
+    p->width = (int)s->h.width;
+    p->height = (int)s->h.height;
+    p->depth = 32;
+    p->pitch = p->width * 4;
+    p->format = CS_PIXELFORMAT_BGRA_BYTES;
+    p->pixels = s->data;
     return p;
+
+fail:
+    free(planes);
+    fclose(f);
+    PSD_free(p);
+    return NULL;
 }
 
 static void 
 PSD_free(struct pic* p)
 {
     PSD * s = (PSD *)p->pic;
-    if (s->data)
-        free(s->data);
-    if (s->color.data)
-        free(s->color.data);
-    if (s->layer.extra)
-        free(s->layer.extra);
-    if (s->layer.info.count) {
-        for (int i = 0; i < s->layer.info.count; i ++) {
-            free(s->layer.info.records[i].info);
-            free(s->layer.info.records[i].name);
-            if (s->layer.info.chan_data[i].data)
-                free(s->layer.info.chan_data[i].data);
-        }
-        free(s->layer.info.records);
-        free(s->layer.info.chan_data);
-    }
+    free(s->data);
+    free(s->color.data);
     pic_free(p);
 }
 
@@ -357,20 +308,17 @@ static void
 PSD_info(FILE* f, struct pic* p)
 {
     PSD * s = (PSD *)p->pic;
-    fprintf(f, "PSD file formart:\n");
+    static const char *const modes[] = {"bitmap", "greyscale", "indexed", "RGB",
+                                        "CMYK"};
+    fprintf(f, "PSD file format:\n");
     fprintf(f, "-------------------------------------\n");
-    fprintf(f, "\twidth %d, height %d\n", s->h.width, s->h.height);
-    fprintf(f, "\tdepth %d, channels %d, mode %d\n", s->h.depth, s->h.chan_num, s->h.mode);
-    fprintf(f, "\tlayer count %d\n", s->layer.info.count);
-    for (int i = 0; i < s->layer.info.count; i ++) {
-        fprintf(f, "\tlayer %s channel %d\n", s->layer.info.records[i].name, s->layer.info.records[i].num);
-        for (int j = 0; j < s->layer.info.records[i].num; j ++) {
-            fprintf(f, "\t\tid %x, len %d\n", s->layer.info.records[i].info[j].id, s->layer.info.records[i].info[j].len);
-        }
-    }
+    fprintf(f, "\twidth %u, height %u\n", s->h.width, s->h.height);
+    fprintf(f, "\tdepth %d, channels %d, mode %s\n", s->h.depth, s->h.chan_num,
+            s->h.mode < 5 ? modes[s->h.mode] : "other");
+    fprintf(f, "\tcolour mode data %u, image resources %u, layers %u bytes\n",
+            s->color.length, s->res.length, s->layer.length);
+    fprintf(f, "\tcomposite compression %s\n", s->compression ? "PackBits" : "raw");
 }
-
-
 
 static struct file_ops psd_ops = {
     .name = "PSD",

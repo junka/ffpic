@@ -521,8 +521,11 @@ int main(void)
      * match exactly.  The hash verifies output stability on CI.  Recomputed
      * after the SAO vertical edge-offset table fix (the previous value was
      * produced while the decoder compared a pixel against itself on the top
-     * CTB row). */
-    const char OUR_REF_MD5[] = "f69a7a73b8df043dbbcc3f54bea38e80";
+     * CTB row), and again when SAO stopped filtering in place and started
+     * giving Cb and Cr their own parameters: against ffmpeg's decode of the
+     * same HEVC stream (BT.601, limited range) the mean channel error went
+     * from 0.878 to 0.664 and the largest from 17 to 15. */
+    const char OUR_REF_MD5[] = "2e569adc925b3581505d5bac74691fa8";
     char got[33];
     int pitch = p->pitch > 0 ? p->pitch : p->width * 4;
     size_t bgra_bytes = (size_t)pitch * (size_t)p->height;

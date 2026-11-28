@@ -7218,11 +7218,19 @@ parse_slice_segment_data(struct bits_vec *v, struct hevc_slice *hslice,
 }
 #define Sign(value) (((value) < 0) ? -1 : ((value) > 0) ? 1 : 0)
 // see 8.7.3.2
+/* 8.7.3.2 for one CTB of one colour component.  rec is the deblocked
+ * picture and stays untouched, every result goes to out: the spec derives
+ * each sample from the deblocked neighbours, not from neighbours SAO has
+ * already offset.  Coordinates are in the component's own samples. */
 static void sao_ctb_modification_process(struct slice_segment_header *slice, struct pps *pps,
-                                         struct sps *sps, struct picture *p, int16_t *rec, int stride,
+                                         struct sps *sps, struct picture *p,
+                                         const int16_t *rec, int16_t *out, int stride,
                                          struct ctu *ctu, int cIdx, int rx, int ry,
                                          int nCtbSw, int nCtbSh) {
     int bitDepth = ((cIdx == 0) ? sps->BitDepthY : sps->BitDepthC);
+    /* the component's picture size; chroma is subsampled */
+    int picW = (int)sps->pic_width_in_luma_samples / (cIdx ? sps->SubWidthC : 1);
+    int picH = (int)sps->pic_height_in_luma_samples / (cIdx ? sps->SubHeightC : 1);
     //see 8-406
     int xCtb = rx * nCtbSw;
     int yCtb = ry * nCtbSh;
@@ -7232,12 +7240,8 @@ static void sao_ctb_modification_process(struct slice_segment_header *slice, str
         for (int i = 0; i < nCtbSw; i++) {
             int xSi = xCtb + i;
             int ySj = yCtb + j;
-            if ((rx == (sps->PicWidthInCtbsY - 1) &&
-                 xSi >= (int)sps->pic_width_in_luma_samples) ||
-                (ry == (sps->PicHeightInCtbsY - 1) &&
-                 ySj >= (int)sps->pic_height_in_luma_samples)) {
-                // outside of the picture boundaries
-                // in case the pic_height_in_luma_samples % 64 != 0
+            if (xSi >= picW || ySj >= picH) {
+                /* past the picture: the last CTB column / row is partial */
                 continue;
             }
             int xYi = cIdx == 0 ? xSi : xSi * sps->SubWidthC;
@@ -7266,14 +7270,13 @@ static void sao_ctb_modification_process(struct slice_segment_header *slice, str
                     int ySjk = ySj + vPosTable[k][sao->SaoEoClass[cIdx]];
                     int xYik = (cIdx == 0) ? xSik : (xSik * sps->SubWidthC);
                     int yYjk = (cIdx == 0) ? ySjk : (ySjk * sps->SubHeightC);
-                    if (xSik < 0 || ySjk < 0 ||
-                        xSik >= (int)sps->pic_width_in_luma_samples ||
-                        ySjk >= (int)sps->pic_height_in_luma_samples) {
+                    if (xSik < 0 || ySjk < 0 || xSik >= picW || ySjk >= picH) {
                         //outside of the picture boundaries
                         cond = true;
                         break;
                     }
-                    struct ctu * ctuk = get_ctu(sps, p, xSik >> sps->CtbLog2SizeY, ySjk >> sps->CtbLog2SizeY);
+                    /* CTBs are addressed in luma samples */
+                    struct ctu * ctuk = get_ctu(sps, p, xYik >> sps->CtbLog2SizeY, yYjk >> sps->CtbLog2SizeY);
                     if (!ctuk) {
                         /* never decoded: treat like a sample outside */
                         cond = true;
@@ -7306,7 +7309,7 @@ static void sao_ctb_modification_process(struct slice_segment_header *slice, str
                     }
                 }
                 if (sao->saoOffsetVal[cIdx][edgeIdx] != 0)
-                    rec[xSi + ySj * stride] = clip3(0, (1<<bitDepth)-1, rec[xSi + ySj *stride] + sao->saoOffsetVal[cIdx][edgeIdx]);
+                    out[xSi + ySj * stride] = clip3(0, (1<<bitDepth)-1, rec[xSi + ySj *stride] + sao->saoOffsetVal[cIdx][edgeIdx]);
             } else if (ctu->sao->SaoTypeIdx[cIdx] == 1) {
                 int bandShift = bitDepth - 5;
                 int saoLeftClass = ctu->sao->sao_band_position[cIdx];
@@ -7317,7 +7320,7 @@ static void sao_ctb_modification_process(struct slice_segment_header *slice, str
                 }
                 int bandIdx = bandTable[rec[xSi + ySj * stride] >> bandShift];
                 if (sao->saoOffsetVal[cIdx][bandIdx])
-                    rec[xSi + ySj * stride] = clip3(0, (1 << bitDepth)-1, rec[xSi + ySj * stride] + sao->saoOffsetVal[cIdx][bandIdx]);
+                    out[xSi + ySj * stride] = clip3(0, (1 << bitDepth)-1, rec[xSi + ySj * stride] + sao->saoOffsetVal[cIdx][bandIdx]);
             }
         }
     }
@@ -7329,6 +7332,13 @@ void sao_filter(struct slice_segment_header *slice, struct pps *pps, struct sps 
 {
     VDBG(hevc, "run sao_filter");
     struct ctu * ctu;
+    /* every plane of the deblocked picture, read while SAO writes p->pixel */
+    size_t total = (size_t)p->size * (sps->chroma_format_idc == CHROMA_444 ? 3 : 2);
+    int16_t *deblocked = malloc(total * sizeof(int16_t));
+    if (!deblocked) {
+        return;
+    }
+    memcpy(deblocked, p->pixel, total * sizeof(int16_t));
     for (int ry = 0; ry < sps->PicHeightInCtbsY; ry ++) {
         for (int rx = 0; rx < sps->PicWidthInCtbsY; rx ++) {
             ctu = get_ctu(sps, p, rx, ry);
@@ -7339,15 +7349,24 @@ void sao_filter(struct slice_segment_header *slice, struct pps *pps, struct sps 
             }
             if (slice->slice_sao_luma_flag) {
                 //invoke 8.7.3.2 for luma
-                sao_ctb_modification_process(slice, pps, sps, p, p->pixel, p->y_stride, ctu, 0, rx, ry, sps->CtbSizeY, sps->CtbSizeY);
+                sao_ctb_modification_process(slice, pps, sps, p, deblocked, p->pixel,
+                                             p->y_stride, ctu, 0, rx, ry,
+                                             sps->CtbSizeY, sps->CtbSizeY);
             }
             if (sps->ChromaArrayType != 0 && slice->slice_sao_chroma_flag) {
-                //invoke 8.7.3.2 for Cb and Cr
-                sao_ctb_modification_process(slice, pps, sps, p, p->pixel + p->u_offset, p->uv_stride, ctu,  0, rx, ry, (1 << sps->CtbLog2SizeY)/sps->SubWidthC, (1 << sps->CtbLog2SizeY)/sps->SubHeightC);
-                sao_ctb_modification_process(slice, pps, sps, p, p->pixel + p->v_offset, p->uv_stride, ctu,  0, rx, ry, (1 << sps->CtbLog2SizeY)/sps->SubWidthC, (1 << sps->CtbLog2SizeY)/sps->SubHeightC);
+                //invoke 8.7.3.2 for Cb and Cr, each with its own parameters
+                int w = (1 << sps->CtbLog2SizeY) / sps->SubWidthC;
+                int h = (1 << sps->CtbLog2SizeY) / sps->SubHeightC;
+                sao_ctb_modification_process(slice, pps, sps, p, deblocked + p->u_offset,
+                                             p->pixel + p->u_offset, p->uv_stride,
+                                             ctu, 1, rx, ry, w, h);
+                sao_ctb_modification_process(slice, pps, sps, p, deblocked + p->v_offset,
+                                             p->pixel + p->v_offset, p->uv_stride,
+                                             ctu, 2, rx, ry, w, h);
             }
         }
     }
+    free(deblocked);
 }
 
 //see 8.7.2 deblocking filter process

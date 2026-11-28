@@ -79,9 +79,13 @@ int main(int argc, char *argv[])
     printf("width %d\n", p->width);
 
     struct file_ops *tops = file_find_codec(codec);
-    if (tops) {
-        printf("find codec for %s\n", codec);
+    if (!tops || !tops->encode) {
+        printf("no encoder for %s\n", codec);
+        file_free(ops, p);
+        file_ops_deinit();
+        return -1;
     }
+    printf("find codec for %s\n", codec);
     snprintf(newfile, 128, "%s_transcode.%s", filename, tops->name);
     tops->encode(p, newfile);
     printf("trancode to file %s\n", newfile);

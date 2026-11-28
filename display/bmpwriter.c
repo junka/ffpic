@@ -5,6 +5,7 @@
 
 #include "display.h"
 #include "bmpwriter.h"
+#include "colorspace.h"
 #include "utils.h"
 
 
@@ -59,29 +60,22 @@ bmp_writer_init(const char* title, int w, int h)
 }
 
 int 
-bmp_writer_puts(void *buff, int left UNUSED, int top UNUSED, int width, int height, int depth UNUSED, int pitch, int format UNUSED)
+bmp_writer_puts(void *buff, int left UNUSED, int top UNUSED, int width, int height, int depth UNUSED, int pitch, int format)
 {
-
     FILE *fd = bmp_pri.fp;
-    /* the loop below always moves four bytes a pixel, so the length has to
-     * agree with it and with the 32bpp header, not with the source depth */
-    long file_length = (width * height * 4) + 54;
-    uint8_t *file_p = bmp_pri.data;
-    uint8_t *file_p_tmp = NULL;
-
-    file_p_tmp = file_p;
-    file_p_tmp += 54;
-    for (int i = 0; i < height; i ++) {
-        /* decoders pad their rows (macroblocks, 4 pixel alignment), so a
-         * row starts every pitch bytes, not every width * 4 */
-        const uint8_t *b = (const uint8_t *)buff + (size_t)i * pitch;
-        for (int j = 0; j < width; j ++) {
-            memcpy(file_p_tmp, b, 4);
-            b += 4;
-            file_p_tmp += 4;
-        }
+    if (!fd || !bmp_pri.data) {
+        return -1;
     }
-    fwrite(file_p, file_length, 1, fd);
+    /* decoders hand out 24, 32 and 64 bit pixels in several channel orders
+     * and pad their rows; the 32bpp BI_RGB body wants tight B,G,R,A */
+    uint8_t *bgra = cs_to_bgra32(buff, width, height, pitch, (uint32_t)format);
+    if (!bgra) {
+        return -1;
+    }
+    size_t body = (size_t)width * height * 4;
+    memcpy(bmp_pri.data + 54, bgra, body);
+    free(bgra);
+    fwrite(bmp_pri.data, body + 54, 1, fd);
     return 0;
 }
 

@@ -1368,8 +1368,11 @@ encode_data_unit(struct huffman_codec *hdec, struct jpg_decoder *d,
         int aclen = encode_vlc(buf[j]);
         VINFO(jpg, "AC for lastnz %d buf[%d] %d, lead zero %d", last_nz, j, buf[j], lead_zero);
         huffman_encode_symbol(hdec, d->ac, lead_zero << 4 | aclen);
+        /* F.1.2.2.1: a negative value is sent as value - 1 in aclen bits,
+         * the same one's complement form as the DC difference above */
+        int acbits = buf[j] < 0 ? buf[j] + (1 << aclen) - 1 : buf[j];
         VINFO(jpg, "AC write %d in %d bits", buf[j], aclen);
-        WRITE_BITS(hdec->v, buf[j], aclen);
+        WRITE_BITS(hdec->v, acbits, aclen);
         i = j;
     }
 
@@ -1418,8 +1421,51 @@ write_compress_data(uint8_t *data, int len, FILE *f)
     fwrite(data, len, 1, f);
 }
 
+/* One 4:2:0 MCU at (x0, y0) of a B,G,R,A image as level shifted JFIF
+ * YCbCr: Y holds the four luma blocks in scan order (top left, top right,
+ * bottom left, bottom right), U and V the 2x2 averaged chroma.  Samples
+ * past the right or bottom edge repeat the last column or row. */
+static void
+jpg_mcu_420(const uint8_t *bgra, int width, int height, int x0, int y0,
+            int16_t Y[256], int16_t U[64], int16_t V[64])
+{
+    int cb[16][16], cr[16][16];
+    for (int j = 0; j < 16; j++) {
+        int sy = y0 + j < height ? y0 + j : height - 1;
+        for (int i = 0; i < 16; i++) {
+            int sx = x0 + i < width ? x0 + i : width - 1;
+            const uint8_t *s = bgra + ((size_t)sy * width + sx) * 4;
+            int b = s[0], g = s[1], r = s[2];
+            int blk = (j >> 3) * 2 + (i >> 3);
+            /* JFIF: Y = 0.299 R + 0.587 G + 0.114 B, scaled by 2^16 */
+            Y[blk * 64 + (j & 7) * 8 + (i & 7)] =
+                (int16_t)(((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) - 128);
+            cb[j][i] = -11059 * r - 21709 * g + 32768 * b;
+            cr[j][i] = 32768 * r - 27439 * g - 5329 * b;
+        }
+    }
+    for (int j = 0; j < 8; j++) {
+        for (int i = 0; i < 8; i++) {
+            int64_t sb = (int64_t)cb[2 * j][2 * i] + cb[2 * j][2 * i + 1] +
+                         cb[2 * j + 1][2 * i] + cb[2 * j + 1][2 * i + 1];
+            int64_t sr = (int64_t)cr[2 * j][2 * i] + cr[2 * j][2 * i + 1] +
+                         cr[2 * j + 1][2 * i] + cr[2 * j + 1][2 * i + 1];
+            /* average of four, back from 2^16, rounded to nearest */
+            U[j * 8 + i] = (int16_t)((sb + (sb >= 0 ? 131072 : -131072)) / 262144);
+            V[j * 8 + i] = (int16_t)((sr + (sr >= 0 ? 131072 : -131072)) / 262144);
+        }
+    }
+}
+
 void JPG_encode(struct pic *p, const char *fname)
 {
+    /* whatever the decoder produced, encode from tight B,G,R,A */
+    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
+                                 p->format);
+    if (!bgra) {
+        VERR(jpg, "cannot encode pixel format 0x%x", (unsigned)p->format);
+        return;
+    }
     // int16_t *Y = malloc(p->height * p->pitch * 2);
     // int16_t *U = malloc(p->height * p->pitch / 2);
     // int16_t *V = malloc(p->height * p->pitch / 2);
@@ -1437,6 +1483,10 @@ void JPG_encode(struct pic *p, const char *fname)
     struct huffman_symbol *uv_ac = huffman_symbol_alloc((uint8_t *)uv_ac_count, (uint8_t *)uv_ac_sym);
 
     FILE *f = fopen(fname, "wb");
+    if (!f) {
+        free(bgra);
+        return;
+    }
     write_soi(f);
     for (int i = 0; i < 3; i++) {
         d[i] = malloc(sizeof(struct jpg_decoder));
@@ -1461,65 +1511,25 @@ void JPG_encode(struct pic *p, const char *fname)
     // uint8_t *u = yuv + p->height * p->width;
     // uint8_t *v = u + p->height * p->width/4;
 
-    //divide and transform in block size, 420
-    printf("vert %d, horiz %d\n",
-           p->height / y_stride + ((p->height % y_stride) ? 1 : 0),
-           p->width / x_stride + ((p->width % x_stride) ? 1 : 0));
+    /* 4:2:0 MCUs of 16x16: four 8x8 luma blocks, then one Cb and one Cr
+     * block averaged over 2x2.  An interleaved scan always carries all
+     * four luma blocks, so the image is extended to whole MCUs by repeating
+     * its last column and row (the decoder crops them off again). */
     const struct dct_ops *dct = get_dct_ops(8);
-
     for (int y = 0; y < p->height; y += y_stride) {
         for (int x = 0; x < p->width; x += x_stride) {
-            // including downsample
-            BGR24_to_YUV420((uint8_t *)p->pixels + y * p->pitch + x*3, p->pitch, Y, U, V);
-            for (int i = 0; i < 8; i++) {
-                for (int j = 0; j < 8; j++) {
-                    fprintf(vlog_get_stream(), "%d ", Y[i * 8 + j]);
-                }
-                fprintf(vlog_get_stream(), "\n");
-            }
-            fprintf(vlog_get_stream(), "\n");
-            dct->fdct_8x8(Y);
-
-            fprintf(vlog_get_stream(), "Block Y0: \n");
-            for (int i = 0; i < 8; i++) {
-                for (int j = 0; j < 8; j++) {
-                    fprintf(vlog_get_stream(), "%d ", Y[i * 8 + j]);
-                }
-                fprintf(vlog_get_stream(), "\n");
-            }
-
-            VINFO(jpg, "encode unit at (%d, %d)", x, y);
-            push_and_quant(hdec, d[0], Y);
-
-            if (x + 8 < p->width) {
-                dct->fdct_8x8(Y + 64);
-                push_and_quant(hdec, d[0], Y + 64);
-            }
-
-            if (y + 8 < p->height) {
-                dct->fdct_8x8(Y + 128);
-                push_and_quant(hdec, d[0], Y + 128);
-            }
-
-            if ((x + 8 < p->width) && (y + 8 < p->height)) {
-                for (int i = 0; i < 8; i++) {
-                    for (int j = 0; j < 8; j++) {
-                        fprintf(vlog_get_stream(), "%d ", Y[192+i * 8 + j]);
-                    }
-                    fprintf(vlog_get_stream(), "\n");
-                }
-                fprintf(vlog_get_stream(), "\n");
-                VINFO(jpg, "encode unit at (%d, %d)", x+8, y+8);
-                dct->fdct_8x8(Y + 192);
-                push_and_quant(hdec, d[0], Y + 192);
+            jpg_mcu_420(bgra, p->width, p->height, x, y, Y, U, V);
+            for (int b = 0; b < 4; b++) {
+                dct->fdct_8x8(Y + 64 * b);
+                push_and_quant(hdec, d[0], Y + 64 * b);
             }
             dct->fdct_8x8(U);
             push_and_quant(hdec, d[1], U);
-
             dct->fdct_8x8(V);
             push_and_quant(hdec, d[2], V);
         }
     }
+    free(bgra);
     ALIGN_BYTE(hdec->v);
 
     for (int i = 0; i < 3; i++) {

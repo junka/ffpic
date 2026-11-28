@@ -1,3 +1,4 @@
+#include <string.h>
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -384,6 +385,25 @@ struct bits_vec *bits_writer_reserve(uint8_t msb, uint8_t nostuff) {
   return vec;
 }
 
+/* Make room for at least need more bytes past len.  The writer ors bits
+ * into the bytes it fills, so the new space must start out zero. */
+static int bits_writer_grow(struct bits_vec *v, int need) {
+  if (v->len + need < v->reserve) {
+    return 0;
+  }
+  int reserve = v->reserve + (need > DELTA_PART ? need : DELTA_PART);
+  uint8_t *b = realloc(v->buff, (size_t)reserve);
+  if (!b) {
+    return -1;
+  }
+  memset(b + v->reserve, 0, (size_t)(reserve - v->reserve));
+  v->start = v->buff = b;
+  v->ptr = b + v->len;
+  v->cache_ptr = v->ptr;
+  v->reserve = reserve;
+  return 0;
+}
+
 void bits_vec_write_bit(struct bits_vec *v, int8_t a) {
   int shift;
   if (v->msb)
@@ -393,10 +413,8 @@ void bits_vec_write_bit(struct bits_vec *v, int8_t a) {
   *(v->ptr) |= ((a & 0x1) << shift);
   v->offset++;
   if (v->offset == 8) {
-    if (v->len + 1 >= v->reserve) {
-        v->start = v->buff = realloc(v->buff, v->len + DELTA_PART);
-        v->ptr = v->buff + v->len;
-        v->reserve += DELTA_PART;
+    if (bits_writer_grow(v, 2) < 0) {
+        return;
     }
     v->offset = 0;
     v->len++;
@@ -412,10 +430,9 @@ void bits_vec_write_bit(struct bits_vec *v, int8_t a) {
 void bits_vec_write_bits(struct bits_vec *v, int a, int n) {
   int val = a;
   if (v->offset == 0) {
-    if ((v->len + n/8 + (n%8?1:0)) >= v->reserve) {
-        v->start = v->buff = realloc(v->buff, v->len + DELTA_PART);
-        v->ptr = v->buff + v->len;
-        v->reserve += DELTA_PART;
+    /* room for every byte, a stuffing zero after each, and one spare */
+    if (bits_writer_grow(v, 2 * (n / 8 + 1) + 1) < 0) {
+        return;
     }
     uint8_t b;
     while (n >=8) {

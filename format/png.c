@@ -48,44 +48,27 @@ static void write_u32_be(FILE *f, uint32_t v){
 }
 void PNG_encode(struct pic *p, const char *filename){
     if(!p||!filename)return;
-    FILE *f=fopen(filename,"wb"); if(!f){VERR(png,"cannot open %s",filename);return;}
-    int channels,color_type;
-    switch(p->depth){
-    case 24:channels=3;color_type=TRUECOLOR;break;
-    case 32:channels=4;color_type=TRUECOLOR_ALPHA;break;
-    default:VERR(png,"unsupported depth %d",p->depth);fclose(f);return;
-    }
+    /* whatever layout the decoder produced, start from tight B,G,R,A and
+     * write PNG's R,G,B(,A); alpha only when some pixel actually uses it */
+    uint8_t *bgra=cs_to_bgra32(p->pixels,p->width,p->height,p->pitch,p->format);
+    if(!bgra){VERR(png,"cannot encode pixel format 0x%x",(unsigned)p->format);return;}
+    size_t npx=(size_t)p->width*p->height;
+    int has_alpha=0;
+    for(size_t i=0;i<npx&&!has_alpha;i++)has_alpha=bgra[i*4+3]!=0xFF;
+    int channels=has_alpha?4:3;
+    int color_type=has_alpha?TRUECOLOR_ALPHA:TRUECOLOR;
+    FILE *f=fopen(filename,"wb"); if(!f){VERR(png,"cannot open %s",filename);free(bgra);return;}
     int bpr=p->width*channels; int raw_len=(bpr+1)*p->height;
-    uint8_t *raw=malloc((size_t)raw_len); if(!raw){fclose(f);return;}
-    uint8_t *src=(uint8_t*)p->pixels;
-    int pitch=p->pitch>0?p->pitch:bpr;
-    /* Determine if we need B<->R swap. Input p->pixels byte layout depends
-     * on the loader (BMP gives BGRA/BGR, PNG gives RGBA). We must write
-     * PNG-native RGB/RGBA (color_type 2/6). */
-    uint32_t ftype = (p->format >> 24) & 0xF;
-    uint32_t forder = (p->format >> 20) & 0xF;
-    int swap_br = 0;
-    if (ftype == 7 && forder == 4) swap_br = 1;  // ARRAYU8/BGR
-    if (ftype == 6 && forder == 3) swap_br = 1;  // PACKED32/ARGB (mem BGR)
+    uint8_t *raw=malloc((size_t)raw_len); if(!raw){free(bgra);fclose(f);return;}
     for(int y=0;y<p->height;y++){
-        uint8_t *dst=raw+(int64_t)(bpr+1)*y;
-        uint8_t *row_src=src+(int64_t)pitch*y;
-        if(!swap_br){
-            memcpy(dst+1,row_src,(size_t)bpr);
-        } else {
-            for(int x=0;x<p->width;x++){
-                uint8_t *sp=row_src+x*channels;
-                uint8_t *dp=dst+1+x*channels;
-                dp[0]=sp[2]; dp[1]=sp[1]; dp[2]=sp[0]; /* R,G,B <- B,G,R */
-                if(channels==4) dp[3]=sp[3];
-            }
+        uint8_t *dst=raw+(int64_t)(bpr+1)*y+1;
+        const uint8_t *sp=bgra+(size_t)y*p->width*4;
+        for(int x=0;x<p->width;x++,sp+=4,dst+=channels){
+            dst[0]=sp[2]; dst[1]=sp[1]; dst[2]=sp[0];
+            if(channels==4) dst[3]=sp[3];
         }
     }
-    if (p->width >= 2 && p->height >= 2) {
-        VERR(png, "raw row0 data (after copy): %02x %02x %02x %02x %02x %02x | row1: %02x %02x %02x %02x %02x %02x",
-            raw[1], raw[2], raw[3], raw[4], raw[5], raw[6],
-            raw[bpr+2], raw[bpr+3], raw[bpr+4], raw[bpr+5], raw[bpr+6], raw[bpr+7]);
-    }
+    free(bgra);
     /* Apply PNG row filters with adaptive heuristic.
      * For each row, generate filters 0..4, pick the one with smallest
      * absolute-sum-of-bytes (over signed interpretation).

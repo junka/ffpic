@@ -599,33 +599,28 @@ fixed_litlen_code(int sym, int *nbits)
     return 0;
 }
 
-/* Given a match length (3..258), return length code (257..285) and extras */
+/* RFC 1951 3.2.5: a length or distance is sent as the code whose base is
+ * the largest one not above it, plus the difference in extra bits */
 static int
 length_to_code(int length, int *out_extras)
 {
-    for (int i = 0; i < 29; i++) {
-        if (length <= length_base[i]) {
-            *out_extras = length_extras[i];
-            return 257 + i;
-        }
+    int i = 28;
+    while (i > 0 && length_base[i] > length) {
+        i--;
     }
-    *out_extras = 0;
-    return 285; /* 258 */
+    *out_extras = length_extras[i];
+    return 257 + i;
 }
 
-/* Given a distance (1..32768), return distance code (0..29) and extras */
 static int
 dist_to_code(int dist, int *out_extras)
 {
-    for (int i = 0; i < 30; i++) {
-        if (dist <= dist_base[i]) {
-            *out_extras = dist_extras[i];
-            return i;
-        }
+    int i = 29;
+    while (i > 0 && dist_base[i] > dist) {
+        i--;
     }
-    /* distance > 24577: codes 28/29 still valid since max distance is 32768 */
-    *out_extras = 0;
-    return 29;
+    *out_extras = dist_extras[i];
+    return i;
 }
 
 /* Write a Huffman code MSB-first into the BITS_LSB bit writer.
@@ -700,103 +695,115 @@ lz77_match(const uint8_t *data, int in_len, int pos,
     return 0;
 }
 
-/* Emit a deflate block (either stored or fixed Huffman) into out_buf.
- * Returns number of bytes written, or -1 on error.
- * Input: data[0..block_len-1], bfinal=1 for last block. */
-static int
-emit_block(const uint8_t *data, int block_len, int bfinal,
-           uint8_t *out_buf, int out_cap)
+/* One LZ77 decision: a literal (len 0) or a length/distance pair */
+struct lz_token {
+    uint16_t len;
+    uint16_t dist;
+    uint8_t lit;
+};
+
+/* Turn data[0..block_len) into tokens and return the size in bits of the
+ * fixed Huffman block they make (header and end of block included). */
+static int64_t
+lz77_tokens(const uint8_t *data, int block_len, struct lz_token *tok,
+            int *ntok)
 {
-    /* ---- Plan A: try fixed Huffman ---- */
-    struct bits_vec *bf = bits_writer_reserve(BITS_LSB, 1);
+    int *heads = malloc(HASH_SIZE * sizeof(int));
+    int *prev = malloc((size_t)(block_len ? block_len : 1) * sizeof(int));
+    int64_t bits = 3 + 7;               /* header, end of block */
+    int n = 0;
 
-    /* Block header: BFINAL(1) + BTYPE(2) = 01 (fixed Huffman) */
-    int header = (bfinal & 1) | (BTYPE_COMPRESSED_WITH_FIXED_HUFFMAN << 1);
-    WRITE_BITS(bf, header, 3);
-
-    if (block_len > 0) {
-        /* Build hash tables */
-        int *heads = malloc(HASH_SIZE * sizeof(int));
-        int *prev = malloc(block_len * sizeof(int));
-        if (!heads || !prev) {
-            bits_vec_free(bf);
-            free(heads); free(prev);
-            goto stored_fallback;
+    if (!heads || !prev) {
+        free(heads);
+        free(prev);
+        return -1;
+    }
+    for (int i = 0; i < HASH_SIZE; i++) {
+        heads[i] = -1;
+    }
+    for (int pos = 0; pos < block_len;) {
+        if (pos + MIN_MATCH <= block_len) {
+            unsigned h = hash3(data + pos);
+            prev[pos] = heads[h];
+            heads[h] = pos;
         }
-        for (int i = 0; i < HASH_SIZE; i++) heads[i] = -1;
-
-        int pos = 0;
-        while (pos < block_len) {
-            /* Insert current position into hash table */
-            if (pos + MIN_MATCH <= block_len) {
-                unsigned h = hash3(data + pos);
-                prev[pos] = heads[h];
-                heads[h] = pos;
+        int dist = 0, nb = 0, ex = 0;
+        int mlen = lz77_match(data, block_len, pos, heads, prev, &dist);
+        if (mlen >= MIN_MATCH) {
+            int lcode = length_to_code(mlen, &ex);
+            fixed_litlen_code(lcode, &nb);
+            bits += nb + ex;
+            dist_to_code(dist, &ex);
+            bits += 5 + ex;
+            tok[n++] = (struct lz_token){(uint16_t)mlen, (uint16_t)dist, 0};
+            /* the positions a match covers still go into the hash chains */
+            for (int k = 1; k < mlen && pos + k + MIN_MATCH <= block_len; k++) {
+                unsigned h = hash3(data + pos + k);
+                prev[pos + k] = heads[h];
+                heads[h] = pos + k;
             }
+            pos += mlen;
+        } else {
+            fixed_litlen_code(data[pos], &nb);
+            bits += nb;
+            tok[n++] = (struct lz_token){0, 0, data[pos]};
+            pos++;
+        }
+    }
+    free(heads);
+    free(prev);
+    *ntok = n;
+    return bits;
+}
 
-            int dist;
-            int mlen = lz77_match(data, block_len, pos, heads, prev, &dist);
+/* Append one block to the stream in bf: fixed Huffman when that is smaller
+ * than storing the bytes, a stored block otherwise.  The blocks share one
+ * bit stream; only a stored block aligns to a byte, after its header. */
+static int
+emit_block(struct bits_vec *bf, const uint8_t *data, int block_len, int bfinal)
+{
+    struct lz_token *tok = malloc((size_t)(block_len ? block_len : 1) *
+                                  sizeof(*tok));
+    int ntok = 0;
+    int64_t fixed_bits = tok ? lz77_tokens(data, block_len, tok, &ntok) : -1;
+    /* a stored block: 3 header bits, padding to the byte, LEN, NLEN, data */
+    int64_t stored_bits = 3 + 7 + 32 + (int64_t)block_len * 8;
 
-            if (mlen >= MIN_MATCH) {
-                /* Output length/distance pair */
-                int le, lcode = length_to_code(mlen, &le);
-                int lc, lnbits = fixed_litlen_code(lcode, &lc);
-                write_huffman_code(bf, lc, lnbits);
-                if (le > 0) WRITE_BITS(bf, mlen - length_base[lcode - 257], le);
-
-                int de, dcode = dist_to_code(dist, &de);
-                /* Distance codes in fixed Huffman are always 5 bits (the code IS the 5-bit value) */
-                write_huffman_code(bf, dcode, 5);
-                if (de > 0) WRITE_BITS(bf, dist - dist_base[dcode], de);
-
-                pos += mlen;
-            } else {
-                /* Output literal */
-                int lc, lnbits = fixed_litlen_code(data[pos], &lc);
-                write_huffman_code(bf, lc, lnbits);
-                pos++;
+    if (fixed_bits >= 0 && fixed_bits < stored_bits) {
+        WRITE_BITS(bf, (bfinal & 1) | (BTYPE_COMPRESSED_WITH_FIXED_HUFFMAN << 1), 3);
+        for (int i = 0; i < ntok; i++) {
+            int nb, ex, code;
+            if (!tok[i].len) {
+                code = fixed_litlen_code(tok[i].lit, &nb);
+                write_huffman_code(bf, code, nb);
+                continue;
+            }
+            int lcode = length_to_code(tok[i].len, &ex);
+            code = fixed_litlen_code(lcode, &nb);
+            write_huffman_code(bf, code, nb);
+            if (ex > 0) {
+                WRITE_BITS(bf, tok[i].len - length_base[lcode - 257], ex);
+            }
+            int dcode = dist_to_code(tok[i].dist, &ex);
+            /* fixed distance codes are the 5 bit code number itself */
+            write_huffman_code(bf, dcode, 5);
+            if (ex > 0) {
+                WRITE_BITS(bf, tok[i].dist - dist_base[dcode], ex);
             }
         }
-        free(heads); free(prev);
+        int nb, code = fixed_litlen_code(256, &nb);
+        write_huffman_code(bf, code, nb);
+    } else {
+        WRITE_BITS(bf, bfinal & 1, 3);          /* BTYPE 00 */
+        ALIGN_BYTE(bf);
+        WRITE_BITS(bf, block_len & 0xFFFF, 16);
+        WRITE_BITS(bf, ~block_len & 0xFFFF, 16);
+        for (int i = 0; i < block_len; i++) {
+            WRITE_BITS(bf, data[i], 8);
+        }
     }
-
-    /* End-of-block: code 256 (7-bit code 0) */
-    {
-        int lc, lnbits = fixed_litlen_code(256, &lc);
-        write_huffman_code(bf, lc, lnbits);
-    }
-    ALIGN_BYTE(bf);
-
-    /* ---- Plan B: stored block for comparison ---- */
-    /* Stored block has 1 byte header padding to byte boundary already,
-     * plus 5 bytes overhead (BFINAL+BTYPE byte + LEN(2) + NLEN(2)) */
-    int stored_bytes = 1 + 2 + 2 + block_len;
-
-    int fixed_bytes = bf->len;  /* bytes used in bit writer */
-
-    if (fixed_bytes < stored_bytes && fixed_bytes < out_cap) {
-        /* Fixed Huffman wins */
-        memcpy(out_buf, bf->buff, (size_t)fixed_bytes);
-        bits_vec_free(bf);
-        return fixed_bytes;
-    }
-    bits_vec_free(bf);
-
-stored_fallback:
-    /* Emit stored block */
-    if (5 + block_len > out_cap) return -1;
-    int p = 0;
-    /* BFINAL + BTYPE=00, then pad to byte boundary (already on boundary since
-     * we haven't written anything else before this point in the stream... wait,
-     * we're writing the FIRST block header now). */
-    out_buf[p++] = (uint8_t)(bfinal & 1);  /* BFINAL=1, BTYPE=00, packed as LSB bits */
-    out_buf[p++] = (uint8_t)(block_len & 0xFF);
-    out_buf[p++] = (uint8_t)((block_len >> 8) & 0xFF);
-    out_buf[p++] = (uint8_t)((~block_len) & 0xFF);
-    out_buf[p++] = (uint8_t)((~block_len >> 8) & 0xFF);
-    if (block_len > 0) memcpy(out_buf + p, data, (size_t)block_len);
-    p += block_len;
-    return p;
+    free(tok);
+    return 0;
 }
 
 #define MAX_BLOCK_INPUT 65535   /* max input per deflate block */
@@ -807,30 +814,31 @@ deflate_encode_zlib(const uint8_t *in, int in_len, uint8_t *out, int out_cap)
     if (in_len <= 0) return -1;
     if (out_cap < 8) return -1;
 
+    struct bits_vec *bf = bits_writer_reserve(BITS_LSB, 1);
+    if (!bf) return -1;
     /* zlib header: CMF=0x78 (deflate, 32K window), FLG=0x9C */
-    out[0] = 0x78;
-    out[1] = 0x9C;
-    int p = 2;
+    WRITE_BITS(bf, 0x78, 8);
+    WRITE_BITS(bf, 0x9C, 8);
 
     const uint8_t *src = in;
     int remaining = in_len;
-
     while (remaining > 0) {
         int chunk = remaining > MAX_BLOCK_INPUT ? MAX_BLOCK_INPUT : remaining;
-        int is_last = (remaining == chunk) ? 1 : 0;
-
-        if (p + 5 + chunk > out_cap) return -1;  /* worst case stored */
-
-        int blk_len = emit_block(src, chunk, is_last, out + p, out_cap - p);
-        if (blk_len < 0) return -1;
-        p += blk_len;
+        emit_block(bf, src, chunk, remaining == chunk);
         src += chunk;
         remaining -= chunk;
     }
+    ALIGN_BYTE(bf);
 
-    /* Adler32 trailer */
+    /* Adler32 trailer, most significant byte first */
     uint32_t adl = adler32(in, in_len);
-    if (p + 4 > out_cap) return -1;
+    int p = (int)bf->len;
+    if (p + 4 > out_cap) {
+        bits_vec_free(bf);
+        return -1;
+    }
+    memcpy(out, bf->buff, (size_t)p);
+    bits_vec_free(bf);
     out[p++] = (uint8_t)(adl >> 24);
     out[p++] = (uint8_t)(adl >> 16);
     out[p++] = (uint8_t)(adl >> 8);

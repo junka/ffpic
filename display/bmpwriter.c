@@ -59,7 +59,7 @@ bmp_writer_init(const char* title, int w, int h)
 }
 
 int 
-bmp_writer_puts(void *buff, int left UNUSED, int top UNUSED, int width, int height, int depth UNUSED, int pitch UNUSED, int format UNUSED)
+bmp_writer_puts(void *buff, int left UNUSED, int top UNUSED, int width, int height, int depth UNUSED, int pitch, int format UNUSED)
 {
 
     FILE *fd = bmp_pri.fp;
@@ -68,11 +68,13 @@ bmp_writer_puts(void *buff, int left UNUSED, int top UNUSED, int width, int heig
     long file_length = (width * height * 4) + 54;
     uint8_t *file_p = bmp_pri.data;
     uint8_t *file_p_tmp = NULL;
-    uint8_t *b = (uint8_t *)buff;
 
     file_p_tmp = file_p;
     file_p_tmp += 54;
     for (int i = 0; i < height; i ++) {
+        /* decoders pad their rows (macroblocks, 4 pixel alignment), so a
+         * row starts every pitch bytes, not every width * 4 */
+        const uint8_t *b = (const uint8_t *)buff + (size_t)i * pitch;
         for (int j = 0; j < width; j ++) {
             memcpy(file_p_tmp, b, 4);
             b += 4;

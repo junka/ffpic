@@ -51,7 +51,7 @@ struct ico_image_data {
     struct icobmp_info_header bmpinfo;
     struct icobmp_color_entry *color;
     uint8_t* data;
-    // uint8_t* and_data;
+    uint8_t is_png;     /* a PNG stream instead of a BITMAPINFOHEADER */
 };
 
 #pragma pack(pop)

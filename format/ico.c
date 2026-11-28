@@ -8,6 +8,7 @@
 #include "mfile.h"
 #include "utils.h"
 #include "ico.h"
+#include "png.h"
 #include "file.h"
 #include "vlog.h"
 
@@ -34,130 +35,202 @@ ICO_probe(FILE *f)
     return -EINVAL;
 }
 
+/* entry size: 0 in the directory means 256 */
+static int
+ico_dim(uint8_t v)
+{
+    return v ? v : 256;
+}
+
+static const uint8_t png_magic[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+
+/* A PNG compressed entry (Vista and later): hand the bytes to the PNG
+ * decoder, which yields B,G,R,A */
+static uint8_t *
+ico_decode_png(FILE *f, uint32_t size, int *w, int *h)
+{
+    uint8_t *buf = malloc(size);
+    if (!buf || fread(buf, 1, size, f) != size) {
+        free(buf);
+        return NULL;
+    }
+    FILE *m = fmemopen(buf, size, "rb");
+    struct pic *p = m ? PNG_load_stream(m, 0) : NULL;
+    uint8_t *out = NULL;
+    if (p) {
+        out = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch, p->format);
+        *w = p->width;
+        *h = p->height;
+        PNG_free_pic(p);
+    }
+    free(buf);
+    return out;
+}
+
+/* A BMP entry: a BITMAPINFOHEADER without the file header, an XOR (colour)
+ * bitmap of height / 2 rows stored bottom up, then a 1 bit AND mask whose
+ * set bits are transparent.  32 bit entries carry their own alpha. */
+static uint8_t *
+ico_decode_bmp(FILE *f, struct ico_image_data *img, uint32_t size, int *w, int *h)
+{
+    struct icobmp_info_header *bi = &img->bmpinfo;
+    int bits = bi->bit_count;
+    int width = bi->width, height = bi->height / 2;
+
+    if (bi->size < 40 || bi->size > size || width <= 0 || height <= 0 ||
+        width > 1024 || height > 1024 || bi->compression != 0 ||
+        (bits != 1 && bits != 4 && bits != 8 && bits != 24 && bits != 32)) {
+        VERR(ico, "unsupported entry %dx%d, %d bits, compression %u", width,
+             height, bits, bi->compression);
+        return NULL;
+    }
+    fseek(f, (long)bi->size - (long)sizeof(*bi), SEEK_CUR);
+    uint32_t ncolors = 0;
+    if (bits <= 8) {
+        ncolors = bi->colors_used ? bi->colors_used : 1u << bits;
+        if (ncolors > 256) {
+            return NULL;
+        }
+        img->color = calloc(ncolors, sizeof(struct icobmp_color_entry));
+        if (!img->color ||
+            fread(img->color, sizeof(struct icobmp_color_entry), ncolors, f) != ncolors) {
+            return NULL;
+        }
+    }
+    size_t stride = (((size_t)width * bits + 31) / 32) * 4;
+    size_t mask_stride = (((size_t)width + 31) / 32) * 4;
+    uint8_t *row = malloc(stride > mask_stride ? stride : mask_stride);
+    uint8_t *out = calloc((size_t)width * height, 4);
+    if (!row || !out) {
+        free(row);
+        free(out);
+        return NULL;
+    }
+    int any_alpha = 0;
+    for (int y = height - 1; y >= 0; y--) {
+        if (fread(row, stride, 1, f) != 1) {
+            break;
+        }
+        uint8_t *d = out + (size_t)y * width * 4;
+        for (int x = 0; x < width; x++, d += 4) {
+            if (bits <= 8) {
+                size_t bit = (size_t)x * bits;
+                unsigned i = (row[bit >> 3] >> (8 - bits - (bit & 7))) & ((1u << bits) - 1);
+                const struct icobmp_color_entry *c = i < ncolors ? &img->color[i] : NULL;
+                d[0] = c ? c->blue : 0;
+                d[1] = c ? c->green : 0;
+                d[2] = c ? c->red : 0;
+                d[3] = 0xFF;
+            } else {
+                const uint8_t *s = row + (size_t)x * (bits / 8);
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = bits == 32 ? s[3] : 0xFF;
+                any_alpha |= bits == 32 && s[3];
+            }
+        }
+    }
+    /* the AND mask decides transparency unless 32 bit pixels brought their
+     * own alpha (some writers leave that channel zero, then the mask rules) */
+    int use_mask = bits != 32 || !any_alpha;
+    for (int y = height - 1; y >= 0 && use_mask; y--) {
+        if (fread(row, mask_stride, 1, f) != 1) {
+            break;
+        }
+        uint8_t *d = out + (size_t)y * width * 4;
+        for (int x = 0; x < width; x++) {
+            d[x * 4 + 3] = (row[x >> 3] >> (7 - (x & 7))) & 1 ? 0 : 0xFF;
+        }
+    }
+    free(row);
+    *w = width;
+    *h = height;
+    return out;
+}
+
 static struct pic* 
 ICO_load(const char *filename, int skip_flag UNUSED)
 {
+    FILE *f = mfile_open(filename);
+    if (f == NULL) {
+        return NULL;
+    }
     struct pic *p = pic_alloc(sizeof(ICO));
     ICO *c = p->pic;
-    p->depth = 32;
-    FILE *f = mfile_open(filename);
-    FFREAD_IGNORE(&c->head, sizeof(struct ico_header), 1, f);
+    fseek(f, 0, SEEK_END);
+    long file_size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fread(&c->head, sizeof(struct ico_header), 1, f) != 1 || c->head.num == 0) {
+        fclose(f);
+        ICO_free(p);
+        return NULL;
+    }
     // ICO_free walks these, so the entries a bail out skipped must be null
-    c->dir = (struct ico_directory *)calloc(c->head.num, sizeof(struct ico_directory));
-    c->images = (struct ico_image_data*)calloc(c->head.num, sizeof(struct ico_image_data));
-    for (int i = 0; i < c->head.num; i ++) {
-        FFREAD_IGNORE(c->dir + i, sizeof(struct ico_directory), 1, f);
+    c->dir = calloc(c->head.num, sizeof(struct ico_directory));
+    c->images = calloc(c->head.num, sizeof(struct ico_image_data));
+    if (!c->dir || !c->images ||
+        fread(c->dir, sizeof(struct ico_directory), c->head.num, f) != c->head.num) {
+        fclose(f);
+        ICO_free(p);
+        return NULL;
     }
 
+    /* read every entry's header for the info dump; decode only the largest
+     * picture, preferring the deeper one at equal size */
+    int select = -1;
+    long best = -1;
     for (int i = 0; i < c->head.num; i++) {
-        fseek(f, c->dir[i].offset, SEEK_SET);
-        FFREAD_IGNORE(&c->images[i].bmpinfo, sizeof(struct icobmp_info_header), 1, f);
-        /* for some reason, we can not trust the color_num in directory or in bmpinfo 
-           check both of them */
-        int color_n = c->dir[i].color_num == 0 ? c->images[i].bmpinfo.colors_used : 0;
-        if (color_n > 0) {
-            c->images[i].color = malloc(sizeof(struct icobmp_color_entry) * color_n);
-            FFREAD_IGNORE(c->images[i].color, sizeof(struct icobmp_color_entry), color_n, f);
+        struct ico_directory *d = &c->dir[i];
+        if (d->offset >= (uint64_t)file_size || d->size > (uint64_t)file_size - d->offset) {
+            continue;
         }
-        int width = ((c->dir[i].width + 3) >> 2) << 2;
-        int pitch = ((width * 32 + 32 - 1) >> 5) << 2;
-        int rows = c->images[i].bmpinfo.height >> 1;
-        long long bytes = (long long)rows * pitch;
-        if (rows <= 0 || bytes > (1LL << 31)) {
-            // a png compressed ico entry puts the png magic where the
-            // BITMAPINFOHEADER sizes belong
-            VERR(ico, "unsupported ico entry, height %d pitch %d",
-                 c->images[i].bmpinfo.height, pitch);
-            fclose(f);
-            ICO_free(p);
-            return NULL;
+        uint8_t magic[8] = {0};
+        fseek(f, d->offset, SEEK_SET);
+        if (fread(magic, 1, 8, f) != 8) {
+            continue;
         }
-        c->images[i].data = malloc((size_t)bytes);
-        int upper = c->dir[i].height > 0 ? c->dir[i].height - 1 : 0;
-        int bottom = c->dir[i].height > 0 ? 0 : 1 - c->dir[i].height;
-        int delta = c->dir[i].height > 0 ? -1 : 1;
-        if (c->images[i].bmpinfo.bit_count <= 8 && color_n > 0) {
-            for (int j = upper; j >= bottom; j += delta) {
-                for (int k = 0; k < c->dir[i].width; k ++) {
-                    uint8_t a = fgetc(f);
-                    if (c->images[i].bmpinfo.bit_count == 8) {
-                        c->images[i].data[pitch * j + k * 4] = c->images[i].color[a].blue;
-                        c->images[i].data[pitch * j + k * 4 + 1] = c->images[i].color[a].green;
-                        c->images[i].data[pitch * j + k * 4 + 2] = c->images[i].color[a].red;
-                        c->images[i].data[pitch * j + k * 4 + 3] = c->images[i].color[a].alpha;
-                    } else if (c->images[i].bmpinfo.bit_count == 4) {
-                        c->images[i].data[pitch * j + k * 4] = c->images[i].color[(a >> 4) &0xF].blue;
-                        c->images[i].data[pitch * j + k * 4 + 1] = c->images[i].color[(a >> 4) & 0xF].green;
-                        c->images[i].data[pitch * j + k * 4 + 2] = c->images[i].color[(a >> 4) & 0xF].red;
-                        c->images[i].data[pitch * j + k * 4 + 3] = c->images[i].color[(a >> 4) & 0xF].alpha;
-                        k ++;
-                        c->images[i].data[pitch * j + k * 4] = c->images[i].color[a &0xF].blue;
-                        c->images[i].data[pitch * j + k * 4 + 1] = c->images[i].color[a & 0xF].green;
-                        c->images[i].data[pitch * j + k * 4 + 2] = c->images[i].color[a & 0xF].red;
-                        c->images[i].data[pitch * j + k * 4 + 3] = c->images[i].color[a & 0xF].alpha;
-                    } else if (c->images[i].bmpinfo.bit_count == 1) {
-                        VERR(ico, "do we really get this?\n");
-                    }
-                }
+        c->images[i].is_png = !memcmp(magic, png_magic, 8);
+        if (!c->images[i].is_png) {
+            fseek(f, d->offset, SEEK_SET);
+            if (fread(&c->images[i].bmpinfo, sizeof(struct icobmp_info_header), 1, f) != 1) {
+                continue;
             }
-        } else if (c->images[i].bmpinfo.bit_count > 8 && color_n == 0)  {
-            for (int j = upper; j >= bottom; j += delta) {
-                for (int k = 0; k < c->dir[i].width; k ++) {
-                    // for (int n = 0; n < (c->dir[i].depth >> 3); n ++) {
-                    //    c->images[i].data[pitch * j + k * 4 + n] = (uint8_t)fgetc(f);
-                    // }
-                    FFREAD_IGNORE(c->images[i].data + pitch * j + k * 4, (c->dir[i].depth >> 3), 1, f);
-                }
-            }
-            
         }
-        int and_with = ((c->dir[i].width/8 + 3) >> 2) << 2;
-        for (int j = upper; j >= bottom; j += delta) {
-            for (int k = 0; k < and_with; k ++) {
-                uint8_t v = fgetc(f);
-                for (int l = 0; l < 8; l ++) {
-                    if (k * 8 + l < c->dir[i].width) {
-                        for (int m = 0; m < (c->dir[i].depth >> 3); m ++) {
-                            c->images[i].data[pitch * j + (k * 8 + l) * 4 + m] ^= (((v >> (7 - l)) & 0x01)? 0xFF : 0);
-                        }
-                    }
-                }
-            }
+        long score = (long)ico_dim(d->width) * ico_dim(d->height) * 64 +
+                     (d->depth <= 64 ? d->depth : 0);
+        if (score > best) {
+            best = score;
+            select = i;
+        }
+    }
+    if (select >= 0) {
+        struct ico_directory *d = &c->dir[select];
+        struct ico_image_data *img = &c->images[select];
+        int w = 0, h = 0;
+        fseek(f, d->offset, SEEK_SET);
+        if (img->is_png) {
+            img->data = ico_decode_png(f, d->size, &w, &h);
+        } else {
+            fseek(f, sizeof(struct icobmp_info_header), SEEK_CUR);
+            img->data = ico_decode_bmp(f, img, d->size, &w, &h);
+        }
+        if (img->data) {
+            VINFO(ico, "%d images, decoded the %dth, %dx%d", c->head.num,
+                  select + 1, w, h);
+            p->width = w;
+            p->height = h;
+            p->depth = 32;
+            p->pitch = w * 4;
+            p->pixels = img->data;
+            p->format = CS_PIXELFORMAT_BGRA_BYTES;
         }
     }
     fclose(f);
-
-    /* select the most high qualit for now */
-    int select = 0;
-    int dep = 0;
-    int width = 0;
-    if (c->head.num > 1) {
-        for (int i = 0; i < c->head.num; i ++) {
-            if (c->dir[i].depth > dep) {
-                select = i;
-                dep = c->dir[i].depth;
-                width = c->dir[i].width;
-            } else if (c->dir[i].depth == dep) {
-                if (c->dir[i].width > width) {
-                    select = i;
-                    dep = c->dir[i].depth;
-                    width = c->dir[i].width;
-                }
-            }
-        }
-        VINFO(ico, "multiple images, select %dth image", select + 1);
+    if (!p->pixels) {
+        ICO_free(p);
+        return NULL;
     }
-    p->width = ((c->dir[select].width + 3) >> 2) << 2;
-    p->height = c->dir[select].height;
-    p->depth = 32;
-    p->pitch = ((p->width * p->depth + p->depth - 1) >> 5) << 2;
-    if (c->dir[select].depth > 8 && (c->dir[select].color_num == 0? c->images[select].bmpinfo.colors_used:0))
-        p->depth = c->dir[select].depth;
-    p->pixels = c->images[select].data;
-    p->format = CS_PIXELFORMAT_RGB888;
-    // #include "utils.h"
-    // hexdump(stdout, "decoded data", p->pixels, 160);
-
     return p;
 }
 
@@ -165,13 +238,9 @@ static void
 ICO_free(struct pic *p)
 {
     ICO *c = (ICO *)p->pic;
-    for (int i = 0; i < c->head.num; i ++) {
-        if (c->images[i].bmpinfo.colors_used > 0) {
-            if (c->images[i].color)
-                free(c->images[i].color);
-        }
-        if (c->images[i].data)
-            free(c->images[i].data);
+    for (int i = 0; c->images && i < c->head.num; i ++) {
+        free(c->images[i].color);
+        free(c->images[i].data);
     }
     if (c->images)
         free(c->images);
@@ -191,6 +260,10 @@ ICO_info(FILE *f, struct pic* p)
         fprintf(f, "\twidth %d, height %d\n", c->dir[i].width, c->dir[i].height);
         fprintf(f, "\tdir color_num %d, planes %d\n", c->dir[i].color_num, c->dir[i].planes);
         fprintf(f, "\tdir depth %d, size %d, offset %d\n", c->dir[i].depth, c->dir[i].size, c->dir[i].offset);
+        if (c->images[i].is_png) {
+            fprintf(f, "\tPNG compressed\n-------------------------\n");
+            continue;
+        }
         fprintf(f, "\tbmp depth %d, compression %d\n", c->images[i].bmpinfo.bit_count,
                                             c->images[i].bmpinfo.compression);
         fprintf(f, "\tbmp width %d, height %d, color_used %d\n", c->images[i].bmpinfo.width,

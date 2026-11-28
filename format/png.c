@@ -1063,12 +1063,13 @@ read_iend(FILE *f)
 
 static void PNG_free(struct pic *p);
 
-static struct pic* 
-PNG_load(const char* filename, int skip_flag)
+/* Decode a PNG from an open stream positioned at its signature; the stream
+ * is closed whatever happens.  ICO uses it for PNG compressed entries. */
+struct pic *
+PNG_load_stream(FILE *f, int skip_flag)
 {
     struct pic *p = pic_alloc(sizeof(struct PNG));
     PNG * b = p->pic;
-    FILE *f = NULL;
     uint32_t chunk_type = 0;
     uint32_t length = 0;
     uint8_t *data = NULL;
@@ -1077,9 +1078,7 @@ PNG_load(const char* filename, int skip_flag)
     uint64_t out_pitch, out_size;
     int depth, decomp_len;
 
-    f = mfile_open(filename);
     if (f == NULL) {
-        VERR(png, "cannot open %s", filename);
         goto fail;
     }
 
@@ -1246,6 +1245,23 @@ fail:
     free(udata);
     PNG_free(p);
     return NULL;
+}
+
+static struct pic *
+PNG_load(const char *filename, int skip_flag)
+{
+    FILE *f = mfile_open(filename);
+    if (f == NULL) {
+        VERR(png, "cannot open %s", filename);
+        return NULL;
+    }
+    return PNG_load_stream(f, skip_flag);
+}
+
+void
+PNG_free_pic(struct pic *p)
+{
+    PNG_free(p);
 }
 
 void

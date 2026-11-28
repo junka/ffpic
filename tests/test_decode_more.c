@@ -678,17 +678,17 @@ emit_bmp_os2(void)
     return write_file("bmp_os2.bmp", file, w.n);
 }
 
-/* tests/gen_png_samples.py writes Adam7 PNGs and the exact B,G,R,A bytes
- * each decodes to; compare all of them */
+/* tests/gen_png_samples.py and gen_ico_samples.py write images with the
+ * exact B,G,R,A bytes each decodes to (<name>.bgra); compare all of them */
 static int
-check_png_bgra_file(const char *name, int w, int h)
+check_bgra_file(const char *name, const char *ext, int w, int h)
 {
     char path[512], refpath[512];
     size_t n = (size_t)w * h * 4;
     uint8_t *ref = malloc(n);
     int rc = 0;
 
-    snprintf(path, sizeof(path), "%s/%s.png", TEST_DATA_DIR, name);
+    snprintf(path, sizeof(path), "%s/%s.%s", TEST_DATA_DIR, name, ext);
     snprintf(refpath, sizeof(refpath), "%s/%s.bgra", TEST_DATA_DIR, name);
     FILE *f = fopen(refpath, "rb");
     if (!ref || !f || fread(ref, 1, n, f) != n) {
@@ -3943,10 +3943,16 @@ int main(void)
             {"png_adam7_graya8", 3, 2},
         };
         for (size_t i = 0; i < sizeof(adam7) / sizeof(adam7[0]); i++) {
-            if (check_png_bgra_file(adam7[i].name, adam7[i].w, adam7[i].h)) {
+            if (check_bgra_file(adam7[i].name, "png", adam7[i].w, adam7[i].h)) {
                 failed++;
             }
         }
+    }
+    /* PNG compressed icon entries, and BMP entries whose AND mask is alpha */
+    if (check_bgra_file("ico_png_multi", "ico", 48, 48) ||
+        check_bgra_file("ico_bmp4_mask", "ico", 13, 9) ||
+        check_bgra_file("ico_bmp24_mask", "ico", 7, 5)) {
+        failed++;
     }
 
     /* tiff */

@@ -6,6 +6,9 @@ extern "C" {
 #endif
 
 #include <stdint.h>
+#include <stdio.h>
+
+struct pic;
 
 /* according to https://www.w3.org/TR/2003/REC-PNG-20031110/#7Integers-and-byte-order
  *   All png integers are in network byte orders
@@ -193,6 +196,10 @@ typedef struct PNG {
 
 
 void PNG_init(void);
+
+/* decode a PNG from an open stream (closed on return), and free the result */
+struct pic *PNG_load_stream(FILE *f, int skip_flag);
+void PNG_free_pic(struct pic *p);
 
 #ifdef __cplusplus
 }

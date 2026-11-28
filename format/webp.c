@@ -2252,11 +2252,13 @@ WEBP_load(const char *filename, int skip_flag UNUSED)
     }
 
     fclose(f);
+    /* without a VP8X canvas the picture is the frame, at its exact size;
+     * the macroblock padding of the lossy rows lives in the pitch below */
     if (!p->width) {
-        p->width = ((w->fi.width + 3) >> 2) << 2;
+        p->width = w->fi.width;
     }
     if (!p->height) {
-        p->height = ((w->fi.height + 3) >> 2) << 2;
+        p->height = w->fi.height;
     }
     p->depth = 32;
     if (lossless) {

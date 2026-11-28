@@ -678,6 +678,115 @@ emit_bmp_os2(void)
     return write_file("bmp_os2.bmp", file, w.n);
 }
 
+/* Odd widths: a file row is padded to 32 bits of the file's own pixel size,
+ * which is not the decoder's 4-pixel-aligned pitch.  Every earlier BMP case
+ * is 4 pixels wide, where the two happen to agree.  The colour of (x, y) is
+ * bmp_odd_rgb(); indexed files map index i to palette entry i. */
+static void
+bmp_odd_rgb(int x, int y, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    *r = (uint8_t)(30 * x + 7 * y);
+    *g = (uint8_t)(200 - 25 * x);
+    *b = (uint8_t)(11 * y + 3 * x + 5);
+}
+
+static int
+bmp_odd_index(int x, int y, int bits)
+{
+    return (x * 3 + y) & ((1 << bits) - 1);
+}
+
+static int
+emit_bmp_odd(const char *name, int bits, int width, int height)
+{
+    uint8_t file[4096];
+    struct wbuf w = {file, 0};
+    int ncol = bits <= 8 ? 1 << bits : 0;
+    uint32_t stride = (uint32_t)(((width * bits + 31) / 32) * 4);
+    uint32_t off = 54 + (uint32_t)ncol * 4;
+
+    bmp_head(&w, off, off + stride * (uint32_t)height);
+    bmp_v2(&w, width, height, (uint16_t)bits, 0, stride * (uint32_t)height,
+           (uint32_t)ncol);
+    for (int i = 0; i < ncol; i++) {          /* palette entry i: B, G, R, 0 */
+        wb_u8(&w, (unsigned)(i * 17));
+        wb_u8(&w, (unsigned)(255 - i * 9));
+        wb_u8(&w, (unsigned)(i * 5 + 1));
+        wb_u8(&w, 0);
+    }
+    for (int y = height - 1; y >= 0; y--) {   /* bottom up */
+        uint8_t row[64] = {0};
+        for (int x = 0; x < width; x++) {
+            if (bits <= 8) {
+                int bit = x * bits;
+                row[bit >> 3] |= (uint8_t)(bmp_odd_index(x, y, bits)
+                                           << (8 - bits - (bit & 7)));
+            } else {
+                uint8_t r, g, b;
+                bmp_odd_rgb(x, y, &r, &g, &b);
+                uint8_t *px = row + x * (bits / 8);
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                if (bits == 32) {
+                    px[3] = 0xFF;
+                }
+            }
+        }
+        wb_bytes(&w, row, stride);
+    }
+    return write_file(name, file, w.n);
+}
+
+static int
+check_bmp_odd(int bits)
+{
+    enum { BW = 5, BH = 3 };
+    char name[64];
+    int rc = 0;
+
+    snprintf(name, sizeof(name), "bmp_odd%d.bmp", bits);
+    if (emit_bmp_odd(name, bits, BW, BH)) {
+        return -1;
+    }
+    struct file_ops *ops = file_probe(name);
+    struct pic *p = ops ? file_load(ops, name, 0) : NULL;
+    uint8_t *bgra = p ? cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
+                                     p->format) : NULL;
+    if (!bgra || p->width != BW || p->height != BH) {
+        printf("%s: did not decode to %dx%d\n", name, BW, BH);
+        rc = -1;
+    }
+    for (int y = 0; y < BH && !rc; y++) {
+        for (int x = 0; x < BW && !rc; x++) {
+            uint8_t r, g, b;
+            if (bits <= 8) {
+                int i = bmp_odd_index(x, y, bits);
+                r = (uint8_t)(i * 5 + 1);
+                g = (uint8_t)(255 - i * 9);
+                b = (uint8_t)(i * 17);
+            } else {
+                bmp_odd_rgb(x, y, &r, &g, &b);
+            }
+            const uint8_t *q = bgra + ((size_t)y * BW + x) * 4;
+            if (q[0] != b || q[1] != g || q[2] != r) {
+                printf("%s: (%d,%d) is %d,%d,%d, expected %d,%d,%d\n", name,
+                       x, y, q[2], q[1], q[0], r, g, b);
+                rc = -1;
+            }
+        }
+    }
+    free(bgra);
+    if (p) {
+        file_free(ops, p);
+    }
+    remove(name);
+    if (!rc) {
+        printf("%s: ok\n", name);
+    }
+    return rc;
+}
+
 /* negative height: the rows are stored top down */
 static int
 emit_bmp_td24(void)
@@ -3394,8 +3503,9 @@ check_webp_lossy(const char *name)
 
 /* compare a decoded lossy webp against a reference produced by
  * dwebp -nofancy -ppm: ref_w and ref_h are the size of the reference image,
- * want_w and want_h the size the decoder reports, which is rounded up to the
- * macro block grid. Only the pixels the reference covers are compared. */
+ * want_w and want_h the size the decoder reports.  The VP8 frame header gives
+ * the picture size exactly; the macroblock padding is only in the pitch, so
+ * the two agree.  Only the pixels the reference covers are compared. */
 static int
 check_webp_rgb(const char *name, int ref_w, int ref_h, int want_w, int want_h,
                const uint8_t *ref, int tol)
@@ -3565,6 +3675,14 @@ int main(void)
     file_ops_init();
 
     /* bitmap */
+    {
+        static const int odd_bits[] = {1, 4, 8, 24, 32};
+        for (size_t i = 0; i < sizeof(odd_bits) / sizeof(odd_bits[0]); i++) {
+            if (check_bmp_odd(odd_bits[i])) {
+                failed++;
+            }
+        }
+    }
     if (emit_bmp_os2() || check_pixels("bmp_os2.bmp", "BMP", 4, 2,
             (const struct want_px[]){{0, 0, 10}, {0, 1, 20}, {0, 2, 30},
                                      {0, 9, 100}, {0, 10, 110}, {0, 11, 120},
@@ -4003,7 +4121,7 @@ int main(void)
     }
     if (write_file("webp_grad13.webp", webp_lossy_13x7,
                    sizeof(webp_lossy_13x7)) ||
-        check_webp_rgb("webp_grad13.webp", 13, 7, 16, 8,
+        check_webp_rgb("webp_grad13.webp", 13, 7, 13, 7,
                        webp_lossy_13x7_rgb, 2)) {
         failed++;
     }

@@ -145,22 +145,40 @@ RLE4_decode(uint8_t *data, int len, uint8_t *out, int pitch, int height, int dep
     return -1;
 }
 
+/* Rows in the file are padded to 32 bits of the file's own pixel size;
+ * that is not the decoder's pitch (4 aligned pixels of the output depth). */
+static size_t
+bmp_file_stride(int width, int bits)
+{
+    return (((size_t)width * bits + 31) / 32) * 4;
+}
+
 static void
 read_pixels(struct pic *p, FILE *f)
 {
     int height = ABS(p->height);
-    int width = (p->width + 3) >> 2 << 2;
     BMP *b = p->pic;
+    size_t stride = bmp_file_stride(p->width, p->depth);
+    size_t row_bytes = (size_t)p->width * (p->depth / 8);
+    uint8_t *row = malloc(stride);
+    if (!row) {
+        return;
+    }
     /* A positive height stores the rows bottom up, a negative one top down */
     for (int k = 0; k < height; k++) {
         int i = p->height > 0 ? height - 1 - k : k;
-        FFREAD_IGNORE(b->data + p->pitch * i, p->depth / 8, width, f);
-        for (int j = 0; j < width; j++) {
-            if (p->depth == 32) {
-                b->data[p->pitch * i + j * p->depth / 8 + 3] = 0xFF;
+        uint8_t *dst = b->data + (size_t)p->pitch * i;
+        if (fread(row, stride, 1, f) != 1) {
+            break;      /* a short file leaves the remaining rows blank */
+        }
+        memcpy(dst, row, row_bytes);
+        if (p->depth == 32) {
+            for (int j = 0; j < p->width; j++) {
+                dst[j * 4 + 3] = 0xFF;
             }
         }
     }
+    free(row);
 }
 
 static void
@@ -168,50 +186,42 @@ read_color_index(struct pic *p, int bit_count, FILE *f)
 {
     BMP *b = p->pic;
     int height = ABS(p->height);
-    // byte per line is aligned to 4 in bmp file
-    int width = (p->width + 3) >> 2 << 2;
-
+    size_t stride = bmp_file_stride(p->width, bit_count);
+    int bpp = p->depth / 8;
+    uint8_t *row = malloc(stride);
+    if (!row || (bit_count != 1 && bit_count != 2 && bit_count != 4 &&
+                 bit_count != 8)) {
+        free(row);
+        return;
+    }
     for (int k = 0; k < height; k++) {
         int i = p->height > 0 ? height - 1 - k : k;
-        for (int j = 0; j < width; j++) {
-            uint8_t px = 0, pxlo = 0;
-            if (bit_count == 8) {
-                px = fgetc(f);
-            } else if (bit_count == 4) {
-                px = fgetc(f);
-                pxlo = px & 0xF;
-                px = (px >> 4) & 0xF;
-            }
+        if (fread(row, stride, 1, f) != 1) {
+            break;
+        }
+        uint8_t *dst = b->data + (size_t)p->pitch * i;
+        for (int j = 0; j < p->width; j++) {
+            /* indices are packed most significant bits first */
+            size_t bit = (size_t)j * bit_count;
+            int px = (row[bit >> 3] >> (8 - bit_count - (bit & 7))) &
+                     ((1 << bit_count) - 1);
             /* colors_used may shrink the table below what the bit count
-             * allows, so an index can point past the entries we read
-             */
+             * allows, so an index can point past the entries we read */
             const struct bmp_color_entry *clr;
             if (b->palette && px < b->palette_size) {
                 clr = b->palette + px;
             } else {
                 clr = &(const struct bmp_color_entry){0, 0, 0, 0xFF};
             }
-            b->data[p->pitch * i + j * p->depth / 8] = clr->blue;
-            b->data[p->pitch * i + j * p->depth / 8 + 1] = clr->green;
-            b->data[p->pitch * i + j * p->depth / 8 + 2] = clr->red;
-            if (p->depth == 32) {
-                b->data[p->pitch * i + j * p->depth / 8 + 3] = clr->alpha;
-            }
-            if (bit_count == 4) {
-                if (b->palette && pxlo < b->palette_size) {
-                    clr = b->palette + pxlo;
-                } else {
-                    clr = &(const struct bmp_color_entry){0, 0, 0, 0xFF};
-                }
-                b->data[p->pitch * i + j * p->depth / 8] = clr->blue;
-                b->data[p->pitch * i + j * p->depth / 8 + 1] = clr->green;
-                b->data[p->pitch * i + j * p->depth / 8 + 2] = clr->red;
-                if (p->depth == 32) {
-                    b->data[p->pitch * i + j * p->depth / 8 + 3] = clr->alpha;
-                }
+            dst[j * bpp] = clr->blue;
+            dst[j * bpp + 1] = clr->green;
+            dst[j * bpp + 2] = clr->red;
+            if (bpp == 4) {
+                dst[j * bpp + 3] = clr->alpha;
             }
         }
     }
+    free(row);
 }
 
 static void BMP_free(struct pic* p);
@@ -562,30 +572,32 @@ static uint8_t *alloc_bmp_with_head(uint32_t w, uint32_t h)
 void
 BMP_encode(struct pic *p, const char * fname)
 {
-    FILE *fd = fopen(fname, "w");
-    // the header written below is always 32bpp, so every row has to leave with
-    // four bytes a pixel even when the decoder held three
+    // the header written below is always 32bpp, whatever the decoder held
+    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
+                                 p->format);
+    if (!bgra) {
+        VERR(bmp, "cannot encode pixel format 0x%x", (unsigned)p->format);
+        return;
+    }
+    FILE *fd = fopen(fname, "wb");
+    if (!fd) {
+        free(bgra);
+        return;
+    }
     int pitch = p->width * 4;
-    int bytes = p->depth >> 3;
     uint8_t *data = alloc_bmp_with_head(p->width, p->height);
     long file_length = 54L + (long)pitch * p->height;
     uint8_t *out = data + 54;
-    uint8_t *b = (uint8_t *)p->pixels;
 
     for (int i = 0; i < p->height; i++) {
         // a positive height means the rows are stored bottom up
-        uint8_t *line = out + (p->height - 1 - i) * pitch;
-        uint8_t *src = b + (long)i * p->pitch;
-        for (int x = 0; x < p->width; x++) {
-            line[x * 4 + 0] = src[x * bytes + 0];
-            line[x * 4 + 1] = src[x * bytes + 1];
-            line[x * 4 + 2] = src[x * bytes + 2];
-            line[x * 4 + 3] = bytes > 3 ? src[x * bytes + 3] : 0xFF;
-        }
+        memcpy(out + (size_t)(p->height - 1 - i) * pitch,
+               bgra + (size_t)i * pitch, (size_t)pitch);
     }
     fwrite(data, file_length, 1, fd);
     fclose(fd);
     free(data);
+    free(bgra);
 }
 
 static struct file_ops bmp_ops = {

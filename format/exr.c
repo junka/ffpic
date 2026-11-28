@@ -30,93 +30,109 @@ EXR_probe(FILE *f)
     return -EINVAL;
 }
 
-int
-read_str_till_null(FILE *f, char * str)
-{
-    int i = 0;
-    char c = fgetc(f);
-    i ++;
-    while (c != '\0') {
-        str[i-1] = c;
-        c = fgetc(f);
-        i ++;
-    }
-    str[i-1] = '\0';
-    return i;
-}
+#include "deflate.h"
 
-void
-read_chlist(EXR *e, FILE *f, int size)
+/* Bounded NUL terminated string: returns its length, or -1 when it does not
+ * end within cap bytes (attribute names are at most 255 with long names) */
+static int
+exr_read_str(FILE *f, char *str, int cap)
 {
-    char name[32];
-    int i = 0, s;
-    e->chnls = malloc(sizeof(struct exr_chlist));
-    while (size-1) {
-        if (i > 0) {
-            e->chnls = realloc(e->chnls, sizeof(struct exr_chlist) * (i+1));
+    for (int i = 0; i < cap; i++) {
+        int c = fgetc(f);
+        if (c == EOF) {
+            return -1;
         }
-        s = read_str_till_null(f, name);
-        e->chnls[i].name = malloc(s);
-        memcpy(e->chnls[i].name, name, s);
-        size -= s;
-        FFREAD_IGNORE(&e->chnls[i].pixel_type, 16, 1, f);
-        i ++;
-        size -= 16;
+        str[i] = (char)c;
+        if (c == '\0') {
+            return i;
+        }
     }
-    e->chnl_num = i;
-    fgetc(f);
+    return -1;
 }
 
-void
-read_attribute_value(EXR *e, FILE *f, char *name, int size)
+static int
+exr_type_size(uint32_t type)
 {
-    if (!strcmp("compression", name)) {
-        e->compression = fgetc(f);
-    } else if (!strcmp("envmap", name)) {
-        e->envmap = fgetc(f);
-    } else if (!strcmp("channels", name)) {
-        read_chlist(e, f, size);
-    } else if (!strcmp("dataWindow", name)) {
-        FFREAD_IGNORE(&e->data_win, size, 1, f);
-    } else if (!strcmp("displayWindow", name)) {
-        FFREAD_IGNORE(&e->display_win, size, 1, f);
-    } else if (!strcmp("lineOrder", name)) {
-        e->lineorder = fgetc(f);
-    } else if (!strcmp("pixelAspectRatio", name)) {
-        FFREAD_IGNORE(&e->aspect_ratio, 4, 1, f);
-    } else if (!strcmp("screenWindowWidth", name)) {
-        FFREAD_IGNORE(&e->win_width, sizeof(float), 1, f);
-    } else if (!strcmp("screenWindowCenter", name)) {
-        FFREAD_IGNORE(&e->win_center, sizeof(struct exr_v2f), 1, f);
-    }
-    else {
-        uint8_t *d = malloc(size);
-        FFREAD_IGNORE(d, size, 1, f);
-        free(d);
-    }
+    return type == 1 ? 2 : (type == 0 || type == 2) ? 4 : 0;   /* half; uint, float */
 }
 
-void
-read_attribute(EXR *e, FILE *f)
+/* chlist: (name, int32 type, uint8 pLinear, 3 reserved, int32 xSampling,
+ * int32 ySampling)*, then a NUL */
+static int
+exr_read_chlist(EXR *e, FILE *f, uint32_t size)
 {
-    char name[256], type[32];
-    int size;
-    read_str_till_null(f, name);
-    read_str_till_null(f, type);
-    FFREAD_IGNORE(&size, 4, 1, f);
-    VINFO(exr, "%s: %s: %d", name, type, size);
-    read_attribute_value(e, f, name, size);
+    long end = ftell(f) + (long)size;
+    while (ftell(f) < end - 1) {
+        char name[256];
+        uint8_t rec[16];
+        int n = exr_read_str(f, name, sizeof(name));
+        if (n < 0 || fread(rec, sizeof(rec), 1, f) != 1 || e->chnl_num >= 64) {
+            return -1;
+        }
+        struct exr_chlist *c = realloc(e->chnls, sizeof(*c) * (e->chnl_num + 1));
+        if (!c) {
+            return -1;
+        }
+        e->chnls = c;
+        c += e->chnl_num++;
+        memset(c, 0, sizeof(*c));
+        c->name = malloc((size_t)n + 1);
+        if (!c->name) {
+            return -1;
+        }
+        memcpy(c->name, name, (size_t)n + 1);
+        memcpy(&c->pixel_type, rec, 4);
+        c->plinear = rec[4];
+        memcpy(&c->xsampling, rec + 8, 4);
+        memcpy(&c->ysampling, rec + 12, 4);
+    }
+    fseek(f, end, SEEK_SET);
+    return 0;
 }
 
-bool
-test_next_null(FILE *f)
+/* Header: (name, type, int32 size, value)* ended by an empty name */
+static int
+exr_read_header(EXR *e, FILE *f, uint64_t file_size)
 {
-    uint8_t c = fgetc(f);
-    if (c == 0) {
-        return true;
-    } else {
-        fseek(f, -1, SEEK_CUR);
-        return false;
+    for (;;) {
+        char name[256], type[256];
+        uint32_t size;
+        int n = exr_read_str(f, name, sizeof(name));
+        if (n < 0) {
+            return -1;
+        }
+        if (n == 0) {
+            return 0;
+        }
+        if (exr_read_str(f, type, sizeof(type)) < 0 ||
+            fread(&size, 4, 1, f) != 1 ||
+            size > file_size - (uint64_t)ftell(f)) {
+            return -1;
+        }
+        long next = ftell(f) + (long)size;
+        VINFO(exr, "%s: %s: %u", name, type, size);
+        if (!strcmp("channels", name)) {
+            if (exr_read_chlist(e, f, size) < 0) {
+                return -1;
+            }
+        } else if (!strcmp("compression", name) && size == 1) {
+            e->compression = (uint32_t)fgetc(f);
+        } else if (!strcmp("dataWindow", name) && size == 16) {
+            FFREAD(&e->data_win, 16, 1, f);
+        } else if (!strcmp("displayWindow", name) && size == 16) {
+            FFREAD(&e->display_win, 16, 1, f);
+        } else if (!strcmp("lineOrder", name) && size == 1) {
+            e->lineorder = (uint8_t)fgetc(f);
+        } else if (!strcmp("envmap", name) && size == 1) {
+            e->envmap = (uint8_t)fgetc(f);
+        } else if (!strcmp("pixelAspectRatio", name) && size == 4) {
+            FFREAD(&e->aspect_ratio, 4, 1, f);
+        } else if (!strcmp("screenWindowWidth", name) && size == 4) {
+            FFREAD(&e->win_width, 4, 1, f);
+        } else if (!strcmp("screenWindowCenter", name) && size == 8) {
+            FFREAD(&e->win_center, 8, 1, f);
+        }
+        fseek(f, next, SEEK_SET);
     }
 }
 
@@ -144,34 +160,88 @@ uint16_cov_float(uint16_t value)
     return out.f;
 }
 
+/* linear light to 8 bit sRGB; EXR is HDR, so values past 1 (and NaN, and
+ * anything negative) are clipped first */
 static uint8_t 
 exr_to_rgb(float v)
 {
-    if (v <= 0.0031308)
-        return (uint8_t)((v * 12.92) * 255.0);
-    else
-        return (uint8_t)((1.055*(pow(v, (1.0/2.4))-0.055) * 255.0));
+    if (!(v > 0.0f)) {
+        return 0;
+    }
+    if (v >= 1.0f) {
+        return 255;
+    }
+    double s = v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+    return (uint8_t)(s * 255.0 + 0.5);
 }
 
-float
-read_pixel(FILE *f, int type)
+static uint8_t
+exr_alpha(float v)
 {
-    int data_len[3] = {4, 2, 4};
-    if (type == 2) {
-        float data;
-        FFREAD_IGNORE(&data, data_len[type], 1, f);
-        return data;
-    } else if (type == 1) {
-        uint16_t data;
-        FFREAD_IGNORE(&data, data_len[type], 1, f);
-        float b = uint16_cov_float(data);
-        return b;
-    } else {
-        uint32_t data;
-        FFREAD_IGNORE(&data, data_len[type], 1, f);
-        return data;
+    if (!(v > 0.0f)) {
+        return 0;
     }
+    return v >= 1.0f ? 255 : (uint8_t)(v * 255.0f + 0.5f);
+}
 
+static float
+exr_sample(const uint8_t *p, uint32_t type)
+{
+    if (type == 1) {
+        uint16_t h;
+        memcpy(&h, p, 2);
+        return uint16_cov_float(h);
+    }
+    if (type == 2) {
+        float v;
+        memcpy(&v, p, 4);
+        return v;
+    }
+    uint32_t u;
+    memcpy(&u, p, 4);
+    return (float)u;
+}
+
+/* OpenEXR's RLE: a signed count, negative for that many literal bytes,
+ * otherwise count + 1 copies of the next byte */
+static int
+exr_unrle(const uint8_t *in, size_t len, uint8_t *out, size_t outlen)
+{
+    size_t i = 0, o = 0;
+    while (i < len) {
+        int8_t n = (int8_t)in[i++];
+        if (n < 0) {
+            size_t run = (size_t)(-n);
+            if (run > len - i || run > outlen - o) {
+                return -1;
+            }
+            memcpy(out + o, in + i, run);
+            i += run;
+            o += run;
+        } else {
+            size_t run = (size_t)n + 1;
+            if (i >= len || run > outlen - o) {
+                return -1;
+            }
+            memset(out + o, in[i++], run);
+            o += run;
+        }
+    }
+    return o == outlen ? 0 : -1;
+}
+
+/* RLE and ZIP store the bytes delta coded and split in two halves (the
+ * even and the odd bytes); undo both into out */
+static void
+exr_unpredict(uint8_t *t, size_t n, uint8_t *out)
+{
+    for (size_t i = 1; i < n; i++) {
+        t[i] = (uint8_t)(t[i - 1] + t[i] - 128);
+    }
+    size_t half = (n + 1) / 2;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = (i & 1) ? t[half + i / 2] : t[i / 2];
+    }
 }
 
 static void
@@ -180,75 +250,154 @@ EXR_free(struct pic* p);
 static struct pic* 
 EXR_load(const char* filename, int skip_flag UNUSED)
 {
+    FILE *f = mfile_open(filename);
+    if (f == NULL) {
+        return NULL;
+    }
     struct pic * p = pic_alloc(sizeof(EXR));
     EXR * e = p->pic;
-    FILE *f = mfile_open(filename);
-    FFREAD_IGNORE(&e->h, sizeof(struct exr_header), 1, f);
+    uint64_t *offset = NULL;
+    uint8_t *packed = NULL, *tmp = NULL, *block = NULL;
 
-    /* read headers */
-    while (!test_next_null(f)) {
-        read_attribute(e, f);
+    fseek(f, 0, SEEK_END);
+    uint64_t file_size = (uint64_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fread(&e->h, sizeof(struct exr_header), 1, f) != 1 ||
+        exr_read_header(e, f, file_size) < 0) {
+        VERR(exr, "damaged header");
+        goto fail;
+    }
+    /* single part scanline images, the colour channels by name */
+    int64_t width = (int64_t)e->data_win.xMax - e->data_win.xMin + 1;
+    int64_t height = (int64_t)e->data_win.yMax - e->data_win.yMin + 1;
+    int lines = e->compression == 0 || e->compression == 1 || e->compression == 2 ? 1 :
+                e->compression == 3 ? 16 : 0;
+    if (e->h.multipart || e->h.single_tile || e->h.no_image || !lines ||
+        width <= 0 || height <= 0 || width > 65536 || height > 65536 ||
+        width * height > (1 << 28) || e->chnl_num == 0) {
+        VERR(exr, "unsupported image: %lldx%lld, compression %u, %s",
+             (long long)width, (long long)height, e->compression,
+             e->h.single_tile ? "tiled" : e->h.multipart ? "multipart" : "scanline");
+        goto fail;
+    }
+    int slot[64];                 /* byte in B,G,R,A each channel feeds */
+    size_t line_bytes = 0;
+    int has_colour = 0;
+    for (int i = 0; i < e->chnl_num; i++) {
+        struct exr_chlist *c = &e->chnls[i];
+        if (!exr_type_size(c->pixel_type) || c->xsampling != 1 || c->ysampling != 1) {
+            VERR(exr, "channel %s: type %u, sampling %u x %u not supported",
+                 c->name, c->pixel_type, c->xsampling, c->ysampling);
+            goto fail;
+        }
+        slot[i] = !strcmp(c->name, "B") ? 0 : !strcmp(c->name, "G") ? 1 :
+                  !strcmp(c->name, "R") ? 2 : !strcmp(c->name, "A") ? 3 :
+                  !strcmp(c->name, "Y") ? 4 : -1;
+        has_colour |= slot[i] >= 0 && slot[i] != 3;
+        line_bytes += (size_t)width * exr_type_size(c->pixel_type);
+    }
+    if (!has_colour) {
+        VERR(exr, "no R, G, B or Y channel");
+        goto fail;
     }
 
-    uint32_t width, height;
-    // uint8_t *data;
-    width = e->data_win.xMax - e->data_win.xMin + 1;
-    height = e->data_win.yMax - e->data_win.yMin + 1;
-
-    p->width = width;
-    p->height = height;
+    p->width = (int)width;
+    p->height = (int)height;
     p->depth = 32;
-    p->pitch = ((p->width * p->depth + p->depth - 1) >> 5) << 2;
-    
-    // one byte per pixel is left unset unless the file carries 4 channels
-    e->data = calloc(1, height * p->pitch);
-    // int data_len;
-    uint64_t* offset = NULL;
-    /* read offset table */
-    if (!e->h.multipart) {
-        offset = (uint64_t*)malloc(sizeof(uint64_t) * height);
-        FFREAD_IGNORE(offset, sizeof(uint64_t), height, f);
-    } else {
-        /* multipart images are not supported */
-        fclose(f);
-        EXR_free(p);
-        return NULL;
+    p->pitch = p->width * 4;
+    e->data = malloc((size_t)p->pitch * p->height);
+    uint32_t nblocks = (uint32_t)((height + lines - 1) / lines);
+    offset = malloc(sizeof(uint64_t) * nblocks);
+    block = malloc(line_bytes * lines);
+    tmp = malloc(line_bytes * lines);
+    packed = malloc(line_bytes * lines + 64);
+    if (!e->data || !offset || !block || !tmp || !packed ||
+        fread(offset, sizeof(uint64_t), nblocks, f) != nblocks) {
+        goto fail;
     }
-    if (offset == NULL) {
-        fclose(f);
-        EXR_free(p);
-        return NULL;
+    for (size_t i = 0; i < (size_t)p->width * p->height; i++) {
+        memcpy(e->data + i * 4, "\0\0\0\xff", 4);   /* opaque black */
     }
 
-    /*read pixel data*/
-    uint32_t data_size;
-    int ystart = 0, yend = 0, ydelta = 0;
-    if (INCREASING_Y == e->lineorder) {
-        ystart = 0;
-        ydelta = 1;
-        yend = height - 1;
-    } else if (DECREASING_Y == e->lineorder) {
-        ystart = height - 1;
-        ydelta = -1;
-        yend = 0;
-    }
-    for (int y = ystart; offset && (ydelta * (yend - y)) >= 0; y += ydelta) {
-        fseek(f, offset[y], SEEK_SET);
-        FFREAD_IGNORE(&data_size, 4, 1, f);
-        for (int i = 0; i < e->chnl_num; i ++) {
-            for (uint32_t x = 0; x < width; x ++) {
-                float a = read_pixel(f, e->chnls[i].pixel_type);
-                e->data[p->pitch * y + 4 * x + i] = exr_to_rgb(a);
+    /* every block: int32 y, int32 packed size, the packed lines; the
+     * offset table lists them in increasing y whatever lineOrder says */
+    for (uint32_t b = 0; b < nblocks; b++) {
+        int32_t hdr[2];
+        if (offset[b] > file_size - 8) {
+            goto fail;
+        }
+        fseek(f, (long)offset[b], SEEK_SET);
+        if (fread(hdr, 4, 2, f) != 2) {
+            goto fail;
+        }
+        int64_t y0 = (int64_t)hdr[0] - e->data_win.yMin;
+        if (y0 < 0 || y0 >= height) {
+            goto fail;
+        }
+        int nl = (int)(height - y0 < lines ? height - y0 : lines);
+        size_t raw = line_bytes * (size_t)nl;
+        uint32_t psize = (uint32_t)hdr[1];
+        if (psize > raw + 64 || psize > file_size - (uint64_t)ftell(f) ||
+            fread(packed, 1, psize, f) != psize) {
+            goto fail;
+        }
+        if (e->compression == 0 || psize == raw) {
+            /* stored: also what a compressor leaves when it would not shrink */
+            if (psize != raw) {
+                goto fail;
+            }
+            memcpy(block, packed, raw);
+        } else if (e->compression == 1) {
+            if (exr_unrle(packed, psize, tmp, raw) < 0) {
+                goto fail;
+            }
+            exr_unpredict(tmp, raw, block);
+        } else {
+            int out = (int)raw;
+            deflate_decode(packed, (int)psize, tmp, &out);
+            if (out != (int)raw) {
+                goto fail;
+            }
+            exr_unpredict(tmp, raw, block);
+        }
+        /* each line holds every channel's samples in turn */
+        const uint8_t *src = block;
+        for (int l = 0; l < nl; l++) {
+            uint8_t *row = e->data + (size_t)(y0 + l) * p->pitch;
+            for (int i = 0; i < e->chnl_num; i++) {
+                int ts = exr_type_size(e->chnls[i].pixel_type);
+                for (int64_t x = 0; x < width; x++, src += ts) {
+                    float v = exr_sample(src, e->chnls[i].pixel_type);
+                    uint8_t *d = row + x * 4;
+                    if (slot[i] == 4) {
+                        d[0] = d[1] = d[2] = exr_to_rgb(v);
+                    } else if (slot[i] == 3) {
+                        d[3] = exr_alpha(v);
+                    } else if (slot[i] >= 0) {
+                        d[slot[i]] = exr_to_rgb(v);
+                    }
+                }
             }
         }
     }
 
     fclose(f);
     free(offset);
+    free(packed);
+    free(tmp);
+    free(block);
     p->pixels = e->data;
-    p->format = CS_PIXELFORMAT_RGB888;
-
+    p->format = CS_PIXELFORMAT_BGRA_BYTES;
     return p;
+
+fail:
+    fclose(f);
+    free(offset);
+    free(packed);
+    free(tmp);
+    free(block);
+    EXR_free(p);
+    return NULL;
 }
 
 

@@ -681,7 +681,17 @@ emit_bmp_os2(void)
 /* tests/gen_png_samples.py and gen_ico_samples.py write images with the
  * exact B,G,R,A bytes each decodes to (<name>.bgra); compare all of them */
 static int
+check_bgra_file_tol(const char *name, const char *ext, int w, int h, int tol);
+
+static int
 check_bgra_file(const char *name, const char *ext, int w, int h)
+{
+    return check_bgra_file_tol(name, ext, w, h, 0);
+}
+
+/* tol: largest difference allowed per byte (float to 8 bit rounding) */
+static int
+check_bgra_file_tol(const char *name, const char *ext, int w, int h, int tol)
 {
     char path[512], refpath[512];
     size_t n = (size_t)w * h * 4;
@@ -709,14 +719,14 @@ check_bgra_file(const char *name, const char *ext, int w, int h)
     }
     for (int y = 0; y < h && !rc; y++) {
         const uint8_t *got = (const uint8_t *)p->pixels + (size_t)y * p->pitch;
-        if (memcmp(got, ref + (size_t)y * w * 4, (size_t)w * 4)) {
-            for (int x = 0; x < w; x++) {
-                if (memcmp(got + x * 4, ref + ((size_t)y * w + x) * 4, 4)) {
-                    printf("%s: pixel (%d,%d) differs\n", name, x, y);
-                    break;
-                }
+        const uint8_t *want = ref + (size_t)y * w * 4;
+        for (int i = 0; i < w * 4; i++) {
+            if (abs(got[i] - want[i]) > tol) {
+                printf("%s: pixel (%d,%d) byte %d is %d, expected %d\n", name,
+                       i / 4, y, i % 4, got[i], want[i]);
+                rc = -1;
+                break;
             }
-            rc = -1;
         }
     }
     if (p) {
@@ -2772,6 +2782,8 @@ emit_exr(const char *name, int pixel_type, int lineorder, int with_comment)
             file[offtab + (size_t)y * 8 + (size_t)k] =
                 (uint8_t)(pos >> (8 * k));
         }
+        /* a scanline record is the line's y, the data size, the samples */
+        wb_le32(&w, (uint32_t)y);
         wb_le32(&w, (uint32_t)(3 * EW * (pixel_type == 1 ? 2 : 4)));
         for (int c = 0; c < 3; c++) {
             for (int x = 0; x < EW; x++) {
@@ -3948,6 +3960,19 @@ int main(void)
             }
         }
     }
+    /* the PSD composite image: RGB(A), CMYK, grey + alpha, indexed; 8 and
+     * 16 bits; raw and PackBits (tests/gen_psd_samples.py) */
+    {
+        static const char *const psd[] = {
+            "psd_rgba8_rle", "psd_rgb16_raw", "psd_cmyk8_rle",
+            "psd_gray8_alpha_raw", "psd_indexed_rle",
+        };
+        for (size_t i = 0; i < sizeof(psd) / sizeof(psd[0]); i++) {
+            if (check_bgra_file(psd[i], "psd", 13, 6)) {
+                failed++;
+            }
+        }
+    }
     /* PNG compressed icon entries, and BMP entries whose AND mask is alpha */
     if (check_bgra_file("ico_png_multi", "ico", 48, 48) ||
         check_bgra_file("ico_bmp4_mask", "ico", 13, 9) ||
@@ -4114,6 +4139,12 @@ int main(void)
         failed++;
     }
     if (emit_exr_multipart() || check_reject("exr_multi.exr", "EXR")) {
+        failed++;
+    }
+    /* ffmpeg encoded RLE, ZIP1 and ZIP16 (short last block) with alpha */
+    if (check_bgra_file_tol("exr_rle_half", "exr", 37, 21, 1) ||
+        check_bgra_file_tol("exr_zip1_float", "exr", 37, 21, 1) ||
+        check_bgra_file_tol("exr_zip16_half", "exr", 37, 21, 1)) {
         failed++;
     }
 

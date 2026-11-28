@@ -356,7 +356,9 @@ lf_edge(struct av1_dec *d, int plane, int pass, int row, int col)
             /* spec 7.14.5: all blocks here are intra, so only the
              * INTRA_FRAME ref delta applies. */
             int nshift = lvl >> 5;
-            lvl = clip3i(lvl + (f->loop_filter_ref_deltas[0] << nshift),
+            /* the delta is signed; the spec's << is a multiply by 2^nshift,
+             * which a left shift of a negative value is not in C */
+            lvl = clip3i(lvl + f->loop_filter_ref_deltas[0] * (1 << nshift),
                          0, MAX_LOOP_FILTER);
         }
     }

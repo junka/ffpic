@@ -622,11 +622,16 @@ read_delta_lf(struct av1_dec *d)
 /* Palette                                                             */
 /* ------------------------------------------------------------------ */
 
+/* Spec 7.11.4.1 get_palette_cache.  The above and left palettes hold up to
+ * 8 colours each and the merge keeps every distinct one, so the cache needs
+ * room for 16 (libaom: 2 * PALETTE_MAX_SIZE). */
+#define AV1_PALETTE_CACHE_MAX 16
+
 static int
 get_palette_cache(struct av1_dec *d, int plane, uint16_t *cache)
 {
     int above_n = 0, left_n = 0;
-    if ((d->mi_row * 4) % 64) {
+    if (d->avail_u && (d->mi_row * 4) % 64) {
         above_n = d->palette_sizes[plane][
             (d->mi_row - 1) * d->mi_stride + d->mi_col];
     }
@@ -634,6 +639,9 @@ get_palette_cache(struct av1_dec *d, int plane, uint16_t *cache)
         left_n = d->palette_sizes[plane][
             d->mi_row * d->mi_stride + d->mi_col - 1];
     }
+    /* palette_colors keeps 8 slots per mode info */
+    above_n = above_n > 8 ? 8 : above_n;
+    left_n = left_n > 8 ? 8 : left_n;
     const uint16_t *above = &d->palette_colors[plane][
         ((d->mi_row - 1) * d->mi_stride + d->mi_col) * 8];
     const uint16_t *left = &d->palette_colors[plane][
@@ -842,7 +850,7 @@ palette_mode_info(struct av1_dec *d)
     VDBG(av1, "pal_mi");
     struct av1_frame *f = &d->f;
     int bsize_ctx = Mi_Width_Log2[d->mi_size] + Mi_Height_Log2[d->mi_size] - 2;
-    uint16_t cache[8];
+    uint16_t cache[AV1_PALETTE_CACHE_MAX];
     int bitdepth = f->bitdepth;
 
     if (d->y_mode == DC_PRED) {

@@ -95,6 +95,7 @@ struct tiff_file_directory {
     uint32_t predictor; // 1 : no prediction;  2: horizontal differencing
     uint32_t rows_per_strip;
     uint32_t strips_num;
+    uint32_t byte_counts_num;
     uint32_t* strip_offsets;
     uint32_t* strip_byte_counts;
 

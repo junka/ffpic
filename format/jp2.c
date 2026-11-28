@@ -576,6 +576,12 @@ read_sot(JP2 *j, FILE *f)
 int
 read_sod(JP2 *j, FILE *f) {
     int start = ftell(f);
+    /* SOD belongs to the tile-part an SOT opened; without one there is no
+     * tile to attach the data to */
+    if (j->tile_nums < 1 || !j->tiles) {
+        VERR(jp2, "SOD without a preceding SOT");
+        return -1;
+    }
     struct tile_header *t = &j->tiles[j->tile_nums - 1];
     long len = (long)t->sot.tile_size - (start - (long)t->sot.offset_start);
     if (len < 0) {

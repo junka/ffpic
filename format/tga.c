@@ -132,18 +132,38 @@ read_compress_data(TGA *t, FILE *f)
 static struct pic* 
 TGA_load(const char *filename, int skip_flag UNUSED)
 {
+    FILE *f = mfile_open(filename);
+    if (f == NULL) {
+        return NULL;
+    }
     struct pic *p = pic_alloc(sizeof(TGA));
     TGA *t = p->pic;
-    FILE *f = mfile_open(filename);
     FFREAD_IGNORE(&t->head, sizeof(struct tga_header), 1, f);
+    /* the readers move bits_depth / 8 bytes into a 4 byte pixel, so only
+     * the depths TGA defines are safe; an empty image has nothing to read */
+    if (t->head.width == 0 || t->head.height == 0 ||
+        (t->head.bits_depth != 8 && t->head.bits_depth != 15 &&
+         t->head.bits_depth != 16 && t->head.bits_depth != 24 &&
+         t->head.bits_depth != 32)) {
+        fclose(f);
+        pic_free(p);
+        return NULL;
+    }
     p->depth = 32;
-    p->width = ((t->head.width + 3) >> 2) << 2;
+    /* rows are padded to a multiple of 4 pixels; that is pitch only, the
+     * picture is as wide as the header says */
+    p->width = t->head.width;
     p->height = t->head.height;
-    p->pitch = ((p->width * p->depth + p->depth - 1) >> 5) << 2;
+    p->pitch = ((((t->head.width + 3) >> 2) << 2) * p->depth + 31) >> 5 << 2;
     p->left = t->head.xstart;
     p->top = t->head.ystart;
     // the readers below fill only the 3 color bytes of each pixel
-    t->data = calloc(1, p->height * p->pitch);
+    t->data = calloc(1, (size_t)p->height * p->pitch);
+    if (!t->data) {
+        fclose(f);
+        pic_free(p);
+        return NULL;
+    }
     if (t->head.color_map_type) {
         read_color_map(t, f);
     }

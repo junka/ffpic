@@ -238,7 +238,14 @@ BMP_load(const char* filename, int skip_flag UNUSED)
         BMP_free(p);
         return NULL;
     }
-    FFREAD_IGNORE(&b->dib, size, 1, f);
+    /* later header versions only append fields, so read what b->dib has
+     * room for and step over the rest */
+    if (size > sizeof(b->dib)) {
+        FFREAD_IGNORE(&b->dib, sizeof(b->dib), 1, f);
+        fseek(f, (long)(size - sizeof(b->dib)), SEEK_CUR);
+    } else {
+        FFREAD_IGNORE(&b->dib, size, 1, f);
+    }
 
     /* --- parse width / height and sanity-check dimensions --- */
     int32_t w;
@@ -504,7 +511,10 @@ BMP_info(FILE* f, struct pic* p)
         fprintf(f, "\timage height: %d\n", b->dib.v2.height);
         fprintf(f, "\timage planes: %d\n", b->dib.v2.planes);
         fprintf(f, "\tbits per pixel: %d\n", b->dib.v2.bit_count);
-        fprintf(f, "\tcompression: %s\n", compression_str[b->dib.v2.compression]);
+        uint32_t comp = b->dib.v2.compression;
+        fprintf(f, "\tcompression: %s (%u)\n",
+                comp < sizeof(compression_str) / sizeof(compression_str[0])
+                    ? compression_str[comp] : "unknown", comp);
         fprintf(f, "\tsize_image: %d\n", b->dib.v2.size_image);
         fprintf(f, "\tx resolution: %d\n", b->dib.v2.x_pixels_per_meter);
         fprintf(f, "\ty resolution: %d\n", b->dib.v2.y_pixels_per_meter);

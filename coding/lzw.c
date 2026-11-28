@@ -189,7 +189,7 @@ big_endian(int codesize, const uint8_t* raw)
 
 int 
 lzw_decode_tiff(int legacy, int codesize, const uint8_t *raw,
-             int count, uint8_t *dec)
+             int count, uint8_t *dec, int dec_len)
 {
     int code_clear = 1 << codesize;
     int code_eoi = code_clear + 1;
@@ -214,6 +214,8 @@ lzw_decode_tiff(int legacy, int codesize, const uint8_t *raw,
     int buffer_size = 0;
 
     Entry *table = malloc(sizeof(Entry) * (1 << 12));
+    if (!table)
+        return -1;
     if (legacy == 1)
         tsize = code_clear;
     else 
@@ -259,12 +261,30 @@ lzw_decode_tiff(int legacy, int codesize, const uint8_t *raw,
             }
 
             if (buf == code_clear) {
+                /* right after a clear only a literal can follow */
+                if (second >= code_clear || pos >= dec_len) {
+                    goto done;
+                }
                 ch = second;
                 dec[pos++] = ch;
                 buf = second;
                 continue;
             }
 
+            /* a code may name an existing entry or the one about to be
+             * added (the KwKwK case); anything beyond is a damaged stream,
+             * and an entry must also fit what is left of the output */
+            if (second > dict_index + (legacy ? 1 : 0)) {
+                goto done;
+            }
+            {
+                /* KwKwK writes the previous string plus one byte */
+                int kwk = second >= dict_index + (legacy ? 1 : 0);
+                int need = kwk ? table[buf].length + 1 : table[second].length;
+                if (pos + need > dec_len) {
+                    goto done;
+                }
+            }
             if (second >= (dict_index + (legacy?1:0))) {
                 len = table[buf].length;
 
@@ -308,6 +328,7 @@ lzw_decode_tiff(int legacy, int codesize, const uint8_t *raw,
         }
     }
 
+done:
     free(table);
     return pos;
 }

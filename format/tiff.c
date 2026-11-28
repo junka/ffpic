@@ -67,11 +67,21 @@ read_de(TIFF *t, struct tiff_directory_entry *de, FILE *f)
     BYTEORDER(de->type);
     BYTEORDER(de->num);
     BYTEORDER(de->offset);
-    int tlen = get_tag_type_size(de->type) * de->num;
+    uint64_t tlen = (uint64_t)get_tag_type_size(de->type) * de->num;
     VDBG(tiff, "TAG %d TYPE %d, NUM %d, offset %x", de->tag, de->type, de->num, de->offset);
 
+    long here = ftell(f);
+    fseek(f, 0, SEEK_END);
+    uint64_t file_size = (uint64_t)ftell(f);
+    fseek(f, here, SEEK_SET);
     if (tlen <= 4 ) {
         de->value = NULL;
+    } else if (de->offset > file_size || tlen > file_size - de->offset) {
+        /* the values would lie past the end of the file: drop the entry */
+        VERR(tiff, "tag %d: %u values at 0x%x run past the file", de->tag,
+             de->num, de->offset);
+        de->value = NULL;
+        de->num = 0;
     } else {
         de->value = malloc(tlen);
         long pos = ftell(f);
@@ -81,15 +91,25 @@ read_de(TIFF *t, struct tiff_directory_entry *de, FILE *f)
     }
 }
 
+/* a damaged file can chain its IFDs into a loop; real files have a handful */
+#define TIFF_MAX_IFDS 64
+
 static int 
 read_ifd(TIFF *t, FILE *f)
 {
-    t->ifd_num ++;
-    if (t->ifd == NULL)
-        t->ifd = calloc(1, sizeof(struct tiff_file_directory));
-    else {
-        t->ifd = realloc(t->ifd, t->ifd_num * sizeof(struct tiff_file_directory));
+    if (t->ifd_num >= TIFF_MAX_IFDS) {
+        VERR(tiff, "more than %d IFDs, stopping", TIFF_MAX_IFDS);
+        return -1;
     }
+    struct tiff_file_directory *ifd = realloc(t->ifd,
+        (t->ifd_num + 1) * sizeof(struct tiff_file_directory));
+    if (!ifd) {
+        return -1;
+    }
+    t->ifd = ifd;
+    /* every field of the new directory is freed or read later */
+    memset(&t->ifd[t->ifd_num], 0, sizeof(struct tiff_file_directory));
+    t->ifd_num ++;
     FFREAD_IGNORE(&t->ifd[t->ifd_num-1].num, 2, 1, f);
     BYTEORDER(t->ifd[t->ifd_num-1].num);
     t->ifd[t->ifd_num-1].de = malloc(sizeof(struct tiff_directory_entry) * t->ifd[t->ifd_num-1].num);
@@ -114,11 +134,17 @@ read_string_from_de(struct tiff_directory_entry *de, char* str)
     str[l] = '\0';
 }
 
+/* store at most max values: a scalar field takes one, whatever count the
+ * file declares for the tag */
 static void 
-read_int_from_de(uint16_t byteorder, struct tiff_directory_entry *de, uint32_t* val)
+read_int_from_de(uint16_t byteorder, struct tiff_directory_entry *de, uint32_t* val,
+                 uint32_t max)
 {
-    if (get_tag_type_size(de->type) * de->num > 4) {
-        for (uint32_t i = 0; i < de->num; i ++) {
+    if (!de->value && (uint64_t)get_tag_type_size(de->type) * de->num > 4) {
+        return;   /* read_de dropped the values */
+    }
+    if ((uint64_t)get_tag_type_size(de->type) * de->num > 4) {
+        for (uint32_t i = 0; i < de->num && i < max; i ++) {
             switch (de->type) {
                 case TAG_BYTE:
                 case TAG_SBYTE:
@@ -134,12 +160,14 @@ read_int_from_de(uint16_t byteorder, struct tiff_directory_entry *de, uint32_t* 
                     break;
                 case TAG_LONG:
                 case TAG_SLONG:
+                    /* widen before shifting: a byte >= 0x80 shifted by 24
+                     * as an int overflows */
                     if (byteorder == 0x4D4D) {
-                        *(val +i) = ((uint32_t)(de->value[i*4]<<24) | de->value[i*4 + 1] << 16 
-                            | de->value[i*4 + 2] << 8 | de->value[i*4 + 3]);
+                        *(val +i) = ((uint32_t)de->value[i*4] << 24 | (uint32_t)de->value[i*4 + 1] << 16
+                            | (uint32_t)de->value[i*4 + 2] << 8 | de->value[i*4 + 3]);
                     } else {
-                        *(val +i) = ((uint32_t)(de->value[i*4 + 3]<<24) | de->value[i*4 + 2] << 16 
-                            | de->value[i*4 + 1] << 8 | de->value[i*4]);
+                        *(val +i) = ((uint32_t)de->value[i*4 + 3] << 24 | (uint32_t)de->value[i*4 + 2] << 16
+                            | (uint32_t)de->value[i*4 + 1] << 8 | de->value[i*4]);
                     }
                     break;
                 default:
@@ -178,84 +206,124 @@ read_int_from_de(uint16_t byteorder, struct tiff_directory_entry *de, uint32_t* 
 static void
 read_strip(struct tiff_file_directory *ifd, int id, FILE *f)
 {
+    /* the pixel buffer rows are padded to a multiple of 4 pixels, but a
+     * strip stores its rows tight: ifd->width samples of ifd->depth bytes */
     int width = ((ifd->width + 3) >> 2) << 2;
-    // int height = ifd->height;
-    int pitch = ((width * 32 + 31) >> 5) << 2;
+    size_t pitch = (size_t)width * 4;
+    /* SamplesPerPixel defaults to 1 when the tag is absent */
+    uint32_t spp = ifd->depth ? ifd->depth : 1;
+    if (spp > 4) {
+        VERR(tiff, "%u samples per pixel not supported", spp);
+        return;
+    }
+    size_t src_pitch = (size_t)ifd->width * spp;
+    uint64_t row0 = (uint64_t)id * ifd->rows_per_strip;
+    if (src_pitch == 0 || row0 >= ifd->height) {
+        return;
+    }
+    /* the last strip holds whatever rows are left */
+    uint32_t rows = ifd->rows_per_strip;
+    if (row0 + rows > ifd->height) {
+        rows = ifd->height - (uint32_t)row0;
+    }
+    size_t need = src_pitch * rows;
+
+    long here = ftell(f);
+    fseek(f, 0, SEEK_END);
+    long file_size = ftell(f);
+    fseek(f, here, SEEK_SET);
+    uint32_t count = ifd->strip_byte_counts[id];
+    if (ifd->strip_offsets[id] > (uint64_t)file_size ||
+        count > (uint64_t)file_size - ifd->strip_offsets[id]) {
+        VERR(tiff, "strip %d runs past the end of the file", id);
+        return;
+    }
     fseek(f, ifd->strip_offsets[id], SEEK_SET);
-    uint8_t *raw = malloc(ifd->strip_byte_counts[id]);
+    uint8_t *raw = malloc(count ? count : 1);
+    if (!raw) {
+        return;
+    }
+    FFREAD_IGNORE(raw, count, 1, f);
+
     uint8_t *decode = NULL;
-    int n = 0;
-    FFREAD_IGNORE(raw, ifd->strip_byte_counts[id], 1, f);
+    size_t dec_len = 0;
     if (ifd->compression == COMPRESSION_NONE) {
         decode = raw;
+        dec_len = count;
         raw = NULL;
     } else if (ifd->compression == COMPRESSION_LZW) {
-        // if (ifd->predictor == 2)
-        decode = malloc(ifd->rows_per_strip * pitch);
-
-        int declen = lzw_decode_tiff(0, 8, raw, ifd->strip_byte_counts[id], decode);
-        if (declen > (int)ifd->rows_per_strip * pitch) {
-            VERR(tiff, "must be some error in decoding");
+        decode = malloc(need);
+        if (decode) {
+            int declen = lzw_decode_tiff(0, 8, raw, (int)count, decode,
+                                         (int)need);
+            dec_len = declen > 0 ? (size_t)declen : 0;
         }
-
         free(raw);
         raw = NULL;
     } else if (ifd->compression == COMPRESSION_PACKBITS) {
-        decode = malloc(ifd->rows_per_strip * pitch);
-        int i = 0, j =0, rep;
-        while (i < (int)ifd->strip_byte_counts[id]) {
+        decode = malloc(need);
+        size_t i = 0, j = 0;
+        while (decode && i < count && j < need) {
             if (raw[i] < 128) {
-                rep = (raw[i] + 1);
+                /* literal run of raw[i] + 1 bytes */
+                size_t rep = raw[i] + 1u;
                 i ++;
-                memcpy(decode + j, raw + i , rep);
+                if (rep > count - i) rep = count - i;
+                if (rep > need - j) rep = need - j;
+                memcpy(decode + j, raw + i, rep);
                 j += rep;
                 i += rep;
-            } else if (raw[i] > 128 ) {
-                rep = 257 - raw[i];
+            } else if (raw[i] > 128) {
+                /* the next byte repeated 257 - raw[i] times */
+                size_t rep = 257u - raw[i];
                 i ++;
-                while (rep > 0) {
-                    *(decode + j) = raw[i];
-                    rep --;
-                    j ++;
-                }
+                if (i >= count) break;
+                if (rep > need - j) rep = need - j;
+                memset(decode + j, raw[i], rep);
+                j += rep;
                 i ++;
             } else {
-                i ++;
+                i ++;   /* 128 is a no-op */
             }
         }
+        dec_len = j;
         free(raw);
     } else {
         VERR(tiff, "unsupported compression %d", ifd->compression);
         free(raw);
         return;
     }
+    if (!decode) {
+        return;
+    }
+    /* a short strip only fills the rows it has data for */
+    if (dec_len < need) {
+        VERR(tiff, "strip %d decodes to %zu of %zu bytes", id, dec_len, need);
+        rows = (uint32_t)(dec_len / src_pitch);
+    }
 
-    for (uint32_t i = 0; i < ifd->rows_per_strip; i ++) {
-        for (int j = 0; j < width; j ++) {
-            if (ifd->metric == METRIC_RGB) {
-                for (uint32_t k = 0; k < ifd->depth; k ++) {
-                    ifd->data[id * ifd->rows_per_strip * pitch  + i * pitch + j * 4 + ifd->depth - k -1] = decode[n++];
-                }
-            } else if (ifd->metric == METRIC_BlackIsZero && ifd->depth == 1) {
-                ifd->data[id * ifd->rows_per_strip * pitch  + i * pitch + j * 4] = decode[n];
-                ifd->data[id * ifd->rows_per_strip * pitch  + i * pitch + j * 4 + 1] = decode[n];
-                ifd->data[id * ifd->rows_per_strip * pitch  + i * pitch + j * 4 + 2] = decode[n];
-                n ++;
-            } else if (ifd->metric == METRIC_WhiteIsZero && ifd->depth == 1) {
-                //0 as white
-                ifd->data[id * ifd->rows_per_strip * pitch  + i * pitch + j * 4] = 0xFF - decode[n];
-                ifd->data[id * ifd->rows_per_strip * pitch  + i * pitch + j * 4 + 1] = 0xFF - decode[n];
-                ifd->data[id * ifd->rows_per_strip * pitch  + i * pitch + j * 4 + 2] = 0xFF - decode[n];
-                n ++;
+    for (uint32_t i = 0; i < rows; i ++) {
+        uint8_t *src = decode + i * src_pitch;
+        uint8_t *dst = ifd->data + (row0 + i) * pitch;
+        /* predictor 2 (horizontal differencing) works on the stored samples,
+         * so undo it on the row before the photometric mapping */
+        if (ifd->predictor == 2) {
+            for (size_t x = spp; x < src_pitch; x ++) {
+                src[x] += src[x - spp];
             }
-
-            if (ifd->predictor == 2) {
-                if (j > 0) {
-                    for (uint32_t k = 0; k < ifd->depth; k ++) {
-                        ifd->data[id * ifd->rows_per_strip * pitch  + i * pitch + j * 4 + k] +=
-                            ifd->data[id * ifd->rows_per_strip * pitch  + i * pitch + (j - 1) * 4 + k];
-                    }
+        }
+        for (uint32_t j = 0; j < ifd->width; j ++) {
+            const uint8_t *s = src + (size_t)j * spp;
+            uint8_t *d = dst + (size_t)j * 4;
+            if (ifd->metric == METRIC_RGB) {
+                for (uint32_t k = 0; k < spp; k ++) {
+                    d[spp - k - 1] = s[k];
                 }
+            } else if (ifd->metric == METRIC_BlackIsZero && spp == 1) {
+                d[0] = d[1] = d[2] = s[0];
+            } else if (ifd->metric == METRIC_WhiteIsZero && spp == 1) {
+                //0 as white
+                d[0] = d[1] = d[2] = 0xFF - s[0];
             }
         }
     }
@@ -267,15 +335,33 @@ static void
 read_image_data(TIFF *t, FILE *f)
 {
     for (int n = 0; n < t->ifd_num; n ++) {
+        /* the buffer is indexed with int pitches; refuse what cannot be */
+        if (t->ifd[n].width == 0 || t->ifd[n].height == 0 ||
+            t->ifd[n].width > 65536 || t->ifd[n].height > 65536 ||
+            (uint64_t)t->ifd[n].width * t->ifd[n].height > (1u << 28)) {
+            VERR(tiff, "IFD %d: image size %ux%u not supported", n,
+                 t->ifd[n].width, t->ifd[n].height);
+            continue;
+        }
         int width = ((t->ifd[n].width + 3) >> 2) << 2;
         int height = t->ifd[n].height;
         int pitch = ((width * 32 + 32 - 1) >> 5) << 2;
         if(t->ifd[n].data == NULL) {
             // strips may leave gaps in the pixel buffer
-            t->ifd[n].data = calloc(1, pitch * height);
+            t->ifd[n].data = calloc(1, (size_t)pitch * height);
+            if (!t->ifd[n].data) {
+                continue;
+            }
         }
         if (t->ifd[n].strips_num == 1 && t->ifd[n].rows_per_strip == 0) {
             t->ifd[n].rows_per_strip = t->ifd[n].height;
+        }
+        /* every strip needs both an offset and a byte count */
+        if (!t->ifd[n].strip_offsets || !t->ifd[n].strip_byte_counts) {
+            continue;
+        }
+        if (t->ifd[n].strips_num > t->ifd[n].byte_counts_num) {
+            t->ifd[n].strips_num = t->ifd[n].byte_counts_num;
         }
         for (uint32_t i = 0; i < t->ifd[n].strips_num; i ++) {
             read_strip(&t->ifd[n], i, f);
@@ -290,51 +376,59 @@ tiff_compose_image_from_de(TIFF *t)
         for(int j = 0; j < t->ifd[i].num; j ++) {
             switch (t->ifd[i].de[j].tag) {
                 case TID_IMAGEWIDTH:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &(t->ifd[i].width));
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &(t->ifd[i].width), 1);
                     VDBG(tiff, "width %d\n", t->ifd[i].width);
                     break;
                 case TID_IMAGEHEIGHT:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].height);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].height, 1);
                     break;
                 case TID_BITSPERSAMPLE:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], t->ifd[i].bitpersample);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], t->ifd[i].bitpersample,
+                                     sizeof(t->ifd[i].bitpersample) / sizeof(uint32_t));
                     break;
                 case TID_SAMPLESPERPIXEL:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].depth);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].depth, 1);
                     break;
                 case TID_COMPRESSION:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].compression);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].compression, 1);
                     break;
                 case TID_FILLORDER:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].bit_order);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].bit_order, 1);
                     break;
                 case TID_ORIENTATION:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].orientation);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].orientation, 1);
                     break;
                 case TID_ROWSPERSTRIP:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].rows_per_strip);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].rows_per_strip, 1);
                     break;
                 case TID_STRIPOFFSETS:
+                    free(t->ifd[i].strip_offsets);
                     t->ifd[i].strips_num = t->ifd[i].de[j].num;
-                    t->ifd[i].strip_offsets = calloc(t->ifd[i].de[j].num, sizeof(uint32_t));
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], t->ifd[i].strip_offsets);
+                    t->ifd[i].strip_offsets = calloc(t->ifd[i].de[j].num + 1, sizeof(uint32_t));
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], t->ifd[i].strip_offsets,
+                                     t->ifd[i].de[j].num);
                     break;
                 case TID_STRIPBYTECOUNTS:
-                    t->ifd[i].strip_byte_counts = malloc(t->ifd[i].num * sizeof(uint32_t));
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], t->ifd[i].strip_byte_counts);
+                    /* one count per strip: size it by this tag's value
+                     * count, not by the number of entries in the IFD */
+                    free(t->ifd[i].strip_byte_counts);
+                    t->ifd[i].byte_counts_num = t->ifd[i].de[j].num;
+                    t->ifd[i].strip_byte_counts = calloc(t->ifd[i].de[j].num + 1, sizeof(uint32_t));
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], t->ifd[i].strip_byte_counts,
+                                     t->ifd[i].de[j].num);
                     break;
                 case TID_PLANARCONFIGURATION:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].pixel_store);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].pixel_store, 1);
                     break;
                 case TID_PHOTOMETRICINTERPRETATION:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].metric);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].metric, 1);
                     break;
                 case TID_NEWSUBFILETYPE:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].subfile);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].subfile, 1);
                     VDBG(tiff, "subfile %d", t->ifd[i].subfile);
                     break;
                 case TID_PREDICTOR:
-                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].predictor);
+                    read_int_from_de(t->ifh.byteorder, &t->ifd[i].de[j], &t->ifd[i].predictor, 1);
                     VDBG(tiff, "TID_PREDICTOR %d", t->ifd[i].predictor);
                     break;
                 case TID_IMAGEDESCRIPTION:
@@ -369,9 +463,11 @@ TIFF_load(const char *filename, int skip_flag UNUSED)
     read_image_data(t, f);
 
     fclose(f);
-    p->width = ((t->ifd[0].width + 3) >> 2) << 2;
+    /* the rows are padded to a multiple of 4 pixels, but that is only the
+     * pitch; the picture is as wide as the IFD says */
+    p->width = t->ifd[0].width;
     p->height = t->ifd[0].height;
-    p->pitch = ((p->width * p->depth + p->depth - 1) >> 5) << 2;
+    p->pitch = ((((t->ifd[0].width + 3) >> 2) << 2) * p->depth + 31) >> 5 << 2;
     p->pixels = t->ifd[0].data;
     p->format = CS_PIXELFORMAT_RGB888;
     return p;

@@ -98,8 +98,13 @@ read_dqt(JPG *j, FILE *f)
         tlen -= 1;
         uint8_t id = (c & 0xF);
         uint8_t precision = (c >> 4) & 0xF;
-        if (id > 3) {
-            VERR(jpg, "invalid dqt id %d", id);
+        /* Tq is 0..3 and Pq 0 (8 bit) or 1 (16 bit); anything else would
+         * index past dqt[] or read more than a uint16_t entry holds, so
+         * drop the rest of the segment */
+        if (id > 3 || precision > 1) {
+            VERR(jpg, "invalid dqt id %d precision %d", id, precision);
+            fseek(f, tlen, SEEK_CUR);
+            return;
         }
         j->dqt[id].id = id;
         j->dqt[id].precision = precision;
@@ -1107,8 +1112,16 @@ JPG_load_one(FILE *f, int skip_flag)
             VDBG(jpg, "COM");
             FFREAD_IGNORE(&j->comment, 2, 1, f);
             j->comment.len = SWAP(j->comment.len);
-            j->comment.data = malloc(j->comment.len - 2);
-            FFREAD_IGNORE(j->comment.data, j->comment.len - 2, 1, f);
+            /* the length counts its own two bytes; the text is not NUL
+             * terminated in the file but is printed as a C string */
+            free(j->comment.data);
+            j->comment.data = NULL;
+            if (j->comment.len >= 2) {
+                j->comment.data = calloc(1, j->comment.len - 2 + 1);
+                if (j->comment.data) {
+                    FFREAD_IGNORE(j->comment.data, j->comment.len - 2, 1, f);
+                }
+            }
             break;
         case DRI:
             VDBG(jpg, "DRI");
@@ -1252,7 +1265,9 @@ JPG_info(FILE *f, struct pic* p)
     }
     fprintf(f, "-----------------------\n");
     fprintf(f, "\tsos: component num %d\n", j->sos.nums);
-    for (int i = 0; i < j->sos.nums; i ++) {
+    /* read_sos keeps at most four selectors; a larger count is the raw
+     * (invalid) header value, not the number stored */
+    for (int i = 0; i < j->sos.nums && i < 4; i ++) {
         fprintf(f, "\t component id %d DC %d, AC %d\n", j->sos.comps[i].component_selector,
              j->sos.comps[i].DC_entropy, j->sos.comps[i].AC_entropy);
     }

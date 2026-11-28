@@ -9,6 +9,9 @@
 #include "utils.h"
 #include "file.h"
 #include "pnm.h"
+#include "vlog.h"
+
+VLOG_REGISTER(pnm, DEBUG)
 
 static int 
 PNM_probe(FILE *f)
@@ -36,21 +39,29 @@ PNM_probe(FILE *f)
 static uint8_t 
 read_skip_delimeter(FILE *f)
 {
-    uint8_t c = fgetc(f);
-    while (feof(f) || c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+    int c = fgetc(f);
+    /* stop at EOF too: feof() stays set, so testing it here never ended */
+    while (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
         c = fgetc(f);
     }
-    return c;
+    return c == EOF ? 0 : (uint8_t)c;
 }
 
+/* every number a PNM header or ASCII raster holds is far below this; a
+ * longer run of digits is a damaged file, not a value to overflow on */
+#define PNM_MAX_INT (1 << 24)
 
 static int 
 read_int_till_delimeter(FILE *f) {
     int r = 0;
     uint8_t c = read_skip_delimeter(f);
     while(!feof(f) && c != ' ' && c != '\n' && c != '\t' && c != '\r') {
-        r = r * 10;
-        r += c - '0';
+        if (c < '0' || c > '9') {
+            return -1;
+        }
+        if (r <= PNM_MAX_INT) {
+            r = r * 10 + (c - '0');
+        }
         c = fgetc(f);
     }
     return r;
@@ -288,9 +299,12 @@ read_pam_data(PNM *m, FILE *f)
 static struct pic* 
 PNM_load(const char *filename, int skip_flag UNUSED)
 {
+    FILE *f = mfile_open(filename);
+    if (f == NULL) {
+        return NULL;
+    }
     struct pic * p = pic_alloc(sizeof(PNM));
     PNM *m = p->pic;
-    FILE *f = mfile_open(filename);
     FFREAD_IGNORE(&m->pn, sizeof(struct file_header), 1, f);
     fgetc(f);
     uint8_t v = m->pn.version - '0';
@@ -317,14 +331,27 @@ PNM_load(const char *filename, int skip_flag UNUSED)
             m->color_size = read_int_till_delimeter(f);
         }
     }
-    assert(m->height != 0);
-    assert(m->width != 0);
+    /* 32 bit output pixels: keep the buffer, and every pitch * row product
+     * the readers compute in int, comfortably in range */
+    if (m->width <= 0 || m->height <= 0 || m->width > PNM_MAX_INT ||
+        m->height > PNM_MAX_INT ||
+        (int64_t)m->width * m->height > (1 << 28)) {
+        VERR(pnm, "bad dimensions %dx%d", m->width, m->height);
+        fclose(f);
+        pic_free(p);
+        return NULL;
+    }
     p->width = m->width;
     p->height = m->height;
     p->depth = 32;
     p->pitch = ((p->width * p->depth + p->depth - 1) >> 5) << 2;
     // the readers below fill only the 3 color bytes of each pixel
-    m->data = calloc(1, p->pitch * p->height);
+    m->data = calloc(1, (size_t)p->pitch * p->height);
+    if (!m->data) {
+        fclose(f);
+        pic_free(p);
+        return NULL;
+    }
     p->format = CS_PIXELFORMAT_RGB888;
 
     switch (v) {

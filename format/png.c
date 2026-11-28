@@ -20,7 +20,6 @@
 
 VLOG_REGISTER(png, DEBUG)
 
-#define CRC_ASSER(a, b) b = SWAP(b);  assert(a == b);
 
 static int
 PNG_probe(FILE *f)
@@ -919,7 +918,11 @@ read_iend(FILE *f)
     crc32 = init_crc32((uint8_t *)&chunk_type, sizeof(uint32_t));
     FFREAD(&crc, sizeof(uint32_t), 1, f);
     crc32 = finish_crc32(crc32);
-    CRC_ASSER(crc32, crc);
+    /* IEND is critical: a bad CRC there fails the load like any other */
+    if (crc32 != SWAP(crc)) {
+        VERR(png, "CRC mismatch in IEND");
+        return -EINVAL;
+    }
     return 0;
 }
 
@@ -1023,7 +1026,16 @@ PNG_load(const char* filename, int skip_flag)
             goto fail;
         }
         crc32 = finish_crc32(crc32);
-        CRC_ASSER(crc32, crc);
+        crc = SWAP(crc);
+        /* like libpng: a damaged critical chunk (upper case first letter)
+         * fails the load, a damaged ancillary one is only reported */
+        if (crc32 != crc) {
+            if (!(chunk_type & 0x20)) {
+                VERR(png, "CRC mismatch in critical chunk %.4s", (char *)&chunk_type);
+                goto fail;
+            }
+            VERR(png, "CRC mismatch in ancillary chunk %.4s", (char *)&chunk_type);
+        }
         length = read_u32(f);
         if (READ_FAIL(&chunk_type, sizeof(uint32_t), 1, f)) {
             goto fail;

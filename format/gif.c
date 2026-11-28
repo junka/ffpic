@@ -548,6 +548,13 @@ GIF_load(const char *filename, int skip_flag UNUSED)
         return NULL;
     }
 
+    /* the logical screen is two 16 bit fields, so a damaged header can ask
+     * for a 16 GiB canvas; keep it to something a 32 bit int can index */
+    if ((int64_t)cw * ch > (1 << 28)) {
+        VERR(gif, "canvas %dx%d is too large", cw, ch);
+        GIF_free(holder);
+        return NULL;
+    }
     int pitch = cw * 4, bytes = pitch * ch;
 
     /* Single-frame shortcut: graphic_count == 1 AND it's an image is returned

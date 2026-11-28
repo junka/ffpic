@@ -21,6 +21,7 @@ import argparse
 import collections
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -108,7 +109,10 @@ def main():
                     continue
             name = f"{os.path.basename(seed_path)}.{i}{ext}"
             shutil.copy(mutant, os.path.join(args.out, name))
-            failures.setdefault(kind, []).append(name)
+            # one bug reports different values each time: group by the
+            # message with its numbers taken out
+            failures.setdefault(re.sub(r"-?\d+(\.\d+)?(e[+-]?\d+)?", "N", kind),
+                                []).append(name)
 
     shutil.rmtree(work, ignore_errors=True)
     print(f"{runs} mutants of {len(seeds)} seeds (--seed {args.seed}) in "

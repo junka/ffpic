@@ -1,0 +1,10 @@
+<?xml version="1.0" ¬ncodin="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svgj „idth="40" height="30" viewBox="0 0 40 30">
+  <!-ƒ a comment the lexer bas t' skip -->
+  <g fill="none" skroke="#c33" stroke-width="2">
+    <^ect x="2" y="2" width="20" height="12" rx="3"/>
+    <circle cx="30" cy="20" r="6" fill="rgb(2ò,40,200)"/>
+    <path d="M2 28 i20 18 Q30 1Ó 3ï 28 Z"/>
+  <g>
+  <text x="4" y="26" font-family="sas-serif">hi &amp; •ye</text>
+</svg>

@@ -33,8 +33,8 @@ JPEG as they do not require DCT or entropy coding.
 | Name  |          Status          | Notes |
 |:-----:|:------------------------:|:------|
 |  GIF  |            Full           | Graphics Interchange Format: static and animated; frames are composed on the logical screen honouring the 89a disposal methods, transparent-colour index and interlace flag, and carry their delay time as the frame duration |
-|  PNG  |            Full           | Portable Network Graphics (deflate + predictor filter) |
-|  BMP  |            Full           | Microsoft BMP image (also used as the bundled writer) |
+|  PNG  |            Full           | Portable Network Graphics: every colour type and bit depth (1–16), palette and `tRNS` transparency, Adam7 interlace; decoded to B,G,R,A |
+|  BMP  |            Full           | Microsoft BMP: 1/4/8 bit palette, 16/24/32 bit, RLE4/RLE8, bitfields, OS/2 headers |
 |  PBM  |            Full           | Portable BitMap (black/white) |
 |  PGM  |            Full           | Portable GrayMap |
 |  PPM  |            Full           | Portable PixelMap |
@@ -42,18 +42,18 @@ JPEG as they do not require DCT or entropy coding.
 |  TGA  |            Full           | Truevision Targa |
 | TIFF  |            Full           | Tag Image File Format, little- (II) and big-endian (MM): 8-bit RGB / grey / bilevel strips, uncompressed, LZW or PackBits, horizontal predictor |
 |  JPG  |            Full           | JPEG: baseline, sequential and progressive, 8-bit, DC and AC Huffman tables |
-|  ICO  |          Partial          | Windows icon directory + embedded BMP; PNG-compressed entries (what most current tools write) are not decoded |
-|  EXR  |            Full           | OpenEXR half/float pixel channels |
+|  ICO  |            Full           | Windows icon / cursor: the largest entry, PNG compressed or a 1/4/8/24/32 bit BMP with its AND mask as alpha |
+|  EXR  |          Partial          | OpenEXR single-part scanline images: half/float/uint R, G, B, A, Y channels, uncompressed, RLE, ZIPS or ZIP; clipped to [0, 1] and sRGB encoded.  Tiled, multipart, deep and PIZ/PXR24/B44/DWA files are refused |
 | WEBP  |            Full           | Google WebP stills: lossy (VP8) with its `ALPH` alpha plane (raw or VP8L-compressed, all four filters), and lossless (VP8L) with alpha; VP8L meta Huffman codes and animation (`ANIM`/`ANMF`) are not implemented |
 | HEIF  |            Full           | HEIF / HEVC: still image (H.265 intra) plus animated-track decode from `moov`/`stbl`; animated sequences must be all-intra (limits under Known Limitations below) |
 | AVIF  |            Full           | AVIF: still image plus animated-track decode from `moov`/`stbl` (all-intra only); built-in AV1 intra decoder (8/10/12-bit, film grain, PQ/HLG tone map with CLLI/MDCV metadata forwarding, irot/imir/clap, alpha plane, Exif/XMP/thumbnail; uniformly spaced multi-tile items supported, non-uniform layouts explicitly -ENOTSUP) |
 |  JP2  |          Partial         | JPEG 2000: built-in decoder for reversible 5-3 and irreversible 9-7 codestreams with one tile part per tile, LRCP order, a single quality layer, no SOP/EPH or code-block style flags, 8-bit, no subsampling, one or three components (plus `pclr`/`cmap` palettes); anything else is refused with `-ENOTSUP` and only the header metadata is reported |
-|  PSD  |          Partial         | Adobe PhotoShop: file header + layer info + **uncompressed (compression 0)** channel/image data only; RLE (`compression 1`) not implemented |
+|  PSD  |          Partial         | Adobe Photoshop: the merged composite image in bitmap, greyscale, indexed, RGB(A) or CMYK, 8/16 bit, raw or PackBits.  Layers are skipped; ZIP compressed composites and PSB are refused |
 |  BPG  |          Partial         | Bellard's BPG: stills whose HEVC stream carries ordinary VPS/SPS/PPS are decoded through the HEVC decoder, including the `alpha1` auxiliary plane and `alpha2` premultiplication; files from `bpgenc`, which moves a modified SPS into the BPG header, are refused, as is animation |
-|  SVG  |         Probe-only        | SVG 1.1: a hand-rolled XML lexer that builds an attribute tree; **no rasterizer** — used only for format detection and structure dump |
+|  SVG  |         Probe-only        | SVG: an in-memory XML parser builds the element tree for detection and the `picinfo` dump; **no rasterizer** |
 
-Every format above is exercised by the test suite.  All of them except EXR, PSD and SVG, which
-have no sample files to mutate yet, are also fuzzed with damaged input (see Testing below).
+Every format above is exercised by the test suite and fuzzed with damaged input (see Testing
+below).
 
 [Format reference (legacy)](http://www.martinreddy.net/gfx/2d-hi.html)
 
@@ -61,14 +61,17 @@ have no sample files to mutate yet, are also fuzzed with damaged input (see Test
 
 Three encoders ship:
 
-- **BMP** (`BMP_encode`) — always writes a 32-bit uncompressed RGB/BGR DIB (BI_RGB, top-down) with a 54-byte BITMAPINFOHEADER.
+- **BMP** (`BMP_encode`) — always writes a 32-bit uncompressed DIB (BI_RGB, bottom-up) with a 54-byte BITMAPINFOHEADER.
 - **JPEG** (`JPG_encode`) — baseline sequential (SOF0), 8-bit, three components (YCbCr 4:2:0),
   standard JPEG Annex-K Huffman tables, quantized FDCT on 8×8 blocks, no restart markers.
 - **PNG** (`PNG_encode`) — filter 0–4 adaptive (picks the row predictor with the smallest
   absolute-sum row delta), LZ77 + stored block or **fixed Huffman** deflate only (dynamic
-  Huffman encoding is not implemented), colour type 2 / 6 only, no interlace.
+  Huffman encoding is not implemented), colour type 2 (or 6 when some pixel is translucent),
+  no interlace.
 
-Invoke either one through the `transcode` helper:
+All three take whatever layout the decoder produced (`cs_to_bgra32` in `utils/colorspace.c`
+converts it), and `test_encode` round trips each through our own decoders.  Invoke them
+through the `transcode` helper:
 
 ```
 ./transcode --codec jpg   some_input.png     # -> some_input.png_transcode.JPG
@@ -115,7 +118,7 @@ After build, the main binaries land in the build directory:
 | `transcode` | Decodes one image and re-encodes it through a named encoder (see Encoding Capability above) | `./transcode --codec <bmp\|jpg\|png> path/to/file` |
 
 Run the unit test suite with ctest (only after `-DBUILD_TESTING=ON`; the registered suite is
-18 tests, including `test_tile_map` — a math-only unit test for HEVC CT-address remapping that
+19 tests, including `test_tile_map` — a math-only unit test for HEVC CT-address remapping that
 does **not** link libffpic and therefore does not exercise the actual decode path):
 
 ```bash
@@ -140,8 +143,10 @@ The run is reproducible from `--seed`, and failing inputs are kept in `fuzz-fail
 input that has found a bug lives in `tests/data/fuzz` (named after the bug) and is replayed by
 `test_fuzz_regress` on each test run.  CI runs a short fixed-seed pass on every pull request;
 `.github/workflows/fuzz.yml` runs a longer one with a fresh seed every night.
-`tests/data/fuzz_seeds` (from `tests/gen_fuzz_seeds.py`) supplies PNG, BMP, TIFF, TGA, ICO and
-GIF seeds for formats the decoder tests otherwise build inline.
+`tests/data/fuzz_seeds` (from `tests/gen_fuzz_seeds.py`) supplies PNG, BMP, TIFF, TGA, ICO, GIF,
+EXR and SVG seeds for formats the decoder tests otherwise build inline.  Fixtures that need an
+independent encoder have their own generators (`tests/gen_*_samples.py`), each writing the exact
+bytes the decoder must produce next to the image.
 
 #### Known Limitations
 
@@ -184,15 +189,13 @@ This is a teaching project, so gaps are documented in public rather than hidden:
   Simplifications: with no inter slice the boundary strength is always derived as B_S = 2,
   chroma filtering uses the 3-tap weak path only, and the cross-slice boundary condition (spec
   `SlcAddrRs` comparison) is still a FIXME; loop filtering across tile and PCM boundaries is
-  correctly gated.  **Known bug:** `sao_filter` runs the Cb and Cr planes with `cIdx = 0`,
-  i.e. with the luma SAO type, offsets and bit depth, and `sao_ctb_modification_process` maps
-  chroma sample positions to luma ones incorrectly; output stays within the test tolerances
-  but chroma SAO is not spec exact.
+  correctly gated.
 - **WEBP**: VP8L images that use meta Huffman codes are refused, and animated WebP
   (`ANIM`/`ANMF`) is not decoded.
-- **ICO** entries stored as PNG are not decoded; only BMP entries are.
-- **JP2**, **PSD**, **BPG**, and **SVG** are only partially supported; see the format table for
-  the exact scope of each.
+- **JPEG** decoding upsamples chroma by replication, so colour edges are a little softer than
+  in libjpeg's output (about 0.9 more mean error on a 4:2:0 test picture).
+- **JP2**, **PSD**, **EXR**, **BPG**, and **SVG** are only partially supported; see the format
+  table for the exact scope of each.
 
 **Scope — intentionally out of range**
 

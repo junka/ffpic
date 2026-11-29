@@ -567,6 +567,14 @@ static void
 parse_color_mapping_table(struct bits_vec *v, struct color_mapping_table *t)
 {
     t->num_cm_ref_layers_minus1 = GOL_UE(v);
+    /* F.7.4.3.3.8: 0..61, and cm_ref_layer_id[] has 64 entries; stop like
+     * the num_ref_loc_offsets check in the caller does */
+    if (t->num_cm_ref_layers_minus1 > 61) {
+        VERR(hevc, "num_cm_ref_layers_minus1 %u out of range",
+             t->num_cm_ref_layers_minus1);
+        t->num_cm_ref_layers_minus1 = 0;
+        return;
+    }
     for (uint32_t i = 0; i <= t->num_cm_ref_layers_minus1; i ++) {
         t->cm_ref_layer_id[i] = READ_BITS(v, 6);
     }
@@ -585,7 +593,7 @@ parse_color_mapping_table(struct bits_vec *v, struct color_mapping_table *t)
     // color _mapping 
 }
 
-static void
+static int
 parse_pps_range_extension(struct bits_vec *v, struct pps *pps)
 {
     struct pps_range_extension *pps_range = &pps->pps_range_ext;
@@ -599,6 +607,12 @@ parse_pps_range_extension(struct bits_vec *v, struct pps *pps)
     if (pps_range->chroma_qp_offset_list_enabled_flag) {
         pps_range->diff_cu_chroma_qp_offset_depth = GOL_UE(v);
         pps_range->chroma_qp_offset_list_len_minus1 = GOL_UE(v);
+        /* 7.4.3.3.2: 0..5, the size of cb/cr_qp_offset_list */
+        if (pps_range->chroma_qp_offset_list_len_minus1 > 5) {
+            VERR(hevc, "chroma_qp_offset_list_len_minus1 %u out of range",
+                 pps_range->chroma_qp_offset_list_len_minus1);
+            return -EINVAL;
+        }
         for (uint32_t i = 0; i <= pps_range->chroma_qp_offset_list_len_minus1; i ++) {
             pps_range->cb_qp_offset_list[i] = GOL_SE(v);
             pps_range->cr_qp_offset_list[i] = GOL_SE(v);
@@ -606,6 +620,7 @@ parse_pps_range_extension(struct bits_vec *v, struct pps *pps)
     }
     pps_range->log2_sao_offset_scale_luma = GOL_UE(v);
     pps_range->log2_sao_offset_scale_chroma = GOL_UE(v);
+    return 0;
 }
 
 static void
@@ -825,7 +840,10 @@ struct pps*hevc_parse_pps(struct bits_vec *v)
     }
     if (pps->pps_range_extension_flag) {
         // pps->pps_range_ext = calloc(1, sizeof(struct pps_range_extension));
-        parse_pps_range_extension(v, pps);
+        if (parse_pps_range_extension(v, pps)) {
+            hevc_free_pps(pps);
+            return NULL;
+        }
     }
     if (pps->pps_multilayer_extension_flag) {
         pps->pps_multilayer_ext = calloc(1, sizeof(struct pps_multilayer_extension));

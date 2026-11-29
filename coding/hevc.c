@@ -1005,7 +1005,8 @@ parse_slice_segment_header(struct bits_vec *v, struct hevc_nalu_header *headr,
         slice->slice_segment_header_extension_length = GOL_UE(v);
         uint64_t cur_pos = (v->ptr - v->start) * 8 + 7 - v->offset;
         uint8_t poc_reset_idc = 0;
-        if (pps->pps_multilayer_ext->poc_reset_info_present_flag ) {
+        if (pps->pps_multilayer_ext &&
+            pps->pps_multilayer_ext->poc_reset_info_present_flag) {
             poc_reset_idc = READ_BITS(v, 2);
         }
         if (poc_reset_idc != 0) {
@@ -1018,12 +1019,15 @@ parse_slice_segment_header(struct bits_vec *v, struct hevc_nalu_header *headr,
         //see (F-1)
         bool CraOrBlaPicFlag = (headr->nal_unit_type == BLA_W_LP || headr->nal_unit_type == BLA_N_LP ||
                 headr->nal_unit_type == BLA_W_RADL || headr->nal_unit_type == CRA_NUT);
+        /* without a vps extension vps_poc_lsb_aligned_flag is inferred
+         * to be 0 (F.7.4.3.1.1) */
+        int poc_lsb_aligned = vps->vps_ext ? vps->vps_ext->vps_poc_lsb_aligned_flag : 0;
         //see (F-55)
-        bool PocMsbValRequiredFlag = CraOrBlaPicFlag && 
-            (!vps->vps_ext->vps_poc_lsb_aligned_flag ||
-            (vps->vps_ext->vps_poc_lsb_aligned_flag && vps->NumDirectRefLayers[headr->nuh_layer_id] == 0));
+        bool PocMsbValRequiredFlag = CraOrBlaPicFlag &&
+            (!poc_lsb_aligned ||
+            (poc_lsb_aligned && vps->NumDirectRefLayers[headr->nuh_layer_id] == 0));
         uint8_t poc_msb_cycle_val_present_flag = 0;
-        if (!PocMsbValRequiredFlag && vps->vps_ext->vps_poc_lsb_aligned_flag) {
+        if (!PocMsbValRequiredFlag && poc_lsb_aligned) {
             poc_msb_cycle_val_present_flag = READ_BIT(v);
         }
         if (poc_msb_cycle_val_present_flag) {

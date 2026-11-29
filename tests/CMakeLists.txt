@@ -58,6 +58,15 @@ target_link_libraries(test_rans ffpic m)
 add_test(NAME test_rans COMMAND test_rans)
 
 
+set(NIC_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_nic.c)
+add_executable(test_nic ${NIC_TEST})
+target_include_directories(test_nic PRIVATE ${FFPIC_DIRS})
+target_compile_definitions(test_nic PRIVATE
+    TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_nic ffpic m)
+add_test(NAME test_nic COMMAND test_nic)
+
+
 set(JPG_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_jpg.c)
 add_executable(test_jpg ${JPG_TEST})
 target_include_directories(test_jpg PRIVATE ${FFPIC_DIRS})

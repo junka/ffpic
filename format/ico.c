@@ -272,12 +272,54 @@ ICO_info(FILE *f, struct pic* p)
     }
 }
 
+/* Write a one-entry icon whose image is a PNG stream (Vista and later),
+ * which keeps full 8 bit alpha.  The directory holds sizes as one byte
+ * each, 0 meaning 256, so larger pictures are refused. */
+static void
+ICO_encode(struct pic *p, const char *fname)
+{
+    if (p->width <= 0 || p->height <= 0 || p->width > 256 || p->height > 256) {
+        VERR(ico, "%dx%d: icons are at most 256x256", p->width, p->height);
+        return;
+    }
+    FILE *f = fopen(fname, "wb");
+    if (!f) {
+        VERR(ico, "cannot write %s", fname);
+        return;
+    }
+    struct ico_header head = {0, 1, 1};
+    struct ico_directory dir;
+    memset(&dir, 0, sizeof(dir));
+    dir.width = (uint8_t)(p->width & 0xFF);       /* 256 is stored as 0 */
+    dir.height = (uint8_t)(p->height & 0xFF);
+    dir.planes = 1;
+    dir.depth = 32;
+    dir.offset = sizeof(head) + sizeof(dir);
+    int ok = fwrite(&head, sizeof(head), 1, f) == 1 &&
+             fwrite(&dir, sizeof(dir), 1, f) == 1 &&
+             PNG_encode_stream(p, f) == 0;
+    long end = ok ? ftell(f) : -1;
+    if (end > (long)dir.offset) {
+        /* the PNG's length is known only now */
+        dir.size = (uint32_t)(end - (long)dir.offset);
+        ok = fseek(f, sizeof(head), SEEK_SET) == 0 &&
+             fwrite(&dir, sizeof(dir), 1, f) == 1;
+    } else {
+        ok = 0;
+    }
+    if (!ok) {
+        VERR(ico, "cannot encode %s", fname);
+    }
+    fclose(f);
+}
+
 static struct file_ops ico_ops = {
     .name = "ICO",
     .probe = ICO_probe,
     .load = ICO_load,
     .free = ICO_free,
     .info = ICO_info,
+    .encode = ICO_encode,
 };
 
 void 

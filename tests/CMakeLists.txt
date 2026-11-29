@@ -144,7 +144,7 @@ target_compile_definitions(test_fuzz_regress PRIVATE
 target_link_libraries(test_fuzz_regress ffpic m)
 add_test(NAME test_fuzz_regress COMMAND test_fuzz_regress)
 
-# BMP, PNG, JPEG, PNM, TGA and TIFF encoders and TIFF LZW, round tripped through our own decoders
+# every encoder (BMP, PNG, JPEG, PNM/PAM, TGA, TIFF, ICO, PSD) and TIFF LZW, round tripped through our own decoders
 set(ENCODE_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_encode.c)
 add_executable(test_encode ${ENCODE_TEST})
 target_include_directories(test_encode PRIVATE ${FFPIC_DIRS})

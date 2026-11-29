@@ -200,6 +200,9 @@ void PNG_init(void);
 /* decode a PNG from an open stream (closed on return), and free the result */
 struct pic *PNG_load_stream(FILE *f, int skip_flag);
 void PNG_free_pic(struct pic *p);
+/* write p as a complete PNG stream at f's current position (ICO entries
+ * embed one); returns 0 on success, -1 on failure */
+int PNG_encode_stream(struct pic *p, FILE *f);
 
 #ifdef __cplusplus
 }

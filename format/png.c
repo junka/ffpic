@@ -46,20 +46,20 @@ static void write_u32_be(FILE *f, uint32_t v){
     uint8_t b[4]={(uint8_t)(v>>24),(uint8_t)(v>>16),(uint8_t)(v>>8),(uint8_t)v};
     fwrite(b,1,4,f);
 }
-void PNG_encode(struct pic *p, const char *filename){
-    if(!p||!filename)return;
+/* write p as a whole PNG stream at f's position; 0 on success */
+int PNG_encode_stream(struct pic *p, FILE *f){
+    if(!p||!f)return -1;
     /* whatever layout the decoder produced, start from tight B,G,R,A and
      * write PNG's R,G,B(,A); alpha only when some pixel actually uses it */
     uint8_t *bgra=cs_to_bgra32(p->pixels,p->width,p->height,p->pitch,p->format);
-    if(!bgra){VERR(png,"cannot encode pixel format 0x%x",(unsigned)p->format);return;}
+    if(!bgra){VERR(png,"cannot encode pixel format 0x%x",(unsigned)p->format);return -1;}
     size_t npx=(size_t)p->width*p->height;
     int has_alpha=0;
     for(size_t i=0;i<npx&&!has_alpha;i++)has_alpha=bgra[i*4+3]!=0xFF;
     int channels=has_alpha?4:3;
     int color_type=has_alpha?TRUECOLOR_ALPHA:TRUECOLOR;
-    FILE *f=fopen(filename,"wb"); if(!f){VERR(png,"cannot open %s",filename);free(bgra);return;}
     int bpr=p->width*channels; int raw_len=(bpr+1)*p->height;
-    uint8_t *raw=malloc((size_t)raw_len); if(!raw){free(bgra);fclose(f);return;}
+    uint8_t *raw=malloc((size_t)raw_len); if(!raw){free(bgra);return -1;}
     for(int y=0;y<p->height;y++){
         uint8_t *dst=raw+(int64_t)(bpr+1)*y+1;
         const uint8_t *sp=bgra+(size_t)y*p->width*4;
@@ -157,9 +157,9 @@ void PNG_encode(struct pic *p, const char *filename){
 #endif
     }
     int cap=raw_len*4+64; if(cap<256)cap=256;
-    uint8_t *zb=malloc((size_t)cap); if(!zb){free(raw);fclose(f);return;}
+    uint8_t *zb=malloc((size_t)cap); if(!zb){free(raw);return -1;}
     int zl=deflate_encode_zlib(raw,raw_len,zb,cap); free(raw);
-    if(zl<=0){VERR(png,"deflate encode failed");free(zb);fclose(f);return;}
+    if(zl<=0){VERR(png,"deflate encode failed");free(zb);return -1;}
     const uint8_t sig[8]={0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a};
     fwrite(sig,1,8,f);
     uint32_t t=CHUNK_TYPE_IHDR;
@@ -187,6 +187,14 @@ void PNG_encode(struct pic *p, const char *filename){
     t=CHUNK_TYPE_IEND;
     write_u32_be(f,0);fwrite(&t,4,1,f);
     write_u32_be(f,chunk_crc(t,NULL,0));
+    return ferror(f)?-1:0;
+}
+
+void PNG_encode(struct pic *p, const char *filename){
+    if(!p||!filename)return;
+    FILE *f=fopen(filename,"wb");
+    if(!f){VERR(png,"cannot open %s",filename);return;}
+    if(PNG_encode_stream(p,f)<0)VERR(png,"cannot encode %s",filename);
     fclose(f);
 }
 

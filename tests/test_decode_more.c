@@ -1018,14 +1018,15 @@ emit_pnm_p7_rgb(void)
     return write_file("pnm_p7_rgb.pam", file, n + sizeof(body));
 }
 
-/* the pam black and white body takes the same packed rows as p4 */
+/* unlike p4, a pam black and white body is not packed: one byte per
+ * pixel, 0 black and 1 white (the MAXVAL) */
 static int
 emit_pnm_p7_bw(void)
 {
     static const char head[] =
         "P7\nWIDTH 2\nHEIGHT 2\nDEPTH 1\nMAXVAL 1\n"
         "TUPLTYPE BLACKANDWHITE\nENDHDR\n";
-    static const uint8_t body[] = {0xAA, 0x55};
+    static const uint8_t body[] = {0, 1, 1, 0};
     uint8_t file[128];
     size_t n = sizeof(head) - 1;
     memcpy(file, head, n);

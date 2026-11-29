@@ -196,10 +196,12 @@ lzw_decode_tiff(int legacy, int codesize, const uint8_t *raw,
     int code_len = codesize + 1;;
     int capacity = 1 << code_len;
     int dict_index = code_eoi + 1;
-    bool endian = big_endian(codesize, raw);
 
-    if (!raw || !dec)
-        return -1;
+    /* the variant is told from the first code, which needs two bytes; an
+     * empty or one byte strip decodes to nothing */
+    if (!raw || !dec || count < 2)
+        return raw && dec && count >= 0 ? 0 : -1;
+    bool endian = big_endian(codesize, raw);
 
     int pos = 0;
     int ii, tsize;

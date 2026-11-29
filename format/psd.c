@@ -320,12 +320,219 @@ PSD_info(FILE* f, struct pic* p)
     fprintf(f, "\tcomposite compression %s\n", s->compression ? "PackBits" : "raw");
 }
 
+/* PackBits one row: runs of three or more equal bytes as a repeat
+ * (-(n - 1), byte), the rest as literals (n - 1, bytes); both at most 128.
+ * Returns the bytes written; out needs n + (n + 127) / 128. */
+static size_t
+psd_packbits(const uint8_t *in, size_t n, uint8_t *out)
+{
+    size_t i = 0, o = 0;
+    while (i < n) {
+        size_t run = 1;
+        while (i + run < n && run < 128 && in[i + run] == in[i]) {
+            run++;
+        }
+        if (run >= 3) {
+            out[o++] = (uint8_t)(257 - run);
+            out[o++] = in[i];
+            i += run;
+            continue;
+        }
+        /* literal: up to where three equal bytes start */
+        size_t len = 0;
+        while (i + len < n && len < 128 &&
+               !(i + len + 2 < n && in[i + len] == in[i + len + 1] &&
+                 in[i + len] == in[i + len + 2])) {
+            len++;
+        }
+        out[o++] = (uint8_t)(len - 1);
+        memcpy(out + o, in + i, len);
+        o += len;
+        i += len;
+    }
+    return o;
+}
+
+static void
+psd_put_be(uint8_t *d, uint32_t v, int bytes)
+{
+    for (int i = bytes - 1; i >= 0; i--, v >>= 8) {
+        d[i] = (uint8_t)v;
+    }
+}
+
+/* Write a version 1, 8 bit RGB PSD.  An opaque picture is flat: the
+ * composite image only, empty colour mode data, image resources and layer
+ * sections.  A translucent one adds a fourth composite channel holding
+ * straight alpha and one layer carrying the same pixels (see below).
+ * Channels are stored as planes, PackBits compressed unless that comes
+ * out larger than raw. */
+static void
+PSD_encode(struct pic *p, const char *fname)
+{
+    if (p->width <= 0 || p->height <= 0 || p->width > 30000 || p->height > 30000) {
+        VERR(psd, "%dx%d: PSD pictures are at most 30000x30000", p->width,
+             p->height);
+        return;
+    }
+    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
+                                 p->format);
+    if (!bgra) {
+        VERR(psd, "cannot encode pixel format 0x%x", (unsigned)p->format);
+        return;
+    }
+    size_t w = (size_t)p->width, h = (size_t)p->height, npx = w * h;
+    int nchan = 3;
+    for (size_t i = 0; i < npx; i++) {
+        if (bgra[4 * i + 3] != 0xFF) {
+            nchan = 4;
+            break;
+        }
+    }
+    size_t nrows = (size_t)nchan * h;
+    size_t row_cap = w + (w + 127) / 128;
+    uint8_t *planes = malloc(npx * nchan);
+    uint8_t *packed = malloc(nrows * row_cap);
+    uint8_t *counts = malloc(nrows * 2);
+    FILE *f = NULL;
+    if (!planes || !packed || !counts) {
+        goto out;
+    }
+    /* R, G, B(, A) planes from B,G,R,A pixels */
+    static const int from[4] = {2, 1, 0, 3};
+    for (int c = 0; c < nchan; c++) {
+        for (size_t i = 0; i < npx; i++) {
+            planes[c * npx + i] = bgra[4 * i + from[c]];
+        }
+    }
+    size_t packed_len = 0, chan_packed[4] = {0};
+    for (size_t r = 0; r < nrows; r++) {
+        size_t n = psd_packbits(planes + r * w, w, packed + packed_len);
+        psd_put_be(counts + r * 2, (uint32_t)n, 2);
+        packed_len += n;
+        chan_packed[r / h] += n;
+    }
+    int rle = packed_len + nrows * 2 < npx * nchan;
+
+    uint8_t hdr[26 + 2 * 4];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "8BPS", 4);
+    psd_put_be(hdr + 4, 1, 2);               /* version */
+    psd_put_be(hdr + 12, (uint32_t)nchan, 2);
+    psd_put_be(hdr + 14, (uint32_t)h, 4);
+    psd_put_be(hdr + 18, (uint32_t)w, 4);
+    psd_put_be(hdr + 22, 8, 2);              /* bits per channel */
+    psd_put_be(hdr + 24, COLOR_MODE_RGB, 2);
+    /* then empty colour mode data and image resources (lengths of 0) */
+
+    /* A translucent picture also gets a layer section holding one layer,
+     * the picture itself with its transparency as channel -1, and a layer
+     * count of -1: the negative count tells Photoshop that the first alpha
+     * channel of the composite is the merged transparency, so both a layer
+     * aware reader and one that only reads the composite see alpha. */
+    static const int order[4] = {3, 0, 1, 2};    /* ids -1, 0, 1, 2 */
+    uint8_t rec[74];
+    size_t chan_len[4] = {0}, info_len = 0;
+    if (nchan == 4) {
+        memset(rec, 0, sizeof(rec));
+        psd_put_be(rec + 8, (uint32_t)h, 4);     /* top, left, bottom, right */
+        psd_put_be(rec + 12, (uint32_t)w, 4);
+        psd_put_be(rec + 16, 4, 2);
+        info_len = 2 + sizeof(rec);
+        for (int i = 0; i < 4; i++) {
+            int c = order[i];
+            chan_len[i] = 2 + (rle ? h * 2 + chan_packed[c] : npx);
+            if (chan_len[i] > UINT32_MAX || info_len > UINT32_MAX - chan_len[i]) {
+                VERR(psd, "%zux%zu is too large for a layer", w, h);
+                goto out;
+            }
+            psd_put_be(rec + 18 + i * 6, (uint32_t)(c == 3 ? 0xFFFF : c), 2);
+            psd_put_be(rec + 20 + i * 6, (uint32_t)chan_len[i], 4);
+            info_len += chan_len[i];
+        }
+        memcpy(rec + 42, "8BIMnorm", 8);         /* blend mode: normal */
+        rec[50] = 255;                           /* opacity */
+        rec[52] = 0x08;   /* flags: visible, bit 4 (unused) is meaningful */
+        psd_put_be(rec + 54, 16, 4);    /* extra: mask, blending, name */
+        /* rec + 58: empty mask data and blending ranges (lengths of 0) */
+        rec[66] = 7;                    /* the name, padded to 4 bytes */
+        memcpy(rec + 67, "Layer 0", 7);
+        info_len += info_len & 1;       /* padded to an even length */
+        if (info_len > UINT32_MAX - 8) {
+            goto out;
+        }
+    }
+
+    f = fopen(fname, "wb");
+    if (!f) {
+        VERR(psd, "cannot write %s", fname);
+        goto out;
+    }
+    int ok = fwrite(hdr, sizeof(hdr), 1, f) == 1;
+    uint8_t word[4];
+    if (nchan == 4) {
+        /* layer and mask section: layer info, then an empty global mask */
+        psd_put_be(word, (uint32_t)(4 + info_len + 4), 4);
+        ok = ok && fwrite(word, 4, 1, f) == 1;
+        psd_put_be(word, (uint32_t)info_len, 4);
+        ok = ok && fwrite(word, 4, 1, f) == 1;
+        psd_put_be(word, 0xFFFF, 2);             /* -1 layers */
+        ok = ok && fwrite(word, 2, 1, f) == 1 &&
+             fwrite(rec, sizeof(rec), 1, f) == 1;
+        size_t written = 2 + sizeof(rec);
+        for (int i = 0; ok && i < 4; i++) {
+            int c = order[i];
+            psd_put_be(word, rle ? 1 : 0, 2);
+            ok = fwrite(word, 2, 1, f) == 1;
+            if (ok && rle) {
+                size_t off = 0;
+                for (int k = 0; k < c; k++) {
+                    off += chan_packed[k];
+                }
+                ok = fwrite(counts + (size_t)c * h * 2, h * 2, 1, f) == 1 &&
+                     fwrite(packed + off, chan_packed[c], 1, f) == 1;
+            } else if (ok) {
+                ok = fwrite(planes + (size_t)c * npx, npx, 1, f) == 1;
+            }
+            written += chan_len[i];
+        }
+        memset(word, 0, sizeof(word));
+        if (ok && written < info_len) {
+            ok = fwrite(word, info_len - written, 1, f) == 1;
+        }
+        ok = ok && fwrite(word, 4, 1, f) == 1;   /* global layer mask */
+    } else {
+        memset(word, 0, sizeof(word));
+        ok = ok && fwrite(word, 4, 1, f) == 1;   /* no layer section */
+    }
+    psd_put_be(word, rle ? 1 : 0, 2);
+    ok = ok && fwrite(word, 2, 1, f) == 1;
+    if (ok && rle) {
+        ok = fwrite(counts, nrows * 2, 1, f) == 1 &&
+             fwrite(packed, packed_len, 1, f) == 1;
+    } else if (ok) {
+        ok = fwrite(planes, npx * nchan, 1, f) == 1;
+    }
+    if (!ok) {
+        VERR(psd, "short write to %s", fname);
+    }
+out:
+    if (f) {
+        fclose(f);
+    }
+    free(planes);
+    free(packed);
+    free(counts);
+    free(bgra);
+}
+
 static struct file_ops psd_ops = {
     .name = "PSD",
     .probe = PSD_probe,
     .load = PSD_load,
     .free = PSD_free,
     .info = PSD_info,
+    .encode = PSD_encode,
 };
 
 void PSD_init(void)

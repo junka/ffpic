@@ -38,7 +38,7 @@ JPEG as they do not require DCT or entropy coding.
 |  PBM  |            Full           | Portable BitMap (black/white) |
 |  PGM  |            Full           | Portable GrayMap |
 |  PPM  |            Full           | Portable PixelMap |
-|  PAM  |            Full           | Portable Arbitrary Map |
+|  PAM  |            Full           | Portable Arbitrary Map: every standard TUPLTYPE (BLACKANDWHITE, GRAYSCALE, RGB, each with or without alpha), MAXVAL up to 65535 |
 |  TGA  |            Full           | Truevision Targa |
 | TIFF  |            Full           | Tag Image File Format, little- (II) and big-endian (MM): 8-bit RGB / grey / bilevel strips, uncompressed, LZW or PackBits, horizontal predictor |
 |  JPG  |            Full           | JPEG: baseline, sequential and progressive, 8-bit, DC and AC Huffman tables |
@@ -59,7 +59,7 @@ below).
 
 #### Encoding Capability
 
-Six encoders ship:
+Eight encoders ship:
 
 - **BMP** (`BMP_encode`) — always writes a 32-bit uncompressed DIB (BI_RGB, bottom-up) with a 54-byte BITMAPINFOHEADER.
 - **JPEG** (`JPG_encode`) — baseline sequential (SOF0), 8-bit, three components (YCbCr 4:2:0),
@@ -68,7 +68,8 @@ Six encoders ship:
   absolute-sum row delta), LZ77 + stored block or **fixed Huffman** deflate only (dynamic
   Huffman encoding is not implemented), colour type 2 (or 6 when some pixel is translucent),
   no interlace.
-- **PNM** (`PNM_encode`, codec `pnm` or `ppm`) — binary PPM (P6, maxval 255); alpha is dropped.
+- **PNM** (`PNM_encode`, codec `pnm` or `ppm`) — binary PPM (P6, maxval 255) for an opaque picture,
+  PAM (P7, `TUPLTYPE RGB_ALPHA`) when some pixel is translucent.
 - **TGA** (`TGA_encode`) — true colour, bottom-up, 24-bit when every pixel is opaque and 32-bit
   with 8 alpha bits otherwise; RLE (type 10, packets kept within a row) when that is smaller,
   uncompressed (type 2) when not; with the TGA 2.0 footer.
@@ -76,7 +77,16 @@ Six encoders ship:
   unassociated alpha when some pixel is translucent), chunky, LZW (`lzw_encode_tiff` in
   `coding/lzw.c`) with the horizontal predictor, strips of about 8 KiB.
 
-All six take whatever layout the decoder produced (`cs_to_bgra32` in `utils/colorspace.c`
+- **ICO** (`ICO_encode`) — one entry holding a PNG stream (Vista and later), full 8-bit alpha; at most
+  256×256.
+- **PSD** (`PSD_encode`) — version 1, 8-bit RGB, PackBits when smaller than raw.  An opaque picture
+  is flat (composite only, empty colour mode, resource and layer sections).  A translucent one adds
+  a fourth composite channel with straight alpha and one layer holding the same pixels with its
+  transparency as channel −1; the layer count is written as −1, which per the spec marks the
+  composite's first alpha channel as the merged transparency.  ffmpeg decodes these exactly;
+  macOS ImageIO applies the alpha to the colours twice when it reads any PSD composite.
+
+All eight take whatever layout the decoder produced (`cs_to_bgra32` in `utils/colorspace.c`
 converts it), and `test_encode` round trips each through our own decoders.  Invoke them
 through the `transcode` helper:
 
@@ -87,9 +97,11 @@ through the `transcode` helper:
 ./transcode --codec ppm   some_input.jpg     # -> some_input.jpg_transcode.PNM
 ./transcode --codec tga   some_input.png     # -> some_input.png_transcode.TGA
 ./transcode --codec tiff  some_input.png     # -> some_input.png_transcode.TIFF
+./transcode --codec ico   icon_256.png       # -> icon_256.png_transcode.ICO
+./transcode --codec psd   some_input.png     # -> some_input.png_transcode.PSD
 ```
 
-There is no encoder for HEIF, AVIF, WEBP, GIF, EXR, JP2, PSD, or SVG — those are
+There is no encoder for HEIF, AVIF, WEBP, GIF, EXR, JP2, or SVG — those are
 decode-only in this tree.
 
 #### Quick Start / Build
@@ -125,7 +137,7 @@ After build, the main binaries land in the build directory:
 | `picinfo` | Probes the format, prints all container/header metadata, optionally skips pixel decode | `./picinfo [--skip_decode \| -s] path/to/file` |
 | `sdlshow` | Decodes one image and displays it in a SDL3 window — small images (<180×60) are centred inside a 480×360 canvas, larger images use their native dimensions; animations run to exhaustion | `./sdlshow path/to/file` |
 | `transbmp` | Decodes one image and writes it to a 32-bit BMP (same directory, same name) | `./transbmp path/to/file` |
-| `transcode` | Decodes one image and re-encodes it through a named encoder (see Encoding Capability above) | `./transcode --codec <bmp\|jpg\|png\|ppm\|tga\|tiff> path/to/file` |
+| `transcode` | Decodes one image and re-encodes it through a named encoder (see Encoding Capability above) | `./transcode --codec <bmp\|jpg\|png\|ppm\|tga\|tiff\|ico\|psd> path/to/file` |
 
 Run the unit test suite with ctest (only after `-DBUILD_TESTING=ON`; the registered suite is
 19 tests, including `test_tile_map` — a math-only unit test for HEVC CT-address remapping that

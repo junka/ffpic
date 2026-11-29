@@ -7836,6 +7836,7 @@ static int parse_slice_segment_layer(struct hevc_nalu_header *headr,
             .ss_x = sub_w == 2,
             .ss_y = sub_h == 2,
             .bitdepth = sps->BitDepthY,
+            .chroma_bitdepth = sps->BitDepthC,
             .full_range = full_range,
             .matrix_coeffs = matrix_coeffs,
         };

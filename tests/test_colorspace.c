@@ -248,9 +248,40 @@ test_attach_alpha(void)
     return 0;
 }
 
+/* Chroma coded at a higher bit depth than luma (bit_depth_chroma_minus8
+ * differs): 10 bit chroma four times the 8 bit value converts the same. */
+static int
+test_yuv_chroma_depth(void)
+{
+    int16_t y[4] = {16, 100, 180, 235};
+    int16_t u8[1] = {90}, v8[1] = {200};
+    int16_t u10[1] = {90 * 4}, v10[1] = {200 * 4};
+    uint8_t a[16], b[16];
+    struct cs_yuv_planes in = {
+        .y = y, .u = u8, .v = v8, .y_stride = 2, .uv_stride = 1,
+        .ss_x = 1, .ss_y = 1, .bitdepth = 8, .matrix_coeffs = 1,
+    };
+    cs_yuv_to_bgra(a, 8, 2, 2, 0, &in);
+    in.u = u10;
+    in.v = v10;
+    in.chroma_bitdepth = 10;
+    cs_yuv_to_bgra(b, 8, 2, 2, 0, &in);
+    for (int i = 0; i < 16; i++) {
+        if (abs(a[i] - b[i]) > 1) {
+            printf("yuv chroma depth: byte %d is %d, 8 bit chroma gives %d\n",
+                   i, b[i], a[i]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int
 main(void)
 {
+    if (test_yuv_chroma_depth()) {
+        return -1;
+    }
     if (test_attach_alpha()) {
         return -1;
     }

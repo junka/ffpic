@@ -792,14 +792,17 @@ cs_yuv_to_bgra(uint8_t *dst, int pitch, int width, int height, int wide,
      * depth linearly. */
     float y_scale = in->full_range ? out_max / max
                                    : out_max / (219 << (bd - 8));
-    float c_scale = in->full_range ? out_max / max
-                                   : out_max / (224 << (bd - 8));
+    /* chroma may be coded at another bit depth than luma */
+    int bdc = in->chroma_bitdepth ? in->chroma_bitdepth : bd;
+    int maxc = (1 << bdc) - 1;
+    float c_scale = in->full_range ? out_max / maxc
+                                   : out_max / (224 << (bdc - 8));
     float y_offset = in->full_range ? 0.0f : -(16 << (bd - 8)) * y_scale;
     float rv = 2.0f * (1.0f - kr) * c_scale;
     float bu = 2.0f * (1.0f - kb) * c_scale;
     float gu = 2.0f * kb * (1.0f - kb) / (1.0f - kr - kb) * c_scale;
     float gv = 2.0f * kr * (1.0f - kr) / (1.0f - kr - kb) * c_scale;
-    int dc = 1 << (bd - 1);
+    int dc = 1 << (bdc - 1);
 
     for (int y = 0; y < height; y++) {
         const int16_t *Y = in->y + (size_t)y * in->y_stride;

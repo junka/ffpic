@@ -136,8 +136,9 @@ test_conversion_bounds(void)
     memset(dst, 0xAA, (size_t)pitch * HEIGHT + GUARD);
 
     struct cs_yuv_planes in = {
-        planes, planes + size, planes + size * 3 / 2, y_stride, uv_stride,
-        1, 1, 8, 0, 2,
+        .y = planes, .u = planes + size, .v = planes + size * 3 / 2,
+        .y_stride = y_stride, .uv_stride = uv_stride,
+        .ss_x = 1, .ss_y = 1, .bitdepth = 8, .matrix_coeffs = 2,
     };
     cs_yuv_to_bgra(dst, pitch, WIDTH, HEIGHT, 0, &in);
 
@@ -178,7 +179,9 @@ check_convert(const char *name, int y, int u, int v, int full_range,
     cr[0] = (int16_t)v;
 
     struct cs_yuv_planes in = {
-        luma, cb, cr, W, 1, 1, 1, 8, full_range, matrix,
+        .y = luma, .u = cb, .v = cr, .y_stride = W, .uv_stride = 1,
+        .ss_x = 1, .ss_y = 1, .bitdepth = 8, .full_range = full_range,
+        .matrix_coeffs = matrix,
     };
     cs_yuv_to_bgra(dst, PITCH, W, H, 0, &in);
     if (dst[0] != want_b || dst[1] != want_g || dst[2] != want_r ||

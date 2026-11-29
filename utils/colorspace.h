@@ -20,6 +20,7 @@ struct cs_yuv_planes {
     int y_stride, uv_stride;    /* in samples */
     int ss_x, ss_y;
     int bitdepth;
+    int chroma_bitdepth;        /* 0: same as bitdepth */
     int full_range;
     int matrix_coeffs;          /* ITU-T H.273 */
 };

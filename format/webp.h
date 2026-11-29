@@ -266,7 +266,8 @@ enum TransformType {
     COLOR_INDEXING_TRANSFORM = 3,
 };
 
-#define MAX_PARTI_NUM (4)
+/* VP8 codes log2 of the token partition count in 2 bits: 1, 2, 4 or 8 */
+#define MAX_PARTI_NUM (8)
 
 struct partition {
     uint32_t start;     // offset in the file

@@ -894,6 +894,15 @@ read_sof(JPG *j, FILE *f)
         VDBG(jpg, "cid %d vertical %d, horizon %d, quatation id %d",
              j->sof.colors[i].cid, j->sof.colors[i].vertical,
              j->sof.colors[i].horizontal, j->sof.colors[i].qt_id);
+        /* the spec allows 1..4, but an MCU is rebuilt in a buffer of four
+         * blocks per component and the colour conversion takes at most two
+         * luma blocks across, so only 1 and 2 are decoded */
+        if (j->sof.colors[i].horizontal < 1 || j->sof.colors[i].horizontal > 2 ||
+            j->sof.colors[i].vertical < 1 || j->sof.colors[i].vertical > 2) {
+            VERR(jpg, "component %d sampling %dx%d not supported", i,
+                 j->sof.colors[i].horizontal, j->sof.colors[i].vertical);
+            return -1;
+        }
     }
     return 0;
 }

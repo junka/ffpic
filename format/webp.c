@@ -438,24 +438,34 @@ read_token_partition(WEBP *w, struct bool_dec *br, FILE *f)
     */
 
     uint8_t size[3 * MAX_PARTI_NUM];
+    memset(size, 0, sizeof(size));
     if (num) {
         FFREAD_IGNORE(size, 3, num, f);
     }
-    uint32_t next_part = ftell(f);
+    long here = ftell(f);
+    fseek(f, 0, SEEK_END);
+    long end = ftell(f);
+    if (here < 0 || here > end) {
+        here = end;
+    }
+    /* a damaged file can declare partitions past its end: each one gets
+     * at most what is left, so the last one never goes negative */
+    uint32_t next_part = (uint32_t)here;
     for (int i = 0; i < num; i ++)
     {
-        int partsize = size[i*3] | size[i*3 + 1] << 8 | size[i*3 + 2] << 16;
-        VDBG(webp, "partsize %d", partsize);
+        uint32_t partsize = size[i*3] | size[i*3 + 1] << 8 | (uint32_t)size[i*3 + 2] << 16;
+        VDBG(webp, "partsize %u", partsize);
+        if (partsize > (uint32_t)end - next_part) {
+            partsize = (uint32_t)end - next_part;
+        }
         w->p[i].start = next_part;
         w->p[i].len = partsize;
-
-        fseek(f, partsize, SEEK_CUR);
-        next_part = ftell(f);
+        next_part += partsize;
     }
     w->p[num].start = next_part;
-    fseek(f, 0, SEEK_END);
-    w->p[num].len = ftell(f) - next_part; 
+    w->p[num].len = (uint32_t)end - next_part;
     w->k.nbr_partitions = num + 1;
+    /* leave the stream at the end, where the old partition walk left it */
 }
 
 static void read_dequantization(WEBP *w, struct vp8_key_frame_header *kh,
@@ -1979,10 +1989,18 @@ int WEBP_read_frame(WEBP *w, FILE *f)
         calculate_filter_control_parameter(w, i, 1);
     }
     for (int i = 0; i < w->k.nbr_partitions; i++) {
-        uint8_t *parts = malloc(w->p[i].len);
+        /* never empty, and zeroed where a short read leaves a gap */
+        uint8_t *parts = calloc(1, w->p[i].len ? w->p[i].len : 1);
+        if (!parts) {
+            for (int k = 0; k < i; k++) {
+                bool_dec_free(bt[k]);
+            }
+            bool_dec_free(first_bt);
+            return -1;
+        }
         fseek(f, w->p[i].start, SEEK_SET);
         FFREAD_IGNORE(parts, 1, w->p[i].len, f);
-        VDBG(webp, "part %d: len %d, 0x%x", i, w->p[i].len, parts[0]);
+        VDBG(webp, "part %d: len %u, 0x%x", i, w->p[i].len, parts[0]);
         // hexdump(stdout, "partitions", parts, 120);
         bt[i] = bool_dec_init(parts, w->p[i].len);
     }

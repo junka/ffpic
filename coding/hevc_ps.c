@@ -620,6 +620,14 @@ parse_pps_range_extension(struct bits_vec *v, struct pps *pps)
     }
     pps_range->log2_sao_offset_scale_luma = GOL_UE(v);
     pps_range->log2_sao_offset_scale_chroma = GOL_UE(v);
+    /* 7.4.3.3.2: 0..Max(0, BitDepth - 10), and bit depths stop at 16 */
+    if (pps_range->log2_sao_offset_scale_luma > 6 ||
+        pps_range->log2_sao_offset_scale_chroma > 6) {
+        VERR(hevc, "log2_sao_offset_scale %u / %u out of range",
+             pps_range->log2_sao_offset_scale_luma,
+             pps_range->log2_sao_offset_scale_chroma);
+        return -EINVAL;
+    }
     return 0;
 }
 
@@ -2392,8 +2400,10 @@ void hevc_free_pps(struct pps *pps)
 {
     if (pps->pps_3d_ext)
         free(pps->pps_3d_ext);
-    if (pps->pps_multilayer_ext)
+    if (pps->pps_multilayer_ext) {
+        free(pps->pps_multilayer_ext->color_map);
         free(pps->pps_multilayer_ext);
+    }
     if (pps->MinTbAddrZs) {
         for (int j = 0; j < pps->MinTbAddrZsWidth; j++)
             free(pps->MinTbAddrZs[j]);

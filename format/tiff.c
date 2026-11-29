@@ -128,10 +128,29 @@ read_ifd(TIFF *t, FILE *f)
 }
 
 static void
-read_string_from_de(struct tiff_directory_entry *de, char* str)
+read_string_from_de(uint16_t byteorder, struct tiff_directory_entry *de,
+                    char *str)
 {
-    int l = get_tag_type_size(de->type) * de->num;
-    memcpy(str, de->value, l>MAX_DESC_LEN-1 ? MAX_DESC_LEN-1 : l);
+    uint64_t l = (uint64_t)get_tag_type_size(de->type) * de->num;
+    uint8_t inl[4];
+    const uint8_t *src = de->value;
+    if (l <= 4) {
+        /* values that fit are kept in the offset field itself; BYTEORDER
+         * turned it into a number, put the bytes back in file order */
+        for (int i = 0; i < 4; i++) {
+            int sh = byteorder == 0x4D4D ? 24 - 8 * i : 8 * i;
+            inl[i] = (uint8_t)(de->offset >> sh);
+        }
+        src = inl;
+    } else if (!src) {
+        l = 0;                          /* read_de dropped the values */
+    }
+    if (l > MAX_DESC_LEN - 1) {
+        l = MAX_DESC_LEN - 1;
+    }
+    if (l) {
+        memcpy(str, src, l);
+    }
     str[l] = '\0';
 }
 
@@ -436,7 +455,8 @@ tiff_compose_image_from_de(TIFF *t)
                     VDBG(tiff, "TID_PREDICTOR %d", t->ifd[i].predictor);
                     break;
                 case TID_IMAGEDESCRIPTION:
-                    read_string_from_de(&t->ifd[i].de[j], t->ifd[i].description);
+                    read_string_from_de(t->ifh.byteorder, &t->ifd[i].de[j],
+                                        t->ifd[i].description);
                     break;
                 default:
                     VDBG(tiff, "TAG %d TYPE %d", t->ifd[i].de[j].tag, t->ifd[i].de[j].type);

@@ -1875,16 +1875,13 @@ packed_apply_transforms(const struct iprp_box *iprp, uint32_t item_id,
 static uint32_t
 media_rd32(const uint8_t *p, int le)
 {
-    return le ? (uint32_t)p[0] | (uint32_t)p[1] << 8 |
-                (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24
-              : (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
-                (uint32_t)p[2] << 8 | (uint32_t)p[3];
+    return le ? rd_le32(p) : rd_be32(p);
 }
 
 static uint16_t
 media_rd16(const uint8_t *p, int le)
 {
-    return le ? (uint16_t)(p[0] | p[1] << 8) : (uint16_t)(p[0] << 8 | p[1]);
+    return le ? rd_le16(p) : rd_be16(p);
 }
 
 /* The Exif item is a 4 byte TIFF header offset followed by the TIFF stream.

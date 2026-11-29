@@ -4,6 +4,7 @@
 #include <string.h>
 #include <errno.h>
 
+#include "byteorder.h"
 #include "file.h"
 #include "mfile.h"
 #include "tiff.h"
@@ -553,32 +554,18 @@ tw_reserve(struct tiff_wbuf *w, size_t more)
     return 0;
 }
 
-static void
-tw_put16(uint8_t *d, uint32_t v)
-{
-    d[0] = (uint8_t)v;
-    d[1] = (uint8_t)(v >> 8);
-}
-
-static void
-tw_put32(uint8_t *d, uint32_t v)
-{
-    tw_put16(d, v & 0xFFFF);
-    tw_put16(d + 2, v >> 16);
-}
-
 /* one IFD entry; a value of at most 4 bytes is stored in the entry, a
  * longer one at ext, which the caller has already written */
 static void
 tw_entry(uint8_t *e, uint16_t tag, uint16_t type, uint32_t num, uint32_t val)
 {
-    tw_put16(e, tag);
-    tw_put16(e + 2, type);
-    tw_put32(e + 4, num);
+    wr_le16(e, tag);
+    wr_le16(e + 2, type);
+    wr_le32(e + 4, num);
     if (type == TAG_SHORT && num == 1) {
-        tw_put32(e + 8, val & 0xFFFF);
+        wr_le32(e + 8, val & 0xFFFF);
     } else {
-        tw_put32(e + 8, val);
+        wr_le32(e + 8, val);
     }
 }
 
@@ -666,26 +653,26 @@ TIFF_encode(const struct enc_image *im, FILE *f)
     if (ok) {
         uint32_t bps_at = (uint32_t)out.n;
         for (uint32_t i = 0; i < spp; i++) {
-            tw_put16(out.p + out.n, 8);
+            wr_le16(out.p + out.n, 8);
             out.n += 2;
         }
         uint32_t res_at = (uint32_t)out.n;
-        tw_put32(out.p + out.n, 72);
-        tw_put32(out.p + out.n + 4, 1);
+        wr_le32(out.p + out.n, 72);
+        wr_le32(out.p + out.n + 4, 1);
         out.n += 8;    /* X and Y resolution share the one 72/1 */
         uint32_t offs_at = offs[0], cnts_at = cnts[0];
         if (nstrips > 1) {
             offs_at = (uint32_t)out.n;
             for (uint32_t i = 0; i < nstrips; i++, out.n += 4) {
-                tw_put32(out.p + out.n, offs[i]);
+                wr_le32(out.p + out.n, offs[i]);
             }
             cnts_at = (uint32_t)out.n;
             for (uint32_t i = 0; i < nstrips; i++, out.n += 4) {
-                tw_put32(out.p + out.n, cnts[i]);
+                wr_le32(out.p + out.n, cnts[i]);
             }
         }
 
-        tw_put32(out.p + 4, (uint32_t)out.n);
+        wr_le32(out.p + 4, (uint32_t)out.n);
         uint8_t *ifd = out.p + out.n;
         uint8_t *e = ifd + 2;
         /* entries in ascending tag order, as TIFF requires */
@@ -707,8 +694,8 @@ TIFF_encode(const struct enc_image *im, FILE *f)
             /* 2: unassociated alpha */
             tw_entry(e, TID_EXTRASAMPLES, TAG_SHORT, 1, 2), e += 12;
         }
-        tw_put16(ifd, (uint32_t)((e - ifd - 2) / 12));
-        tw_put32(e, 0);    /* no next IFD */
+        wr_le16(ifd, (uint32_t)((e - ifd - 2) / 12));
+        wr_le32(e, 0);    /* no next IFD */
         out.n = (size_t)(e + 4 - out.p);
     }
 

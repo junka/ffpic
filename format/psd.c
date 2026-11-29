@@ -4,6 +4,7 @@
 #include <string.h>
 #include <errno.h>
 
+#include "byteorder.h"
 #include "colorspace.h"
 #include "mfile.h"
 #include "file.h"
@@ -42,12 +43,6 @@ static void PSD_free(struct pic* p);
  *   then the image data: a compression word (0 raw, 1 PackBits) and every
  *   channel as a plane, row by row, a PackBits image first listing the
  *   byte count of each row of each channel. */
-
-static uint32_t
-psd_be32(const uint8_t *b)
-{
-    return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
-}
 
 /* expand one PackBits row; returns 0 when it filled dst exactly */
 static int
@@ -165,8 +160,8 @@ PSD_load(const char* filename, int skip_flag UNUSED)
     memcpy(&s->h.signature, hdr, 4);
     s->h.version = (uint16_t)(hdr[4] << 8 | hdr[5]);
     s->h.chan_num = (uint16_t)(hdr[12] << 8 | hdr[13]);
-    s->h.height = psd_be32(hdr + 14);
-    s->h.width = psd_be32(hdr + 18);
+    s->h.height = rd_be32(hdr + 14);
+    s->h.width = rd_be32(hdr + 18);
     s->h.depth = (uint16_t)(hdr[22] << 8 | hdr[23]);
     s->h.mode = (uint16_t)(hdr[24] << 8 | hdr[25]);
 
@@ -189,7 +184,7 @@ PSD_load(const char* filename, int skip_flag UNUSED)
     if (fread(len4, 4, 1, f) != 1) {
         goto fail;
     }
-    s->color.length = psd_be32(len4);
+    s->color.length = rd_be32(len4);
     if (s->color.length > file_size - (uint64_t)ftell(f) ||
         (mode == 2 && s->color.length != 768)) {
         goto fail;
@@ -207,7 +202,7 @@ PSD_load(const char* filename, int skip_flag UNUSED)
         if (fread(len4, 4, 1, f) != 1) {
             goto fail;
         }
-        uint32_t len = psd_be32(len4);
+        uint32_t len = rd_be32(len4);
         if (len > file_size - (uint64_t)ftell(f)) {
             goto fail;
         }
@@ -353,14 +348,6 @@ psd_packbits(const uint8_t *in, size_t n, uint8_t *out)
     return o;
 }
 
-static void
-psd_put_be(uint8_t *d, uint32_t v, int bytes)
-{
-    for (int i = bytes - 1; i >= 0; i--, v >>= 8) {
-        d[i] = (uint8_t)v;
-    }
-}
-
 /* Write a version 1, 8 bit RGB PSD.  An opaque picture is flat: the
  * composite image only, empty colour mode data, image resources and layer
  * sections.  A translucent one adds a fourth composite channel holding
@@ -403,7 +390,7 @@ PSD_encode(const struct enc_image *im, FILE *f)
     size_t packed_len = 0, chan_packed[4] = {0};
     for (size_t r = 0; r < nrows; r++) {
         size_t n = psd_packbits(planes + r * w, w, packed + packed_len);
-        psd_put_be(counts + r * 2, (uint32_t)n, 2);
+        wr_be16(counts + r * 2, (uint32_t)n);
         packed_len += n;
         chan_packed[r / h] += n;
     }
@@ -412,12 +399,12 @@ PSD_encode(const struct enc_image *im, FILE *f)
     uint8_t hdr[26 + 2 * 4];
     memset(hdr, 0, sizeof(hdr));
     memcpy(hdr, "8BPS", 4);
-    psd_put_be(hdr + 4, 1, 2);               /* version */
-    psd_put_be(hdr + 12, (uint32_t)nchan, 2);
-    psd_put_be(hdr + 14, (uint32_t)h, 4);
-    psd_put_be(hdr + 18, (uint32_t)w, 4);
-    psd_put_be(hdr + 22, 8, 2);              /* bits per channel */
-    psd_put_be(hdr + 24, COLOR_MODE_RGB, 2);
+    wr_be16(hdr + 4, 1);               /* version */
+    wr_be16(hdr + 12, (uint32_t)nchan);
+    wr_be32(hdr + 14, (uint32_t)h);
+    wr_be32(hdr + 18, (uint32_t)w);
+    wr_be16(hdr + 22, 8);              /* bits per channel */
+    wr_be16(hdr + 24, COLOR_MODE_RGB);
     /* then empty colour mode data and image resources (lengths of 0) */
 
     /* A translucent picture also gets a layer section holding one layer,
@@ -430,9 +417,9 @@ PSD_encode(const struct enc_image *im, FILE *f)
     size_t chan_len[4] = {0}, info_len = 0;
     if (nchan == 4) {
         memset(rec, 0, sizeof(rec));
-        psd_put_be(rec + 8, (uint32_t)h, 4);     /* top, left, bottom, right */
-        psd_put_be(rec + 12, (uint32_t)w, 4);
-        psd_put_be(rec + 16, 4, 2);
+        wr_be32(rec + 8, (uint32_t)h);     /* top, left, bottom, right */
+        wr_be32(rec + 12, (uint32_t)w);
+        wr_be16(rec + 16, 4);
         info_len = 2 + sizeof(rec);
         for (int i = 0; i < 4; i++) {
             int c = order[i];
@@ -442,14 +429,14 @@ PSD_encode(const struct enc_image *im, FILE *f)
                 rc = -EINVAL;
                 goto out;
             }
-            psd_put_be(rec + 18 + i * 6, (uint32_t)(c == 3 ? 0xFFFF : c), 2);
-            psd_put_be(rec + 20 + i * 6, (uint32_t)chan_len[i], 4);
+            wr_be16(rec + 18 + i * 6, (uint32_t)(c == 3 ? 0xFFFF : c));
+            wr_be32(rec + 20 + i * 6, (uint32_t)chan_len[i]);
             info_len += chan_len[i];
         }
         memcpy(rec + 42, "8BIMnorm", 8);         /* blend mode: normal */
         rec[50] = 255;                           /* opacity */
         rec[52] = 0x08;   /* flags: visible, bit 4 (unused) is meaningful */
-        psd_put_be(rec + 54, 16, 4);    /* extra: mask, blending, name */
+        wr_be32(rec + 54, 16);    /* extra: mask, blending, name */
         /* rec + 58: empty mask data and blending ranges (lengths of 0) */
         rec[66] = 7;                    /* the name, padded to 4 bytes */
         memcpy(rec + 67, "Layer 0", 7);
@@ -465,17 +452,17 @@ PSD_encode(const struct enc_image *im, FILE *f)
     uint8_t word[4];
     if (nchan == 4) {
         /* layer and mask section: layer info, then an empty global mask */
-        psd_put_be(word, (uint32_t)(4 + info_len + 4), 4);
+        wr_be32(word, (uint32_t)(4 + info_len + 4));
         ok = ok && fwrite(word, 4, 1, f) == 1;
-        psd_put_be(word, (uint32_t)info_len, 4);
+        wr_be32(word, (uint32_t)info_len);
         ok = ok && fwrite(word, 4, 1, f) == 1;
-        psd_put_be(word, 0xFFFF, 2);             /* -1 layers */
+        wr_be16(word, 0xFFFF);             /* -1 layers */
         ok = ok && fwrite(word, 2, 1, f) == 1 &&
              fwrite(rec, sizeof(rec), 1, f) == 1;
         size_t written = 2 + sizeof(rec);
         for (int i = 0; ok && i < 4; i++) {
             int c = order[i];
-            psd_put_be(word, rle ? 1 : 0, 2);
+            wr_be16(word, rle ? 1 : 0);
             ok = fwrite(word, 2, 1, f) == 1;
             if (ok && rle) {
                 size_t off = 0;
@@ -498,7 +485,7 @@ PSD_encode(const struct enc_image *im, FILE *f)
         memset(word, 0, sizeof(word));
         ok = ok && fwrite(word, 4, 1, f) == 1;   /* no layer section */
     }
-    psd_put_be(word, rle ? 1 : 0, 2);
+    wr_be16(word, rle ? 1 : 0);
     ok = ok && fwrite(word, 2, 1, f) == 1;
     if (ok && rle) {
         ok = fwrite(counts, nrows * 2, 1, f) == 1 &&

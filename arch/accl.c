@@ -18,7 +18,17 @@ TAILQ_HEAD(accl_ops_list, accl_ops);
 
 static struct accl_ops_list ops_list = TAILQ_HEAD_INITIALIZER(ops_list);
 
+/* A backend registers on every successful init, and accl_ops_init() runs
+ * again after accl_ops_uninit().  Inserting an entry that is already on the
+ * list would link it to itself, so a second registration is a no-op. */
 void accl_ops_register(struct accl_ops *ops) {
+  struct accl_ops *o;
+
+  TAILQ_FOREACH(o, &ops_list, next) {
+    if (o == ops) {
+      return;
+    }
+  }
   TAILQ_INSERT_TAIL(&ops_list, ops, next);
 }
 

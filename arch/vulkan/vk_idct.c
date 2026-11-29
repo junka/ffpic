@@ -17,6 +17,7 @@
     PFN(vkEnumerateInstanceExtensionProperties) \
     PFN(vkGetInstanceProcAddr) \
     PFN(vkMapMemory) \
+    PFN(vkInvalidateMappedMemoryRanges) \
     PFN(vkUnmapMemory) \
     PFN(vkGetBufferMemoryRequirements) \
     PFN(vkGetPhysicalDeviceMemoryProperties) \
@@ -93,6 +94,7 @@
 struct vk_buff {
     VkBuffer buffer;
     VkDeviceMemory memory;
+    VkMemoryPropertyFlags flags;    /* of the memory type it ended up in */
 };
 
 struct vk_priv {
@@ -110,7 +112,7 @@ struct vk_priv {
     VkDescriptorSetLayout descriptorSetLayout;
     VkCommandBuffer cmdbuffer;
 
-    struct vk_buff b[3];
+    struct vk_buff b[2];            /* coefficients in, result out */
 #define PFN(name) PFN_##name name;
     VK_FUNCTION_LIST
 #undef PFN
@@ -136,7 +138,10 @@ vulkan_debug_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
 }
 
 
-static struct vk_buff createbuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkPhysicalDevice phydev, uint32_t qid, VkMemoryPropertyFlags requireProperties) {
+/* The memory goes in the first type that has all of `prefer`, else in the
+ * first that has all of `require`.  The flags of the type it got are kept, so
+ * the caller knows whether reads have to be invalidated. */
+static struct vk_buff createbuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkPhysicalDevice phydev, uint32_t qid, VkMemoryPropertyFlags prefer, VkMemoryPropertyFlags require) {
     VkBufferCreateInfo bufferInfo = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size,
@@ -145,7 +150,7 @@ static struct vk_buff createbuffer(VkDeviceSize size, VkBufferUsageFlags usage, 
         .queueFamilyIndexCount = 1,
         .pQueueFamilyIndices = &qid,
     };
-    struct vk_buff b = {NULL, NULL};
+    struct vk_buff b = {VK_NULL_HANDLE, VK_NULL_HANDLE, 0};
     if (priv.vkCreateBuffer(priv.device, &bufferInfo, NULL, &b.buffer) != VK_SUCCESS) {
         printf("fail to create vk buffer\n");
         return b;
@@ -158,42 +163,50 @@ static struct vk_buff createbuffer(VkDeviceSize size, VkBufferUsageFlags usage, 
     priv.vkGetPhysicalDeviceMemoryProperties(phydev, &memoryProperties);
     
     int32_t memoryTypeIndex = -1;
-    for (uint32_t index = 0; index < memoryProperties.memoryTypeCount; ++index) {
-        if (((memRequirements.memoryTypeBits & (1 << index))) &&
-            ((memoryProperties.memoryTypes[index].propertyFlags & requireProperties) == requireProperties)) {
-            memoryTypeIndex = index;
-            break;
+    const VkMemoryPropertyFlags wanted[2] = {prefer, require};
+    for (int w = 0; w < 2 && memoryTypeIndex < 0; w++) {
+        for (uint32_t index = 0; index < memoryProperties.memoryTypeCount; ++index) {
+            if (((memRequirements.memoryTypeBits & (1u << index))) &&
+                ((memoryProperties.memoryTypes[index].propertyFlags & wanted[w]) == wanted[w])) {
+                memoryTypeIndex = (int32_t)index;
+                break;
+            }
         }
+    }
+    if (memoryTypeIndex < 0) {
+        printf("no host visible memory for a vk buffer\n");
+        priv.vkDestroyBuffer(priv.device, b.buffer, NULL);
+        b.buffer = VK_NULL_HANDLE;
+        return b;
     }
 
     VkMemoryAllocateInfo allocateInfo = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = memRequirements.size,
-        .memoryTypeIndex = memoryTypeIndex,
+        .memoryTypeIndex = (uint32_t)memoryTypeIndex,
     };
-    priv.vkAllocateMemory(priv.device, &allocateInfo, NULL, &b.memory);
-
-    priv.vkBindBufferMemory(priv.device, b.buffer, b.memory, 0);
+    if (priv.vkAllocateMemory(priv.device, &allocateInfo, NULL, &b.memory) != VK_SUCCESS ||
+        priv.vkBindBufferMemory(priv.device, b.buffer, b.memory, 0) != VK_SUCCESS) {
+        printf("fail to allocate vk buffer memory\n");
+        if (b.memory != VK_NULL_HANDLE) {
+            priv.vkFreeMemory(priv.device, b.memory, NULL);
+            b.memory = VK_NULL_HANDLE;
+        }
+        priv.vkDestroyBuffer(priv.device, b.buffer, NULL);
+        b.buffer = VK_NULL_HANDLE;
+        return b;
+    }
+    b.flags = memoryProperties.memoryTypes[memoryTypeIndex].propertyFlags;
 
     return b;
 }
 
 void vulkan_idct_4x4(int16_t *in, int bitdepth)
 {
-    const int16_t transMatrix[16] = {
-        29, 55, 74, 84,
-        74, 74, 0, -74,
-        84, -29, -74, 55,
-        55, -84, 74, -29
-    };
     void *data;
     priv.vkMapMemory(priv.device, priv.b[0].memory, 0, VK_WHOLE_SIZE, 0, &data);
     memcpy(data, in, 16 * sizeof(int16_t));
     priv.vkUnmapMemory(priv.device, priv.b[0].memory);
-
-    priv.vkMapMemory(priv.device, priv.b[1].memory, 0, VK_WHOLE_SIZE, 0, &data);
-    memcpy(data, transMatrix, 16 * sizeof(int16_t));
-    priv.vkUnmapMemory(priv.device, priv.b[1].memory);
 
     VkCommandBufferBeginInfo beginInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -215,9 +228,20 @@ void vulkan_idct_4x4(int16_t *in, int bitdepth)
     priv.vkQueueSubmit(priv.computeQueue, 1, &submitInfo, NULL);
     priv.vkQueueWaitIdle(priv.computeQueue);
 
-    priv.vkMapMemory(priv.device, priv.b[2].memory, 0, VK_WHOLE_SIZE, 0, &data);
+    priv.vkMapMemory(priv.device, priv.b[1].memory, 0, VK_WHOLE_SIZE, 0, &data);
+    /* cached but not coherent memory may still hold what the CPU saw before
+     * the dispatch; the whole range from 0 is always atom aligned */
+    if (!(priv.b[1].flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = priv.b[1].memory,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        priv.vkInvalidateMappedMemoryRanges(priv.device, 1, &range);
+    }
     memcpy(in, data, 16 * sizeof(int16_t));
-    priv.vkUnmapMemory(priv.device, priv.b[2].memory);
+    priv.vkUnmapMemory(priv.device, priv.b[1].memory);
 
 }
 
@@ -226,29 +250,30 @@ struct accl_ops vulkan_accl = {
     .type = GPU_TYPE_VULKAN,
 };
 
+/* Tears down whatever exists, so it also cleans up after a vulkan_init()
+ * that gave up half way.  Every handle is cleared, so init can run again. */
 void vulkan_uninit(void) {
-    if (!priv.ready) {
-        return;
-    }
     priv.ready = 0;
     /* the device has to go before the instance it was created from, and the
      * messenger entry point is only present together with the extension */
     if (priv.device != VK_NULL_HANDLE) {
-        priv.vkFreeCommandBuffers(priv.device, priv.pool, 1, &priv.cmdbuffer);
-        priv.vkDestroyBuffer(priv.device, priv.b[0].buffer, NULL);
-        priv.vkDestroyBuffer(priv.device, priv.b[1].buffer, NULL);
-        priv.vkDestroyBuffer(priv.device, priv.b[2].buffer, NULL);
-        priv.vkFreeMemory(priv.device, priv.b[0].memory, NULL);
-        priv.vkFreeMemory(priv.device, priv.b[1].memory, NULL);
-        priv.vkFreeMemory(priv.device, priv.b[2].memory, NULL);
-        priv.vkFreeDescriptorSets(priv.device, priv.descriptorPool, 1, &priv.descriptorSet);
+        if (priv.cmdbuffer != VK_NULL_HANDLE) {
+            priv.vkFreeCommandBuffers(priv.device, priv.pool, 1, &priv.cmdbuffer);
+        }
+        if (priv.descriptorSet != VK_NULL_HANDLE) {
+            priv.vkFreeDescriptorSets(priv.device, priv.descriptorPool, 1, &priv.descriptorSet);
+        }
+        /* the destroy and free calls all take VK_NULL_HANDLE */
+        for (int i = 0; i < 2; i++) {
+            priv.vkDestroyBuffer(priv.device, priv.b[i].buffer, NULL);
+            priv.vkFreeMemory(priv.device, priv.b[i].memory, NULL);
+        }
         priv.vkDestroyDescriptorPool(priv.device, priv.descriptorPool, NULL);
         priv.vkDestroyPipeline(priv.device, priv.pipeline, NULL);
         priv.vkDestroyPipelineLayout(priv.device, priv.pipelineLayout, NULL);
         priv.vkDestroyDescriptorSetLayout(priv.device, priv.descriptorSetLayout, NULL);
         priv.vkDestroyCommandPool(priv.device, priv.pool, NULL);
         priv.vkDestroyDevice(priv.device, NULL);
-        priv.device = VK_NULL_HANDLE;
     }
     if (priv.instance != VK_NULL_HANDLE) {
         if (priv.messenger != VK_NULL_HANDLE) {
@@ -258,20 +283,23 @@ void vulkan_uninit(void) {
             if (destroy_messenger != NULL) {
                 destroy_messenger(priv.instance, priv.messenger, NULL);
             }
-            priv.messenger = VK_NULL_HANDLE;
         }
         priv.vkDestroyInstance(priv.instance, NULL);
-        priv.instance = VK_NULL_HANDLE;
     }
     if (priv.lib) {
         dlclose(priv.lib);
-        priv.lib = NULL;
     }
+    memset(&priv, 0, sizeof(priv));
 }
 
 void vulkan_init(void)
 {
     void *lib;
+    VkShaderModule shaderModule = VK_NULL_HANDLE;
+
+    if (priv.ready) {
+        return;
+    }
 #ifdef __APPLE__
     lib = dlopen("libvulkan.dylib", RTLD_LAZY | RTLD_LOCAL);
     if (!lib)
@@ -280,6 +308,9 @@ void vulkan_init(void)
         lib = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!lib && getenv("DYLD_FALLBACK_LIBRARY_PATH") == NULL)
         lib = dlopen("/usr/local/lib/libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+    /* Homebrew on Apple Silicon keeps its libraries out of the default path */
+    if (!lib && getenv("DYLD_FALLBACK_LIBRARY_PATH") == NULL)
+        lib = dlopen("/opt/homebrew/lib/libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
 #elif defined __linux__
     lib = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!lib)
@@ -303,7 +334,11 @@ void vulkan_init(void)
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger = NULL;
     int have_debug_utils = 0;
     uint32_t ext_count = 0;
-    if (priv.vkEnumerateInstanceExtensionProperties != NULL &&
+    /* The validation layer and the messenger cost on every call, so they are
+     * only for someone debugging the backend, who asks for them by setting
+     * FFPIC_VK_VALIDATION.  An installed SDK no longer turns them on alone. */
+    const int want_validation = getenv("FFPIC_VK_VALIDATION") != NULL;
+    if (want_validation && priv.vkEnumerateInstanceExtensionProperties != NULL &&
         priv.vkEnumerateInstanceExtensionProperties(NULL, &ext_count, NULL) == VK_SUCCESS &&
         ext_count > 0) {
         VkExtensionProperties *exts = calloc(ext_count, sizeof(VkExtensionProperties));
@@ -351,29 +386,33 @@ void vulkan_init(void)
     createInfo.enabledExtensionCount = next_ext;
     createInfo.ppEnabledExtensionNames = extensions;
 
-    uint32_t layerCount;
-    priv.vkEnumerateInstanceLayerProperties(&layerCount, NULL);
-    const char *valid[] = {
+    static const char *valid[] = {
         "VK_LAYER_KHRONOS_validation",
         "VK_LAYER_LUNARG_standard_validation"
     };
-    VkLayerProperties* props = malloc(sizeof(VkLayerProperties)* layerCount);
-    priv.vkEnumerateInstanceLayerProperties(&layerCount, props);
-
-    for (uint32_t i = 0; i < layerCount; i++) {
-        for (uint32_t j = 0; j < 2; j++) {
-            if (strcmp(props[i].layerName, valid[j]) == 0) {
-                createInfo.enabledLayerCount = 1;
-                createInfo.ppEnabledLayerNames = &valid[j];
-                break;
+    uint32_t layerCount = 0;
+    if (want_validation &&
+        priv.vkEnumerateInstanceLayerProperties(&layerCount, NULL) == VK_SUCCESS &&
+        layerCount > 0) {
+        VkLayerProperties* props = malloc(sizeof(VkLayerProperties)* layerCount);
+        if (props != NULL) {
+            priv.vkEnumerateInstanceLayerProperties(&layerCount, props);
+            for (uint32_t i = 0; i < layerCount && !createInfo.enabledLayerCount; i++) {
+                for (uint32_t j = 0; j < 2; j++) {
+                    if (strcmp(props[i].layerName, valid[j]) == 0) {
+                        createInfo.enabledLayerCount = 1;
+                        createInfo.ppEnabledLayerNames = &valid[j];
+                        break;
+                    }
+                }
             }
+            free(props);
         }
     }
-    free(props);
 
     if (priv.vkCreateInstance(&createInfo, NULL, &priv.instance) != VK_SUCCESS) {
         printf("fail to create vulkan instance\n");
-        return;
+        goto fail;
     }
 
     if (have_debug_utils) {
@@ -401,33 +440,70 @@ void vulkan_init(void)
     if (priv.vkEnumeratePhysicalDevices(priv.instance, &count, NULL) != VK_SUCCESS ||
         count == 0) {
         printf("fail to enumrate physocal devices\n");
-        return;
+        goto fail;
     }
 
     VkPhysicalDevice *physicalDevices = malloc(sizeof(VkPhysicalDevice)* count);
+    if (physicalDevices == NULL) {
+        goto fail;
+    }
     priv.vkEnumeratePhysicalDevices(priv.instance, &count, physicalDevices);
 
-    VkPhysicalDeviceProperties2 properties2 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-    };
-    // use the first gpu
-    priv.vkGetPhysicalDeviceProperties2(physicalDevices[0], &properties2);
-
-    VkPhysicalDevice phydev = physicalDevices[0];
+    /* A discrete GPU first, then an integrated or a virtual one.  A CPU
+     * implementation (llvmpipe, lavapipe, SwiftShader) is never taken: it
+     * only runs the software transform slower than the CPU backends do. */
+    VkPhysicalDevice phydev = VK_NULL_HANDLE;
+    int best_rank = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        VkPhysicalDeviceProperties props;
+        priv.vkGetPhysicalDeviceProperties(physicalDevices[i], &props);
+        int rank;
+        switch (props.deviceType) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   rank = 3; break;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: rank = 2; break;
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    rank = 1; break;
+        default:                                     rank = 0; break;
+        }
+        if (rank > best_rank) {
+            best_rank = rank;
+            phydev = physicalDevices[i];
+        }
+    }
     free(physicalDevices);
+    if (phydev == VK_NULL_HANDLE) {
+        fprintf(stderr, "no vulkan gpu, only a cpu implementation, no vulkan backend\n");
+        goto fail;
+    }
 
     uint32_t queueFamilyCount = 0;
     priv.vkGetPhysicalDeviceQueueFamilyProperties(phydev, &queueFamilyCount, NULL);
 
     VkQueueFamilyProperties *queueFamilies = malloc(sizeof(VkQueueFamilyProperties) * queueFamilyCount);
+    if (queueFamilies == NULL) {
+        goto fail;
+    }
     priv.vkGetPhysicalDeviceQueueFamilyProperties(phydev, &queueFamilyCount, queueFamilies);
 
-    uint32_t queueidx = 0;
+    /* the queue has to run the dispatch; a transfer only family cannot.  A
+     * family with compute and without graphics is the dedicated compute
+     * engine where there is one, so it wins over a graphics one. */
+    uint32_t queueidx = UINT32_MAX;
     for (uint32_t i = 0; i < queueFamilyCount; i++) {
-        if (queueFamilies[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) {
+        VkQueueFlags f = queueFamilies[i].queueFlags;
+        if (!(f & VK_QUEUE_COMPUTE_BIT) || queueFamilies[i].queueCount == 0) {
+            continue;
+        }
+        if (queueidx == UINT32_MAX || !(f & VK_QUEUE_GRAPHICS_BIT)) {
             queueidx = i;
+        }
+        if (!(f & VK_QUEUE_GRAPHICS_BIT)) {
             break;
         }
+    }
+    free(queueFamilies);
+    if (queueidx == UINT32_MAX) {
+        fprintf(stderr, "the vulkan device has no compute queue, no vulkan backend\n");
+        goto fail;
     }
 
     VkPhysicalDeviceFeatures deviceFeatures;
@@ -457,7 +533,7 @@ void vulkan_init(void)
         /* Register no backend, so the callers fall back to the software IDCT
          * instead of building a pipeline the device cannot run. */
         fprintf(stderr, "the device has no 16 bit storage, no vulkan backend\n");
-        return;
+        goto fail;
     }
 
     VkPhysicalDeviceFeatures features = {
@@ -500,7 +576,8 @@ void vulkan_init(void)
 
     if (priv.vkCreateDevice(phydev, &devcreateInfo, NULL, &priv.device) != VK_SUCCESS) {
         printf("Failed to create device\n");
-        return ;
+        priv.device = VK_NULL_HANDLE;   /* nothing below it to tear down */
+        goto fail;
     }
     priv.vkGetDeviceQueue(priv.device, queueidx, 0, &priv.computeQueue);
 
@@ -511,7 +588,7 @@ void vulkan_init(void)
     };
     if (priv.vkCreateCommandPool(priv.device, &poolInfo, NULL, &priv.pool) != VK_SUCCESS) {
         printf("fail to create command pool\n");
-        return;
+        goto fail;
     }
 
     VkShaderModuleCreateInfo shadercreateInfo = {
@@ -520,26 +597,27 @@ void vulkan_init(void)
         .pCode = (uint32_t *)vulkan_idct_spv,
     };
 
-    VkShaderModule shaderModule;
     VkResult result = priv.vkCreateShaderModule(priv.device, &shadercreateInfo, NULL, &shaderModule);
     if (result != VK_SUCCESS) {
         printf("fail to create shader module\n");
-        return;
+        goto fail;
     }
 
-    VkDescriptorSetLayoutBinding bindings[3] = {
+    VkDescriptorSetLayoutBinding bindings[2] = {
         {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT},
-        {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT},
-        {.binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT},
+        {.binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT},
     };
 
     VkDescriptorSetLayoutCreateInfo layoutInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 3,
+        .bindingCount = 2,
         .pBindings = bindings,
     };
 
-    priv.vkCreateDescriptorSetLayout(priv.device, &layoutInfo, NULL, &priv.descriptorSetLayout);
+    if (priv.vkCreateDescriptorSetLayout(priv.device, &layoutInfo, NULL, &priv.descriptorSetLayout) != VK_SUCCESS) {
+        printf("Failed to create descriptor set layout\n");
+        goto fail;
+    }
 
     VkPushConstantRange pushrange = {
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -557,7 +635,7 @@ void vulkan_init(void)
 
     if(priv.vkCreatePipelineLayout(priv.device, &pipelineLayoutCreateInfo, NULL, &priv.pipelineLayout) != VK_SUCCESS) {
         printf("Failed to create pipeline layout\n");
-        return;
+        goto fail;
     }
     
     VkPipelineShaderStageCreateInfo shader_stage_create_info = {
@@ -578,17 +656,25 @@ void vulkan_init(void)
 
     if (priv.vkCreateComputePipelines(priv.device, VK_NULL_HANDLE, 1, &pipelineInfo, NULL, &priv.pipeline) != VK_SUCCESS) {
         printf("Failed to create compute pipeline\n");
-        return;
+        goto fail;
     }
 
     priv.vkDestroyShaderModule(priv.device, shaderModule, NULL);
+    shaderModule = VK_NULL_HANDLE;
 
-    priv.b[0] = createbuffer(16 * sizeof(uint16_t), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, phydev, queueidx, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    priv.b[1] = createbuffer(16 * sizeof(uint16_t), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, phydev, queueidx, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    priv.b[2] = createbuffer(16 * sizeof(uint16_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, phydev, queueidx, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    /* the CPU writes the input, so coherent is all it needs; it reads the
+     * result back, which is faster from cached memory, else from coherent */
+    const VkMemoryPropertyFlags coherent =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    priv.b[0] = createbuffer(16 * sizeof(uint16_t), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, phydev, queueidx, coherent, coherent);
+    priv.b[1] = createbuffer(16 * sizeof(uint16_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, phydev, queueidx,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, coherent);
+    if (priv.b[0].buffer == VK_NULL_HANDLE || priv.b[1].buffer == VK_NULL_HANDLE) {
+        goto fail;
+    }
 
     VkDescriptorPoolSize poolSizes[2] = {
-        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2},
+        {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1},
         {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1}
     };
 
@@ -601,7 +687,7 @@ void vulkan_init(void)
     };
     if (priv.vkCreateDescriptorPool(priv.device, &descriptorPoolCreateInfo, NULL, &priv.descriptorPool)!= VK_SUCCESS) {
         printf("Failed to create descriptor pool\n");
-        return;
+        goto fail;
     }
 
     VkDescriptorSetAllocateInfo descriptorSetAllocateInfo = {
@@ -612,19 +698,17 @@ void vulkan_init(void)
     };
     if(priv.vkAllocateDescriptorSets(priv.device, &descriptorSetAllocateInfo, &priv.descriptorSet) != VK_SUCCESS) {
         printf("Failed to allocate descriptor set!");
-        return;
+        goto fail;
     }
-    VkDescriptorBufferInfo buffinfo[3] = {
+    VkDescriptorBufferInfo buffinfo[2] = {
         {.buffer = priv.b[0].buffer, .offset = 0, .range = 16 * sizeof(uint16_t)},
         {.buffer = priv.b[1].buffer, .offset = 0, .range = 16 * sizeof(uint16_t)},
-        {.buffer = priv.b[2].buffer, .offset = 0, .range = 16 * sizeof(uint16_t)},
     };
-    VkWriteDescriptorSet writeDescriptorSets[3] = {
+    VkWriteDescriptorSet writeDescriptorSets[2] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet= priv.descriptorSet, .dstBinding=0, .dstArrayElement = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &buffinfo[0],},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet= priv.descriptorSet, .dstBinding=1, .dstArrayElement = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &buffinfo[1],},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet= priv.descriptorSet, .dstBinding=2, .dstArrayElement = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffinfo[2],},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet= priv.descriptorSet, .dstBinding=1, .dstArrayElement = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffinfo[1],},
     };
-    priv.vkUpdateDescriptorSets(priv.device, 3, writeDescriptorSets, 0, NULL);
+    priv.vkUpdateDescriptorSets(priv.device, 2, writeDescriptorSets, 0, NULL);
 
     VkCommandBufferAllocateInfo allocInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -635,8 +719,17 @@ void vulkan_init(void)
 
     if (priv.vkAllocateCommandBuffers(priv.device, &allocInfo, &priv.cmdbuffer) != VK_SUCCESS) {
         printf("Failed to allocate command buffer\n");
+        priv.cmdbuffer = VK_NULL_HANDLE;
+        goto fail;
     }
 
     priv.ready = 1;
     accl_ops_register(&vulkan_accl);
+    return;
+
+fail:
+    if (shaderModule != VK_NULL_HANDLE) {
+        priv.vkDestroyShaderModule(priv.device, shaderModule, NULL);
+    }
+    vulkan_uninit();
 }

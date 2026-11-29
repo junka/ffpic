@@ -25,6 +25,10 @@ set(DCT_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_dct.c)
 add_executable(test_dct ${DCT_TEST})
 target_include_directories(test_dct PRIVATE ${FFPIC_DIRS})
 target_link_libraries(test_dct ffpic m)
+if(Vulkan_FOUND)
+  # the GPU tests compile only with the backend in the library
+  target_compile_definitions(test_dct PRIVATE ENABLE_VULKAN)
+endif()
 if(Metal_FOUND)
   # the batch entry point is Metal's own, outside the accl ops table
   target_compile_definitions(test_dct PRIVATE ENABLE_METAL)

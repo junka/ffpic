@@ -389,32 +389,40 @@ test_idct4x4_simd(void)
 }
 
 #ifdef ENABLE_VULKAN
-int test_idct4x4_accl(void) {
-  accl_ops_init();
+/* The Vulkan shader is VP8's transform like idct_4x4_16, so it agrees with it
+ * to the bit.  The coefficients stay within +-2048: the shader clamps its
+ * int16 first pass where the C code wraps, and real VP8 coefficients never
+ * get near either. */
+static int
+test_idct4x4_vulkan(void)
+{
+    const struct dct_ops *dct = get_dct_ops(16);
+    struct accl_ops *ops;
+    uint32_t seed = 11;
 
-  int16_t data[] = {
-    117, 115, 112, 112,
-    110, 108, 103, 101,
-    117, 115, 113, 113,
-    111, 108, 103, 99,
-  };
-  int16_t data1[] = {
-    117, 115, 112, 112,
-    110, 108, 103, 101,
-    117, 115, 113, 113,
-    111, 108, 103, 99,
-  };
-
-  struct accl_ops *ops = accl_find(GPU_TYPE_VULKAN);
-  ops->idct_4x4(data, 8);
-
-  idct2d4x4(data1);
-#if 0
-  block_dump(stdout, "data", data, 4);
-  block_dump(stdout, "data1", data1, 4);
-#endif
-  accl_ops_uninit();
-  return test_verify(16, data, data1);
+    accl_ops_init();
+    ops = accl_find(GPU_TYPE_VULKAN);
+    if (!ops) {
+        accl_ops_uninit();
+        return 0;               /* no Vulkan GPU on this machine */
+    }
+    for (int t = 0; t < 256; t++) {
+        int16_t got[16], want[16];
+        for (int i = 0; i < 16; i++) {
+            seed = seed * 1103515245u + 12345u;
+            got[i] = (int16_t)((int)((seed >> 16) % 4096) - 2048);
+        }
+        memcpy(want, got, sizeof(got));
+        ops->idct_4x4(got, 8);
+        dct->idct_4x4(want, 8);
+        if (memcmp(got, want, sizeof(got))) {
+            printf("vulkan idct_4x4 differs from the C transform on case %d\n", t);
+            accl_ops_uninit();
+            return -1;
+        }
+    }
+    accl_ops_uninit();
+    return 0;
 }
 #endif
 
@@ -573,7 +581,7 @@ int main(void)
     if (test_idct8x8_simd())
       return -1;
 #ifdef ENABLE_VULKAN
-    if (test_idct4x4_accl())
+    if (test_idct4x4_vulkan())
       return -1;
 #endif
 #ifdef ENABLE_METAL

@@ -23,7 +23,6 @@ static id<MTLComputePipelineState> mtl_pipeline;
 static id<MTLBuffer> mtl_blocks;   /* grows to the largest batch seen */
 static size_t mtl_capacity;        /* in blocks */
 static int mtl_ready;
-static int mtl_registered;         /* a TAILQ entry can be inserted only once */
 
 #define BLOCK_BYTES (16 * sizeof(int16_t))
 
@@ -171,10 +170,7 @@ metal_init(void)
         }
     }
     mtl_ready = 1;
-    if (!mtl_registered) {
-        mtl_registered = 1;
-        accl_ops_register(&metal_accl);
-    }
+    accl_ops_register(&metal_accl);     /* a no-op after a re-init */
 }
 
 void

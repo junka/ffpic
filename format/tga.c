@@ -284,12 +284,18 @@ tga_rle_row(const uint8_t *row, int n, int bpp, uint8_t *out)
  * otherwise.  The TGA 2.0 footer is appended so the file probes as TGA
  * unambiguously. */
 static int
-TGA_encode(const struct enc_image *im, FILE *f)
+TGA_check(int width, int height)
 {
-    if (im->width > 0xFFFF || im->height > 0xFFFF) {
-        VERR(tga, "%dx%d does not fit a TGA header", im->width, im->height);
+    if (width > 0xFFFF || height > 0xFFFF) {
+        VERR(tga, "%dx%d does not fit a TGA header", width, height);
         return -EINVAL;
     }
+    return 0;
+}
+
+static int
+TGA_encode(const struct enc_image *im, FILE *f)
+{
     const uint8_t *bgra = im->bgra;
     size_t npix = (size_t)im->width * im->height;
     int bpp = 3;
@@ -350,6 +356,7 @@ static struct file_ops tga_ops = {
     .free = TGA_free,
     .info = TGA_info,
     .encode = TGA_encode,
+    .check = TGA_check,
 };
 
 void TGA_init(void)

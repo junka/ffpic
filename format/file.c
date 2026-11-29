@@ -154,6 +154,12 @@ file_encode(struct file_ops *ops, struct pic *p, const char *fname)
              p->height);
         return -EINVAL;
     }
+    if (ops->check) {
+        int rc = ops->check(p->width, p->height);
+        if (rc < 0) {
+            return rc;
+        }
+    }
     uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
                                  p->format);
     if (!bgra) {

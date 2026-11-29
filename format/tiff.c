@@ -572,6 +572,17 @@ tw_entry(uint8_t *e, uint16_t tag, uint16_t type, uint32_t num, uint32_t val)
 /* Write a little-endian baseline TIFF: 8 bit RGB (RGBA with unassociated
  * alpha when some pixel is translucent), chunky, LZW compressed with the
  * horizontal predictor, in strips of about 8 KiB as libtiff writes them. */
+/* One RGB row has to fit a strip; TIFF_encode() checks again with alpha. */
+static int
+TIFF_check(int width, int height UNUSED)
+{
+    if ((size_t)width * 3 > (1u << 30)) {
+        VERR(tiff, "rows of %d pixels are too wide", width);
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static int
 TIFF_encode(const struct enc_image *im, FILE *f)
 {
@@ -715,6 +726,7 @@ static struct file_ops tiff_ops = {
     .free = TIFF_free,
     .info = TIFF_info,
     .encode = TIFF_encode,
+    .check = TIFF_check,
 };
 
 void 

@@ -32,6 +32,9 @@ struct file_ops {
     /* Write im to f; 0 on success or a negative errno.  file_encode() does
      * the pixel conversion and owns the output file. */
     int (*encode)(const struct enc_image *im, FILE *f);
+    /* Optional: refuse a size the format cannot hold, before file_encode()
+     * spends a BGRA copy of the picture on it.  0 or a negative errno. */
+    int (*check)(int width, int height);
     TAILQ_ENTRY(file_ops) next;
 };
 

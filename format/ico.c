@@ -276,12 +276,18 @@ ICO_info(FILE *f, struct pic* p)
  * which keeps full 8 bit alpha.  The directory holds sizes as one byte
  * each, 0 meaning 256, so larger pictures are refused. */
 static int
-ICO_encode(const struct enc_image *im, FILE *f)
+ICO_check(int width, int height)
 {
-    if (im->width > 256 || im->height > 256) {
-        VERR(ico, "%dx%d: icons are at most 256x256", im->width, im->height);
+    if (width > 256 || height > 256) {
+        VERR(ico, "%dx%d: icons are at most 256x256", width, height);
         return -EINVAL;
     }
+    return 0;
+}
+
+static int
+ICO_encode(const struct enc_image *im, FILE *f)
+{
     struct ico_header head = {0, 1, 1};
     struct ico_directory dir;
     memset(&dir, 0, sizeof(dir));
@@ -318,6 +324,7 @@ static struct file_ops ico_ops = {
     .free = ICO_free,
     .info = ICO_info,
     .encode = ICO_encode,
+    .check = ICO_check,
 };
 
 void 

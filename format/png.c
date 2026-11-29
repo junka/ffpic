@@ -46,6 +46,17 @@ static void write_u32_be(FILE *f, uint32_t v){
     uint8_t b[4]={(uint8_t)(v>>24),(uint8_t)(v>>16),(uint8_t)(v>>8),(uint8_t)v};
     fwrite(b,1,4,f);
 }
+/* The smallest output, RGB without alpha, has to fit deflate_encode_zlib's
+ * int lengths; PNG_encode() checks again once it knows about alpha. */
+static int PNG_check(int width, int height){
+    int64_t raw64=((int64_t)width*3+1)*height;
+    if(raw64>INT_MAX-(raw64/65535+1)*6-64){
+        VERR(png,"%dx%d is too large to encode",width,height);
+        return -EINVAL;
+    }
+    return 0;
+}
+
 /* write im as a whole PNG stream at f's position; 0 on success.  PNG's
  * R,G,B(,A) carries alpha only when some pixel actually uses it */
 int PNG_encode(const struct enc_image *im, FILE *f){
@@ -1403,6 +1414,7 @@ static struct file_ops png_ops = {
     .free = PNG_free,
     .info = PNG_info,
     .encode = PNG_encode,
+    .check = PNG_check,
 };
 
 void 

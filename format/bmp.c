@@ -577,12 +577,18 @@ static uint8_t *alloc_bmp_with_head(uint32_t w, uint32_t h)
 }
 
 static int
-BMP_encode(const struct enc_image *im, FILE *f)
+BMP_check(int width, int height)
 {
-    if ((uint64_t)im->width * im->height * 4 > UINT32_MAX - 54) {
-        VERR(bmp, "%dx%d does not fit a BMP", im->width, im->height);
+    if ((uint64_t)width * height * 4 > UINT32_MAX - 54) {
+        VERR(bmp, "%dx%d does not fit a BMP", width, height);
         return -EINVAL;
     }
+    return 0;
+}
+
+static int
+BMP_encode(const struct enc_image *im, FILE *f)
+{
     // the header written below is always 32bpp, whatever the decoder held
     size_t pitch = (size_t)im->width * 4;
     uint8_t *data = alloc_bmp_with_head(im->width, im->height);
@@ -609,6 +615,7 @@ static struct file_ops bmp_ops = {
     .free = BMP_free,
     .info = BMP_info,
     .encode = BMP_encode,
+    .check = BMP_check,
 };
 
 void 

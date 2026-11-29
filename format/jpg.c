@@ -1466,14 +1466,20 @@ jpg_mcu_420(const uint8_t *bgra, int width, int height, int x0, int y0,
     }
 }
 
+/* SOF stores each dimension in 16 bits */
+static int
+JPG_check(int width, int height)
+{
+    if (width > 0xFFFF || height > 0xFFFF) {
+        VERR(jpg, "%dx%d does not fit a JPEG", width, height);
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static int
 JPG_encode(const struct enc_image *im, FILE *f)
 {
-    /* SOF stores each dimension in 16 bits */
-    if (im->width > 0xFFFF || im->height > 0xFFFF) {
-        VERR(jpg, "%dx%d does not fit a JPEG", im->width, im->height);
-        return -EINVAL;
-    }
     int virt = 2;
     int horiz = 2;
     int y_stride = 8 * virt;
@@ -1555,6 +1561,7 @@ static struct file_ops jpg_ops = {
     .free = JPG_free,
     .info = JPG_info,
     .encode = JPG_encode,
+    .check = JPG_check,
 };
 
 void 

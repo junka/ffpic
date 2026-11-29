@@ -1070,18 +1070,24 @@ gif_clamp8(int v)
  * below GIF_ALPHA_CUT become the transparent index, which a Graphic
  * Control Extension declares. */
 static int
-GIF_encode(const struct enc_image *im, FILE *f)
+GIF_check(int width, int height)
 {
-    if (im->width > 0xFFFF || im->height > 0xFFFF) {
-        VERR(gif, "%dx%d does not fit a GIF", im->width, im->height);
+    if (width > 0xFFFF || height > 0xFFFF) {
+        VERR(gif, "%dx%d does not fit a GIF", width, height);
         return -EINVAL;
     }
     /* lzw_encode_gif takes int lengths, and its output buffer is sized
      * for the worst case of 1.5 bytes per pixel */
-    if ((size_t)im->width * im->height > ((size_t)INT_MAX - 16) / 3 * 2) {
-        VERR(gif, "%dx%d is too large to encode", im->width, im->height);
+    if ((size_t)width * height > ((size_t)INT_MAX - 16) / 3 * 2) {
+        VERR(gif, "%dx%d is too large to encode", width, height);
         return -EINVAL;
     }
+    return 0;
+}
+
+static int
+GIF_encode(const struct enc_image *im, FILE *f)
+{
     const uint8_t *bgra = im->bgra;
     const int w = im->width, h = im->height;
     const size_t npx = (size_t)w * h;
@@ -1215,6 +1221,7 @@ static struct file_ops gif_ops = {
     .free = GIF_free,
     .info = GIF_info,
     .encode = GIF_encode,
+    .check = GIF_check,
 };
 
 void GIF_init(void)

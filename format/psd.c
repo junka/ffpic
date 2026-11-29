@@ -355,13 +355,19 @@ psd_packbits(const uint8_t *in, size_t n, uint8_t *out)
  * Channels are stored as planes, PackBits compressed unless that comes
  * out larger than raw. */
 static int
-PSD_encode(const struct enc_image *im, FILE *f)
+PSD_check(int width, int height)
 {
-    if (im->width > 30000 || im->height > 30000) {
-        VERR(psd, "%dx%d: PSD pictures are at most 30000x30000", im->width,
-             im->height);
+    if (width > 30000 || height > 30000) {
+        VERR(psd, "%dx%d: PSD pictures are at most 30000x30000", width,
+             height);
         return -EINVAL;
     }
+    return 0;
+}
+
+static int
+PSD_encode(const struct enc_image *im, FILE *f)
+{
     const uint8_t *bgra = im->bgra;
     size_t w = (size_t)im->width, h = (size_t)im->height, npx = w * h;
     int nchan = 3;
@@ -508,6 +514,7 @@ static struct file_ops psd_ops = {
     .free = PSD_free,
     .info = PSD_info,
     .encode = PSD_encode,
+    .check = PSD_check,
 };
 
 void PSD_init(void)

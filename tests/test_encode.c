@@ -242,16 +242,27 @@ encoder_refusals(void)
     };
     remove(path);
     for (size_t i = 0; i < sizeof(big) / sizeof(big[0]); i++) {
-        uint8_t *px = big[i].w * (size_t)big[i].h <= 70000 ?
-            calloc((size_t)big[i].w * big[i].h, 4) : NULL;
-        encode_bgra(big[i].codec, px, big[i].w, big[i].h,
-                    CS_PIXELFORMAT_BGRA_BYTES, path);
+        /* one real row that every row aliases (pitch 0): the size has to
+         * be refused before file_encode() converts the whole picture */
+        struct pic src;
+        memset(&src, 0, sizeof(src));
+        src.width = big[i].w;
+        src.height = big[i].h;
+        src.depth = 32;
+        src.format = CS_PIXELFORMAT_BGRA_BYTES;
+        src.pixels = calloc((size_t)big[i].w, 4);
+        struct file_ops *enc = file_find_codec(big[i].codec);
+        int rc = file_encode(enc, &src, path);
         int wrote = file_exists(path);
         remove(path);
         put_old(path);
-        encode_bgra(big[i].codec, px, big[i].w, big[i].h,
-                    CS_PIXELFORMAT_BGRA_BYTES, path);
-        free(px);
+        rc |= file_encode(enc, &src, path);
+        free(src.pixels);
+        if (rc >= 0) {
+            printf("%s %dx%d: file_encode did not report the refusal\n",
+                   big[i].codec, big[i].w, big[i].h);
+            failed++;
+        }
         if (wrote) {
             printf("%s %dx%d: wrote a file instead of refusing\n",
                    big[i].codec, big[i].w, big[i].h);

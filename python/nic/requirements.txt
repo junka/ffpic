@@ -1,3 +1,4 @@
 torch>=2.1
 numpy
 pillow
+pyarrow  # only for nic.unparquet

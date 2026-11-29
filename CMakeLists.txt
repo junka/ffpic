@@ -83,6 +83,7 @@ list(APPEND FFPIC_CODING
   "${FFPIC_ROOT}/coding/av1_grain.c"
   "${FFPIC_ROOT}/coding/av1_recon.c"
   "${FFPIC_ROOT}/coding/mq.c"
+  "${FFPIC_ROOT}/coding/rans.c"
   "${FFPIC_ROOT}/coding/predict.c"
   "${FFPIC_ROOT}/coding/vp8l.c"
   "${FFPIC_ROOT}/utils/crc.c"

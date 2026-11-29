@@ -51,6 +51,13 @@ target_link_libraries(test_booldec ffpic m)
 add_test(NAME test_booldec COMMAND test_booldec)
 
 
+set(RANS_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_rans.c)
+add_executable(test_rans ${RANS_TEST})
+target_include_directories(test_rans PRIVATE ${FFPIC_DIRS})
+target_link_libraries(test_rans ffpic m)
+add_test(NAME test_rans COMMAND test_rans)
+
+
 set(JPG_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_jpg.c)
 add_executable(test_jpg ${JPG_TEST})
 target_include_directories(test_jpg PRIVATE ${FFPIC_DIRS})

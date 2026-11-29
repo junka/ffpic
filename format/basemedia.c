@@ -714,18 +714,47 @@ static int
 read_ipma_box(FILE *f, struct ipma_box *b)
 {
     FFREAD_BOX_FULL(b, f, FOURCC2UINT('i', 'p', 'm', 'a'));
-    b->entry_count = fit_count(f, "ipma", read_u32(f), (b->version < 1 ? 2 : 4) + 1);
-    b->entries = calloc(b->entry_count, sizeof(struct ipma_item));
+    /* every read stays inside the box: a damaged count must not walk the
+     * rest of the file as associations */
+    long end = ftell(f) - 12 + (long)b->size;
+    int id_bytes = b->version < 1 ? 2 : 4;
+    int idx_bytes = (b->flags & 0x1) ? 2 : 1;
+    long left = end - ftell(f) - 4;
+    b->entry_count = fit_count(f, "ipma", read_u32(f), (size_t)id_bytes + 1);
+    if (left < 0 || b->size < 16) {
+        b->entry_count = 0;
+    } else if (b->entry_count > (uint64_t)left / (id_bytes + 1)) {
+        b->entry_count = (uint32_t)(left / (id_bytes + 1));
+    }
+    b->entries = calloc(b->entry_count ? b->entry_count : 1, sizeof(struct ipma_item));
+    if (!b->entries) {
+        b->entry_count = 0;
+    }
     VDBG(basemedia, "IPMA: entry_count %d", b->entry_count);
     for (uint32_t i = 0; i < b->entry_count; i ++) {
+        if (left < id_bytes + 1) {
+            b->entry_count = i;
+            break;
+        }
         if (b->version < 1) {
             b->entries[i].item_id = read_u16(f);
         } else {
             b->entries[i].item_id = read_u32(f);
         }
         b->entries[i].association_count = read_u8(f);
+        left -= id_bytes + 1;
+        if (b->entries[i].association_count > left / idx_bytes) {
+            VERR(basemedia, "ipma: item %u has %d associations, the box has "
+                 "room for %ld", b->entries[i].item_id,
+                 b->entries[i].association_count, left / idx_bytes);
+            b->entries[i].association_count = (uint8_t)(left / idx_bytes);
+        }
+        left -= (long)b->entries[i].association_count * idx_bytes;
         VDBG(basemedia, "IPMA: item_id %d, association_count %d", b->entries[i].item_id, b->entries[i].association_count);
         b->entries[i].property_index = calloc(b->entries[i].association_count, 2);
+        if (!b->entries[i].property_index) {
+            b->entries[i].association_count = 0;
+        }
         for (int j = 0; j < b->entries[i].association_count; j ++) {
             //inculding one bit for essential
             if (b->flags & 0x1) {
@@ -742,6 +771,7 @@ read_ipma_box(FILE *f, struct ipma_box *b)
                    b->entries[i].property_index[j] & 0x7FFF);
         }
     }
+    fseek(f, end, SEEK_SET);
     return b->size;
 }
 

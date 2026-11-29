@@ -578,7 +578,7 @@ read_delta_qindex(struct av1_dec *d)
         int reduced = sign ? -delta_q_abs : delta_q_abs;
         d->current_q_index = clip3(1, 255,
                                    d->current_q_index +
-                                   (reduced << f->delta_q_res));
+                                   reduced * (1 << f->delta_q_res));
     }
     return 0;
 }
@@ -610,9 +610,10 @@ read_delta_lf(struct av1_dec *d)
         if (abs) {
             int sign = lit(d, 1);
             int reduced = sign ? -abs : abs;
+            /* the spec's << on a negative value: multiply, << is UB in C */
             d->delta_lf[i] = clip3(-MAX_LOOP_FILTER, MAX_LOOP_FILTER,
                                    d->delta_lf[i] +
-                                   (reduced << f->delta_lf_res));
+                                   reduced * (1 << f->delta_lf_res));
         }
     }
     return 0;

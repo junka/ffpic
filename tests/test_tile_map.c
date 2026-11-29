@@ -1,11 +1,7 @@
 /* test_tile_map.c —— 验证 HEVC tile 映射表 CtbAddrRsToTs / CtbAddrTsToRs / TileId 的数学正确性
  *
- * 直接从 coding/hevc.c 的 calc_pps_params() 拷贝而来的最小独立版本；
+ * 直接调用解码器的 hevc_calc_pps_params()（coding/hevc_ps.c），
  * 覆盖 H.265 6.5.1 / 6.5.2 的 (6-3) ~ (6-10) 公式。
- *
- * 手动编译：
- *     cc -I/home/gwm/code/github/ffpic -o test_tile_map tests/test_tile_map.c
- * 不注册到 CMakeLists.txt。
  */
 
 #ifdef NDEBUG
@@ -17,117 +13,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ====== 最小化的结构体子集 ====== */
+#include "hevc.h"
+#include "hevc_internal.h"
 
-struct sps {
-    int PicWidthInCtbsY;
-    int PicHeightInCtbsY;
-    int PicSizeInCtbsY;
-    int CtbLog2SizeY;
-    int MinTbLog2SizeY;
-};
-
-struct pps {
-    uint8_t tiles_enabled_flag:1;
-    uint8_t uniform_spacing_flag:1;
-    uint32_t num_tile_columns_minus1;
-    uint32_t num_tile_rows_minus1;
-    uint32_t *column_width_minus1;
-    uint32_t *row_height_minus1;
-
-    int *CtbAddrTsToRs;
-    int *CtbAddrRsToTs;
-    int *TileId;
-};
-
-/* ====== 从 coding/hevc.c calc_pps_params() 拷贝的纯数学逻辑 ====== */
-
-static void calc_pps_params(struct sps *sps, struct pps *pps) {
-    if (pps->CtbAddrTsToRs) { free(pps->CtbAddrTsToRs); pps->CtbAddrTsToRs = NULL; }
-    if (pps->CtbAddrRsToTs) { free(pps->CtbAddrRsToTs); pps->CtbAddrRsToTs = NULL; }
-    if (pps->TileId)        { free(pps->TileId);        pps->TileId        = NULL; }
-
-    uint32_t *colWidth = calloc((pps->num_tile_columns_minus1 + 1), 4);
-    if (pps->uniform_spacing_flag) {
-        for (uint32_t i = 0; i <= pps->num_tile_columns_minus1; i++)
-            colWidth[i] = ((i + 1) * sps->PicWidthInCtbsY) /
-                (pps->num_tile_columns_minus1 + 1) -
-            (i * sps->PicWidthInCtbsY) / (pps->num_tile_columns_minus1 + 1);
-    } else {
-        colWidth[pps->num_tile_columns_minus1] = sps->PicWidthInCtbsY;
-        for (uint32_t i = 0; i < pps->num_tile_columns_minus1; i++) {
-            colWidth[i] = pps->column_width_minus1[i] + 1;
-            colWidth[pps->num_tile_columns_minus1] -= colWidth[i];
-        }
-    }
-
-    uint32_t *rowHeight = calloc((pps->num_tile_rows_minus1 + 1), 4);
-    if (pps->uniform_spacing_flag) {
-        for (int j = 0; j <= (int)pps->num_tile_rows_minus1; j++)
-            rowHeight[j] =
-                ((j + 1) * sps->PicHeightInCtbsY) /
-                    (pps->num_tile_rows_minus1 + 1) -
-                (j * sps->PicHeightInCtbsY) / (pps->num_tile_rows_minus1 + 1);
-    } else {
-        rowHeight[pps->num_tile_rows_minus1] = sps->PicHeightInCtbsY;
-        for (int j = 0; j < (int)pps->num_tile_rows_minus1; j++) {
-            rowHeight[j] = pps->row_height_minus1[j] + 1;
-            rowHeight[pps->num_tile_rows_minus1] -= rowHeight[j];
-        }
-    }
-
-    int *colBd = calloc((pps->num_tile_columns_minus1 + 2), 4);
-    colBd[0] = 0;
-    for (int i = 0; i <= (int)pps->num_tile_columns_minus1; i++)
-        colBd[i + 1] = colBd[i] + colWidth[i];
-
-    int *rowBd = calloc((pps->num_tile_rows_minus1 + 2), 4);
-    rowBd[0] = 0;
-    for (int j = 0; j <= (int)pps->num_tile_rows_minus1; j++)
-        rowBd[j + 1] = rowBd[j] + rowHeight[j];
-
-    pps->CtbAddrRsToTs = calloc(sps->PicSizeInCtbsY, 4);
-    for (int ctbAddrRs = 0; ctbAddrRs < sps->PicSizeInCtbsY; ctbAddrRs++) {
-        int tbX = ctbAddrRs % sps->PicWidthInCtbsY;
-        int tbY = ctbAddrRs / sps->PicWidthInCtbsY;
-        int tileX = -1, tileY = -1;
-        for (int i = 0; i <= (int)pps->num_tile_columns_minus1; i++)
-            if (tbX >= colBd[i]) tileX = i;
-        for (int j = 0; j <= (int)pps->num_tile_rows_minus1; j++)
-            if (tbY >= rowBd[j]) tileY = j;
-
-        pps->CtbAddrRsToTs[ctbAddrRs] = 0;
-        for (int i = 0; i < tileX; i++)
-            pps->CtbAddrRsToTs[ctbAddrRs] += rowHeight[tileY] * colWidth[i];
-        for (int j = 0; j < tileY; j++)
-            pps->CtbAddrRsToTs[ctbAddrRs] +=
-                sps->PicWidthInCtbsY * rowHeight[j];
-        pps->CtbAddrRsToTs[ctbAddrRs] +=
-            ((tbY - rowBd[tileY]) * colWidth[tileX] + tbX - colBd[tileX]);
-    }
-
-    pps->CtbAddrTsToRs = calloc(sps->PicSizeInCtbsY, 4);
-    for (int ctbAddrRs = 0; ctbAddrRs < sps->PicSizeInCtbsY; ctbAddrRs++)
-        pps->CtbAddrTsToRs[pps->CtbAddrRsToTs[ctbAddrRs]] = ctbAddrRs;
-
-    pps->TileId = calloc(sps->PicSizeInCtbsY, sizeof(int));
-    for (int j = 0, tileIdx = 0; j <= (int)pps->num_tile_rows_minus1; j++) {
-        for (int i = 0; i <= (int)pps->num_tile_columns_minus1; i++, tileIdx++) {
-            for (int y = rowBd[j]; y < rowBd[j + 1]; y++) {
-                for (int x = colBd[i]; x < colBd[i + 1]; x++) {
-                    pps->TileId[pps->CtbAddrRsToTs[y * sps->PicWidthInCtbsY + x]] = tileIdx;
-                }
-            }
-        }
-    }
-
-    free(colWidth);
-    free(rowHeight);
-    free(colBd);
-    free(rowBd);
-}
+#define calc_pps_params hevc_calc_pps_params
 
 static void free_pps(struct pps *pps) {
+    for (int j = 0; pps->MinTbAddrZs && j < pps->MinTbAddrZsWidth; j++) {
+        free(pps->MinTbAddrZs[j]);
+    }
+    free(pps->MinTbAddrZs);
     free(pps->CtbAddrRsToTs);
     free(pps->CtbAddrTsToRs);
     free(pps->TileId);

@@ -22,6 +22,7 @@
 #include "bitstream.h"
 #include "utils.h"
 #include "vlog.h"
+#include "vp8l.h"
 
 VLOG_REGISTER(vp8l, DEBUG)
 

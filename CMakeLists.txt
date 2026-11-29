@@ -81,6 +81,8 @@ list(APPEND FFPIC_CODING
   "${FFPIC_ROOT}/coding/av1_grain.c"
   "${FFPIC_ROOT}/coding/av1_recon.c"
   "${FFPIC_ROOT}/coding/mq.c"
+  "${FFPIC_ROOT}/coding/predict.c"
+  "${FFPIC_ROOT}/coding/vp8l.c"
   "${FFPIC_ROOT}/utils/crc.c"
   "${FFPIC_ROOT}/utils/alder.c"
   "${FFPIC_ROOT}/utils/hexdump.c"
@@ -113,13 +115,11 @@ list(APPEND FFPIC_FORMART
   "${FFPIC_ROOT}/format/svg.c"
   "${FFPIC_ROOT}/format/file.c"
   "${FFPIC_ROOT}/format/webp.c"
-  "${FFPIC_ROOT}/format/vp8l.c"
   "${FFPIC_ROOT}/format/jp2.c"
   "${FFPIC_ROOT}/format/jp2_dec.c"
   "${FFPIC_ROOT}/format/heif.c"
   "${FFPIC_ROOT}/format/avif.c"
-  "${FFPIC_ROOT}/format/bpg.c"
-  "${FFPIC_ROOT}/format/predict.c")
+  "${FFPIC_ROOT}/format/bpg.c")
 
 # The display backend is SDL3, which carries the 16 bit pixel formats the
 # high bit depth decoders produce.  Prefer a system installation and fall

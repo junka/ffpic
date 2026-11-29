@@ -14,6 +14,7 @@
 #include "utils.h"
 #include "vlog.h"
 #include "webp.h"
+#include "vp8l.h"
 #include "idct.h"
 #include "colorspace.h"
 #include "accl.h"
@@ -2015,10 +2016,6 @@ int WEBP_read_frame(WEBP *w, FILE *f)
     }
     return 0;
 }
-
-/* vp8l_decode_image is implemented in format/vp8l.c */
-extern int vp8l_decode_image(struct bits_vec *v, int width, int height,
-                             int alpha_is_used, uint32_t *out_pixels);
 
 int WEBP_read_lossless(WEBP *w, FILE *f)
 {

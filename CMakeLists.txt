@@ -104,6 +104,7 @@ list(APPEND FFPIC_FORMART
   "${FFPIC_ROOT}/format/tga.c"
   "${FFPIC_ROOT}/format/ico.c"
   "${FFPIC_ROOT}/format/basemedia.c"
+  "${FFPIC_ROOT}/format/mediaitem.c"
   "${FFPIC_ROOT}/format/exr.c"
   "${FFPIC_ROOT}/format/psd.c"
   "${FFPIC_ROOT}/format/svg.c"

@@ -250,6 +250,33 @@ def make_two_extents(src, name):
     return write_derived(name, ftyp, meta, payload)
 
 
+def make_idat(src, name):
+    """Move the coded item into the meta idat box: iloc version 1 with
+    construction method 1, whose offsets are relative to the idat payload
+    (ISO/IEC 14496-12 8.11.3).  The file has no mdat at all."""
+    data = open(src, "rb").read()
+    ftyp_size = struct.unpack_from(">I", data, 0)[0]
+    ftyp = data[:ftyp_size]
+    _, _, boxes, hdlr = parse_meta(data)
+    items, _, _ = read_iloc(data, boxes[b"iloc"][0])
+    if len(items) != 1:
+        raise SystemExit("expected a single item")
+    payload = item_payload(data, items[0][1])
+    keep = b"".join(data[boxes[t][0]:boxes[t][0] + boxes[t][1]]
+                    for t in (b"pitm", b"iinf", b"iprp"))
+    body = struct.pack(">BBH", 0x44, 0x00, 1)
+    body += struct.pack(">HHHH", items[0][0], 1, 0, 1)
+    body += struct.pack(">II", 0, len(payload))
+    iloc = full_box(b"iloc", 1, b"\0\0\0", body)
+    meta = full_box(b"meta", 0, b"\0\0\0",
+                    hdlr + iloc + keep + box(b"idat", payload))
+    path = os.path.join(DATA, f"avif_{name}.avif")
+    with open(path, "wb") as f:
+        f.write(ftyp)
+        f.write(meta)
+    return path
+
+
 def make_mif1(src, name):
     """Rewrite the major brand to mif1; avif stays a compatible brand."""
     data = bytearray(open(src, "rb").read())
@@ -861,6 +888,7 @@ def main():
         derived = [
             ("mif1", make_mif1(mixed, "mif1")),
             ("extents", make_two_extents(mixed, "extents")),
+            ("idat", make_idat(mixed, "idat")),
             ("aux", make_aux_first(mixed, mono, "aux")),
             ("pitm32", make_pitm32(mixed, mono, "pitm32")),
             ("cfgobu", make_config_obus(mixed, "cfgobu")),

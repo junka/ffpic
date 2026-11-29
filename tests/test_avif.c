@@ -67,6 +67,8 @@ test_real_samples(void)
         /* derived containers: these decode to the mixed picture */
         {"avif_mif1", 100, 62, 6, 0, 0, 0},
         {"avif_extents", 100, 62, 6, 0, 0, 0},
+        /* the coded item stored in the meta idat box */
+        {"avif_idat", 100, 62, 6, 0, 0, 0},
         {"avif_aux", 100, 62, 6, 0, 0, 0},
         {"avif_pitm32", 100, 62, 6, 0, 0, 0},
         /* the sequence header only in the av1C configOBUs */

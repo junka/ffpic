@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include "basemedia.h"
+#include "mediaitem.h"
 #include "../coding/av1.h"
 
 #pragma pack(push, 1)
@@ -390,13 +391,6 @@ struct av1C_box {
 
 #pragma pack(pop)
 
-struct avif_item {
-    const struct item_location *item;
-    uint32_t type;
-    uint64_t length;
-    uint8_t *data;
-};
-
 /* AV1 Sample Entry for ISO/IEC 23008-12 moov stsd. */
 struct AV1SampleEntry {
     struct VisualSampleEntry sample;
@@ -412,24 +406,7 @@ int av1_decode_track_sample(const uint8_t *sample_data, size_t sample_len,
                             const struct av1C_box *av1c,
                             struct av1_image *img);
 
-typedef struct {
-    struct ftyp_box ftyp;
-    struct meta_box meta;
-    int mdat_num;
-    // struct mdat_box *mdat;
-
-    struct avif_item *items;
-
-    /* Track-based animation (avis brand + moov). */
-    int moov_num;
-    struct moov_box *moov;
-
-    /* metadata items tied to the primary picture */
-    uint32_t exif_id;
-    uint32_t xmp_id;
-    uint32_t thumb_id;
-    int exif_orientation;   /* Exif Orientation tag, 0 when absent */
-} AVIF;
+typedef struct media_image AVIF;
 
 
 

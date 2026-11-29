@@ -19,7 +19,6 @@ extern int vlog_av1;
 VLOG_REGISTER(avif, DEBUG)
 
 static void AVIF_free(struct pic *p);
-static int avif_item_protected(const AVIF *h, uint32_t item_id);
 static void avif_apply_alpha16(const struct av1_image *alpha, uint8_t *pixels,
                                int pitch, int w, int h, int premultiplied);
 static void avif_apply_alpha(const struct av1_image *alpha, uint8_t *pixels,
@@ -671,31 +670,6 @@ int av1_decode_track_sample(const uint8_t *sample_data, size_t sample_len,
     return rc;
 }
 
-/* Track-based AVIF animation helpers. */
-static int avif_is_avis(const AVIF *h) {
-    /* read_ftyp() stores the box type in major_brand and the file's major
-     * brand in minor_version; compatible_brands[0] is the file minor
-     * version, the actual brands start at index 1. */
-    if (h->ftyp.minor_version == FOURCC2UINT('a','v','i','s')) return 1;
-    if (!h->ftyp.compatible_brands) return 0;
-    int n = (int)((h->ftyp.size - 12) / 4);
-    for (int i = 1; i < n; i++)
-        if (h->ftyp.compatible_brands[i] == FOURCC2UINT('a','v','i','s')) return 1;
-    return 0;
-}
-static uint32_t avif_stsc_spc(const struct stsc_box *stsc, uint32_t ci) {
-    uint32_t one = ci + 1, r = 0;
-    for (uint32_t i = 0; i < stsc->entry_count; i++)
-        if (stsc->first_chunk[i] <= one) r = stsc->sample_per_chunk[i];
-    return r;
-}
-
-struct avif_sample_ref {
-    uint64_t offset;
-    uint32_t size;
-    uint32_t duration_ms;
-};
-
 /* Locate the first av01 track whose handler is 'auxv' (alpha) or a colour
  * video handler.  AVIF sequences signal the alpha plane as a second track. */
 static int
@@ -719,149 +693,6 @@ avif_find_av01_track(const struct moov_box *moov, int want_aux,
     return -1;
 }
 
-/* Map every sample of a track to its file offset, size and presentation
- * duration.  Chunks are contiguous and stsc gives the run lengths. */
-static int
-avif_collect_samples(struct trak_box *trak, int stsd_idx UNUSED,
-                     struct avif_sample_ref **out, int *count_out)
-{
-    struct stbl_box *stbl = &trak->mdia.minf.stbl;
-    struct mdhd_box *mdhd = &trak->mdia.mdhd;
-    int count = (int)stbl->stsz.sample_count;
-
-    *out = NULL;
-    *count_out = 0;
-    if (count <= 0 || stbl->stco.entry_count == 0)
-        return -EINVAL;
-    struct avif_sample_ref *tab = calloc((size_t)count, sizeof(*tab));
-    if (!tab)
-        return -ENOMEM;
-    uint32_t timescale = mdhd->timescale ? mdhd->timescale : 1;
-    uint32_t ei = 0;
-    uint32_t erem = stbl->stts.entry_count ? stbl->stts.sample_count[0] : 0;
-    int si = 0;
-
-    for (uint32_t ci = 0; ci < stbl->stco.entry_count && si < count; ci++) {
-        uint64_t cum = stbl->stco.chunk_offset[ci];
-        uint32_t spc = avif_stsc_spc(&stbl->stsc, ci);
-
-        if (spc == 0)
-            spc = (uint32_t)(count - si);
-        for (uint32_t k = 0; k < spc && si < count; k++, si++) {
-            uint32_t dt = 0;
-            tab[si].offset = cum;
-            tab[si].size = stbl->stsz.entry_size[si];
-            if (ei < stbl->stts.entry_count) {
-                dt = stbl->stts.sample_delta[ei];
-                if (erem > 0 && --erem == 0 &&
-                    ei + 1 < stbl->stts.entry_count) {
-                    ei++;
-                    erem = stbl->stts.sample_count[ei];
-                }
-            }
-            tab[si].duration_ms =
-                (uint32_t)(((uint64_t)dt * 1000 + timescale / 2) / timescale);
-            cum += tab[si].size;
-        }
-    }
-    if (si != count) {
-        free(tab);
-        return -EINVAL;
-    }
-    *out = tab;
-    *count_out = count;
-    return 0;
-}
-
-static uint8_t *
-avif_read_sample(FILE *f, const struct avif_sample_ref *s)
-{
-    uint8_t *data = malloc(s->size ? s->size : 1);
-
-    if (!data)
-        return NULL;
-    if (s->size > 0) {
-        fseek(f, (long)s->offset, SEEK_SET);
-        if (fread(data, 1, s->size, f) != s->size) {
-            free(data);
-            return NULL;
-        }
-    }
-    return data;
-}
-
-/* Colour information carried by the sample entry (nclx or ICC). */
-static void
-avif_apply_entry_colr(const struct colr_box *colr, struct pic *p)
-{
-    struct cs_profile *cp = NULL;
-
-    if (colr->icc_data && colr->icc_len)
-        cp = cs_profile_from_icc(colr->icc_data, colr->icc_len);
-    if (!cp && colr->color_type == FOURCC2UINT('n','c','l','x'))
-        cp = cs_profile_from_cicp(colr->color_primaries,
-                                  colr->transfer_characteristics);
-    if (!cp)
-        return;
-    if (p->depth > 32)
-        cs_profile_apply_bgra16(cp, p->pixels, p->width, p->height, p->pitch);
-    else
-        cs_profile_apply_bgra(cp, p->pixels, p->width, p->height, p->pitch);
-    cs_profile_free(cp);
-}
-
-/* Clean aperture from the sample entry. */
-static void
-avif_apply_entry_clap(const struct clap_box *c, struct pic *p)
-{
-    int ox, oy, cw, ch;
-
-    if (packed_clap_rect(c, p->width, p->height, &ox, &oy, &cw, &ch) != 0)
-        return;
-    struct packed_frame f = {
-        .pixels = p->pixels,
-        .width = p->width,
-        .height = p->height,
-        .pitch = p->pitch,
-        .bpp = p->depth >> 3,
-    };
-    if (packed_frame_transform(&f, PACKED_CROP, cw, ch, ox, oy) < 0)
-        return;
-    p->pixels = f.pixels;
-    p->width = f.width;
-    p->height = f.height;
-    p->pitch = f.pitch;
-}
-
-/* Apply the track display matrix (rotation/mirror) to a decoded frame. */
-static void
-avif_apply_tkhd_transform(const struct trak_box *trak, struct pic *p)
-{
-    int kinds[2];
-    int n = tkhd_matrix_transforms(&trak->tkhd, kinds);
-
-    if (n <= 0)
-        return;
-    struct packed_frame f = {
-        .pixels = p->pixels,
-        .width = p->width,
-        .height = p->height,
-        .pitch = p->pitch,
-        .bpp = p->depth >> 3,
-    };
-    for (int i = 0; i < n; i++) {
-        int rot = kinds[i] == PACKED_ROT90 || kinds[i] == PACKED_ROT270;
-        if (packed_frame_transform(&f, kinds[i],
-                                   rot ? f.height : f.width,
-                                   rot ? f.width : f.height, 0, 0) < 0)
-            break;
-    }
-    p->pixels = f.pixels;
-    p->width = f.width;
-    p->height = f.height;
-    p->pitch = f.pitch;
-}
-
 static int
 avif_decode_moov_track(FILE *f, struct moov_box *moov, struct pic **first_pic_out)
 {
@@ -872,13 +703,17 @@ avif_decode_moov_track(FILE *f, struct moov_box *moov, struct pic **first_pic_ou
     if (ct < 0)
         return 0;
     int at = avif_find_av01_track(moov, 1, &astsd);
-    struct avif_sample_ref *ctab = NULL, *atab = NULL;
+    struct media_sample_ref *ctab = NULL, *atab = NULL;
     int cn = 0, an = 0;
 
-    if (avif_collect_samples(&moov->trak[ct], cstsd, &ctab, &cn) != 0)
+    if (media_collect_samples(&moov->trak[ct].mdia.minf.stbl,
+                              moov->trak[ct].mdia.mdhd.timescale, &ctab,
+                              &cn) != 0)
         return 0;
     if (at >= 0 &&
-        avif_collect_samples(&moov->trak[at], astsd, &atab, &an) != 0) {
+        media_collect_samples(&moov->trak[at].mdia.minf.stbl,
+                              moov->trak[at].mdia.mdhd.timescale, &atab,
+                              &an) != 0) {
         atab = NULL;
         an = 0;
     }
@@ -892,7 +727,7 @@ avif_decode_moov_track(FILE *f, struct moov_box *moov, struct pic **first_pic_ou
     struct pic **frames = NULL;
     int decoded = 0;
     for (int i = 0; i < cn; i++) {
-        uint8_t *cdata = avif_read_sample(f, &ctab[i]);
+        uint8_t *cdata = media_read_sample(f, &ctab[i]);
         struct av1_image img;
         memset(&img, 0, sizeof(img));
         if (!cdata ||
@@ -910,7 +745,7 @@ avif_decode_moov_track(FILE *f, struct moov_box *moov, struct pic **first_pic_ou
         int has_alpha = 0;
         memset(&alpha, 0, sizeof(alpha));
         if (ae && i < an) {
-            uint8_t *adata = avif_read_sample(f, &atab[i]);
+            uint8_t *adata = media_read_sample(f, &atab[i]);
             if (adata &&
                 av1_decode_track_sample(adata, atab[i].size, &ae->config,
                                         &alpha) == 0) {
@@ -944,7 +779,7 @@ avif_decode_moov_track(FILE *f, struct moov_box *moov, struct pic **first_pic_ou
         else
             av1_image_to_bgra(&img, p->pixels, p->pitch);
         if (ce->has_colr && p->pixels)
-            avif_apply_entry_colr(&ce->colr, p);
+            media_pic_apply_colr(&ce->colr, p);
         if (has_alpha) {
             if (alpha.width == img.width && alpha.height == img.height) {
                 if (wide)
@@ -959,8 +794,8 @@ avif_decode_moov_track(FILE *f, struct moov_box *moov, struct pic **first_pic_ou
             }
         }
         if (ce->has_clap)
-            avif_apply_entry_clap(&ce->clap, p);
-        avif_apply_tkhd_transform(&moov->trak[ct], p);
+            media_pic_apply_clap(&ce->clap, p);
+        media_pic_apply_tkhd(&moov->trak[ct], p);
         pic_set_duration(p, ctab[i].duration_ms);
         struct pic **grown = realloc(frames, (size_t)(decoded + 1) *
                                              sizeof(*frames));
@@ -1023,59 +858,14 @@ void decode_av01(uint8_t *data, uint64_t len, uint8_t **pixels UNUSED)
     }
 }
 
-/* Read every extent of an item into one contiguous buffer: the extents are
- * pieces of the coded payload and only their concatenation is decodable. */
-static int pre_read_item(AVIF *h, FILE *f, uint32_t idx, uint64_t file_size)
-{
-    const struct item_location *it = h->items[idx].item;
-    uint64_t total = 0;
-
-    for (int i = 0; i < it->extent_count; i++) {
-        uint64_t off = it->base_offset + it->extents[i].extent_offset;
-        uint64_t len = it->extents[i].extent_length;
-        if (off > file_size || len > file_size - off) {
-            VERR(avif, "item %d extent %d runs past the file", it->item_id, i);
-            return -EINVAL;
-        }
-        if (total + len < total || total + len > SIZE_MAX) {
-            return -EOVERFLOW;
-        }
-        total += len;
-    }
-
-    uint8_t *buf = malloc(total ? (size_t)total : 1);
-    if (!buf) {
-        return -ENOMEM;
-    }
-    size_t passed = 0;
-    for (int i = 0; i < it->extent_count; i++) {
-        uint64_t off = it->base_offset + it->extents[i].extent_offset;
-        uint64_t len = it->extents[i].extent_length;
-        if (len && fseek(f, (long)off, SEEK_SET) != 0) {
-            free(buf);
-            return -EBADF;
-        }
-        if (len && fread(buf + passed, 1, (size_t)len, f) != len) {
-            free(buf);
-            return -EBADF;
-        }
-        passed += (size_t)len;
-    }
-
-    free(h->items[idx].data);
-    h->items[idx].data = buf;
-    h->items[idx].length = total;
-    return 0;
-}
-
 static void decode_items(AVIF *h, FILE *f, uint64_t file_size,
                          uint8_t **pixels)
 {
     for (int i = 0; i < h->meta.iloc.item_count; i++) {
-        if (pre_read_item(h, f, i, file_size) < 0) {
+        if (media_item_read(h, f, i, file_size) < 0) {
             continue;
         }
-        if (avif_item_protected(h, h->items[i].item->item_id)) {
+        if (media_item_protected(h, h->items[i].item->item_id)) {
             VDBG(avif, "item %u is protected, skipping",
                  h->items[i].item->item_id);
             continue;
@@ -1092,21 +882,6 @@ static void decode_items(AVIF *h, FILE *f, uint64_t file_size,
         }
     }
 }
-/* An auxiliary item (the alpha plane of a still image) is the source of an
- * auxl reference, never the picture to show. */
-static int
-avif_item_is_aux(const AVIF *h, uint32_t item_id)
-{
-    for (int i = 0; i < h->meta.iref.refs_count; i++) {
-        const struct itemtype_ref_box *r = &h->meta.iref.refs[i];
-        if (r->type == FOURCC2UINT('a', 'u', 'x', 'l') &&
-            r->from_item_id == item_id) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 /* The av1C property associated with an item; its configOBUs may hold the
  * sequence header, which the item payload then omits. */
 static const struct av1C_box *
@@ -1159,41 +934,6 @@ avif_decode_item(const AVIF *h, uint32_t item_id, const uint8_t *data,
     return rc;
 }
 
-/* The colr property associated with an item.  An embedded ICC profile is
- * preferred over the nclx code points when both are present. */
-static const struct colr_box *
-avif_item_colr(const AVIF *h, uint32_t item_id)
-{
-    const struct ipma_box *ipma = &h->meta.iprp.ipma;
-    const struct colr_box *nclx = NULL;
-
-    for (uint32_t i = 0; i < ipma->entry_count; i++) {
-        if (ipma->entries[i].item_id != item_id) {
-            continue;
-        }
-        for (int j = 0; j < ipma->entries[i].association_count; j++) {
-            int idx = ipma->entries[i].property_index[j] & 0x7fff;
-            struct box *prop;
-            const struct colr_box *colr;
-
-            if (idx < 1 || idx > h->meta.iprp.ipco.n_property) {
-                continue;
-            }
-            prop = h->meta.iprp.ipco.property[idx - 1];
-            if (!prop || prop->type != TYPE2UINT("colr")) {
-                continue;
-            }
-            colr = (const struct colr_box *)prop;
-            if (colr->color_type == FOURCC2UINT('p', 'r', 'o', 'f') ||
-                colr->color_type == FOURCC2UINT('r', 'I', 'C', 'C')) {
-                return colr;
-            }
-            nclx = colr;
-        }
-    }
-    return nclx;
-}
-
 /* The nclx matrix/range fill in when the sequence header leaves the matrix
  * unspecified (the same fallback contract as HEIF). */
 static void
@@ -1215,7 +955,7 @@ static struct cs_profile *
 avif_color_profile(const AVIF *h, uint32_t item_id,
                    const struct av1_image *img)
 {
-    const struct colr_box *colr = avif_item_colr(h, item_id);
+    const struct colr_box *colr = media_item_colr(h, item_id);
     struct cs_profile *cp = NULL;
 
     if (colr) {
@@ -1250,60 +990,14 @@ avif_color_profile(const AVIF *h, uint32_t item_id,
     return cp;
 }
 
-/* The alpha plane of a still image is a monochrome AV1 item that an auxl
- * reference points from; the reference targets the colour item. */
-static int
-avif_find_alpha_item(const AVIF *h, uint32_t color_id)
-{
-    for (int i = 0; i < h->meta.iref.refs_count; i++) {
-        const struct itemtype_ref_box *r = &h->meta.iref.refs[i];
-        if (r->type != FOURCC2UINT('a', 'u', 'x', 'l')) {
-            continue;
-        }
-        for (int j = 0; j < r->ref_count; j++) {
-            if (r->to_item_ids[j] != color_id) {
-                continue;
-            }
-            for (int k = 0; k < h->meta.iloc.item_count; k++) {
-                if (h->items[k].item->item_id == r->from_item_id &&
-                    h->items[k].type == TYPE2UINT("av01")) {
-                    return k;
-                }
-            }
-        }
-    }
-    return -1;
-}
-
-/* Does this colour item carry premultiplied alpha?  Per AVIF spec the
- * container signals this by attaching a 'prem' property to the colour item
- * in the iprp/ipco/ipma property hierarchy.  basemedia.c's default ipco
- * slot keeps unknown boxes as a generic box with the correct .type, so we
- * can detect 'prem' here by walking ipma -> property -> type. */
+/* Does this colour item carry premultiplied alpha?  ISO/IEC 23008-12 uses a
+ * prem reference from the colour item to its alpha item; some writers attach
+ * a prem property to the colour item instead. */
 static int
 avif_color_is_premultiplied(const AVIF *h, uint32_t color_id)
 {
-    const struct ipma_box *ipma = &h->meta.iprp.ipma;
-    const struct ipco_box *ipco = &h->meta.iprp.ipco;
-    uint32_t prem_type = FOURCC2UINT('p', 'r', 'e', 'm');
-
-    for (uint32_t i = 0; i < ipma->entry_count; i++) {
-        const struct ipma_item *e = &ipma->entries[i];
-        if (e->item_id != color_id) {
-            continue;
-        }
-        for (int j = 0; j < e->association_count; j++) {
-            int idx = e->property_index[j] & 0x7fff;
-            if (idx < 1 || idx > ipco->n_property) {
-                continue;
-            }
-            struct box *p = ipco->property[idx - 1];
-            if (p && p->type == prem_type) {
-                return 1;
-            }
-        }
-    }
-    return 0;
+    return media_item_has_ref(h, color_id, TYPE2UINT("prem")) ||
+           media_item_property(h, color_id, TYPE2UINT("prem")) != NULL;
 }
 
 /* AVIF alpha is a separate monochrome image and is not premultiplied, so it
@@ -1401,7 +1095,7 @@ avif_find_image_item(const AVIF *h)
     }
     for (int i = 0; i < count; i++) {
         if (h->items[i].type == TYPE2UINT("av01") &&
-            !avif_item_is_aux(h, h->items[i].item->item_id)) {
+            !media_item_has_ref(h, h->items[i].item->item_id, TYPE2UINT("auxl"))) {
             return i;
         }
     }
@@ -1413,212 +1107,6 @@ avif_find_image_item(const AVIF *h)
     return -1;
 }
 
-static int
-avif_parse_meta(AVIF *h, FILE *f, uint64_t size)
-{
-    if (size < 12) {
-        return -EINVAL;
-    }
-    fseek(f, 0, SEEK_SET);
-    int ftyp_size = read_ftyp(f, &h->ftyp);
-    if (ftyp_size < 0 || (uint64_t)ftyp_size > size) {
-        return -EINVAL;
-    }
-
-    uint64_t left = size - ftyp_size;
-    while (left >= 8) {
-        struct box b;
-        uint32_t type = probe_box(f, &b);
-        if (b.size < 8 || b.size > left) {
-            VERR(avif, "box %s size %" PRIu64 " runs past the file",
-                 UINT2TYPE(type), b.size);
-            break;
-        }
-        switch (type) {
-        case FOURCC2UINT('m', 'e', 't', 'a'):
-            read_meta_box(f, &h->meta);
-            break;
-        case FOURCC2UINT('m', 'o', 'o', 'v'):
-            h->moov = realloc(h->moov, (h->moov_num + 1) * sizeof(struct moov_box));
-            read_moov_box(f, h->moov + h->moov_num);
-            h->moov_num++;
-            break;
-        case FOURCC2UINT('m', 'd', 'a', 't'):
-            h->mdat_num++;
-            fseek(f, b.size, SEEK_CUR);
-            break;
-        default:
-            fseek(f, b.size, SEEK_CUR);
-            break;
-        }
-        left -= b.size;
-        VDBG(avif, "%s, read %" PRIu64 ", left %" PRIu64 "", UINT2TYPE(type),
-             b.size, left);
-    }
-    return 0;
-}
-
-static void
-avif_build_items(AVIF *h)
-{
-    if (h->items || h->meta.iloc.item_count == 0) {
-        return;
-    }
-    h->items = calloc(h->meta.iloc.item_count, sizeof(struct avif_item));
-    if (!h->items) {
-        return;
-    }
-    for (int i = 0; i < h->meta.iloc.item_count; i++) {
-        h->items[i].item = &h->meta.iloc.items[i];
-        for (int j = 0; j < (int)h->meta.iinf.entry_count; j++) {
-            if (h->meta.iinf.item_infos[j].item_id ==
-                h->items[i].item->item_id) {
-                h->items[i].type = h->meta.iinf.item_infos[j].item_type;
-            }
-        }
-    }
-}
-
-static int
-avif_item_index(const AVIF *h, uint32_t item_id)
-{
-    for (int i = 0; i < h->meta.iloc.item_count; i++) {
-        if (h->items[i].item->item_id == item_id) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static const struct infe_box *
-avif_item_info(const AVIF *h, uint32_t item_id)
-{
-    for (int i = 0; i < (int)h->meta.iinf.entry_count; i++) {
-        if (h->meta.iinf.item_infos[i].item_id == item_id) {
-            return &h->meta.iinf.item_infos[i];
-        }
-    }
-    return NULL;
-}
-
-static uint64_t
-avif_item_size(const AVIF *h, uint32_t item_id)
-{
-    int idx;
-    uint64_t total = 0;
-
-    if (!h->items) {
-        return 0;
-    }
-    idx = avif_item_index(h, item_id);
-    if (idx < 0) {
-        return 0;
-    }
-    for (int i = 0; i < h->items[idx].item->extent_count; i++) {
-        total += h->items[idx].item->extents[i].extent_length;
-    }
-    return total;
-}
-
-static int
-avif_item_protected(const AVIF *h, uint32_t item_id)
-{
-    const struct infe_box *infe = avif_item_info(h, item_id);
-
-    return infe && infe->item_protection_index != 0;
-}
-
-static int
-avif_ref_targets(const struct itemtype_ref_box *r, uint32_t item_id)
-{
-    for (int i = 0; i < r->ref_count; i++) {
-        if (r->to_item_ids[i] == item_id) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* XMP is a mime item whose content type is the RDF/XML one; other mime
- * items describe the picture differently. */
-static int
-avif_item_is_xmp(const AVIF *h, uint32_t item_id)
-{
-    const struct infe_box *infe = avif_item_info(h, item_id);
-
-    return infe && infe->content_type &&
-           strncmp(infe->content_type, "application/rdf+xml", 19) == 0;
-}
-
-/* Exif and XMP describe the primary item through cdsc, a thumbnail points
- * at it through thmb. */
-static void
-avif_collect_metadata(AVIF *h, uint32_t primary, FILE *f, uint64_t file_size)
-{
-    if (!h->items) {
-        return;
-    }
-    for (int i = 0; i < h->meta.iref.refs_count; i++) {
-        const struct itemtype_ref_box *r = &h->meta.iref.refs[i];
-        int idx;
-        uint32_t type;
-
-        if ((r->type != TYPE2UINT("cdsc") && r->type != TYPE2UINT("thmb")) ||
-            !primary || !avif_ref_targets(r, primary)) {
-            continue;
-        }
-        idx = avif_item_index(h, r->from_item_id);
-        if (idx < 0) {
-            continue;
-        }
-        type = h->items[idx].type;
-        if (r->type == TYPE2UINT("thmb")) {
-            if (!h->thumb_id) {
-                h->thumb_id = r->from_item_id;
-            }
-        } else if (type == TYPE2UINT("Exif")) {
-            if (!h->exif_id) {
-                h->exif_id = r->from_item_id;
-            }
-        } else if (type == TYPE2UINT("mime")) {
-            if (!h->xmp_id && avif_item_is_xmp(h, r->from_item_id)) {
-                h->xmp_id = r->from_item_id;
-            }
-        }
-    }
-    /* tolerate writers that omit the cdsc reference */
-    if (!h->exif_id) {
-        for (int i = 0; i < h->meta.iloc.item_count; i++) {
-            if (h->items[i].type == TYPE2UINT("Exif")) {
-                h->exif_id = h->items[i].item->item_id;
-                break;
-            }
-        }
-    }
-    if (!h->xmp_id) {
-        for (int i = 0; i < h->meta.iloc.item_count; i++) {
-            uint32_t id = h->items[i].item->item_id;
-
-            if (h->items[i].type == TYPE2UINT("mime") &&
-                avif_item_is_xmp(h, id)) {
-                h->xmp_id = id;
-                break;
-            }
-        }
-    }
-    if (h->exif_id) {
-        int idx = avif_item_index(h, h->exif_id);
-
-        if (idx >= 0 && pre_read_item(h, f, idx, file_size) == 0) {
-            h->exif_orientation =
-                media_exif_orientation(h->items[idx].data,
-                                       h->items[idx].length);
-            free(h->items[idx].data);
-            h->items[idx].data = NULL;
-        }
-    }
-}
-
 /* Pack one decoded image into p (BGRA / 16 bit BGRA), then apply the
  * container colour profile and the alpha auxiliary plane.  The iprp
  * transforms are applied separately.  Consumes img and alpha. */
@@ -1627,7 +1115,7 @@ avif_pack_image(AVIF *h, struct pic *p, uint32_t color_id,
                 struct av1_image *img, struct av1_image *alpha,
                 int has_alpha)
 {
-    avif_colr_override_image(avif_item_colr(h, color_id), img);
+    avif_colr_override_image(media_item_colr(h, color_id), img);
     int wide = img->bitdepth > 8;
 
     p->width = img->width;
@@ -1681,27 +1169,6 @@ avif_pack_image(AVIF *h, struct pic *p, uint32_t color_id,
     return p->pixels ? 0 : -ENOMEM;
 }
 
-/* Apply the item's irot/imir/clap properties in ipma order. */
-static void
-avif_apply_transforms_pic(AVIF *h, uint32_t item_id, struct pic *p)
-{
-    struct packed_frame frame = {
-        .pixels = p->pixels,
-        .width = p->width,
-        .height = p->height,
-        .pitch = p->pitch,
-        .bpp = p->depth >> 3,
-    };
-
-    if (packed_apply_transforms(&h->meta.iprp, item_id, &frame) < 0) {
-        return;
-    }
-    p->pixels = frame.pixels;
-    p->width = frame.width;
-    p->height = frame.height;
-    p->pitch = frame.pitch;
-}
-
 static struct pic *
 avif_build_picture(AVIF *h, struct pic *p, uint32_t color_id,
                    struct av1_image *img, struct av1_image *alpha,
@@ -1710,7 +1177,7 @@ avif_build_picture(AVIF *h, struct pic *p, uint32_t color_id,
     if (avif_pack_image(h, p, color_id, img, alpha, has_alpha) < 0) {
         return NULL;
     }
-    avif_apply_transforms_pic(h, color_id, p);
+    media_pic_apply_item_transforms(h, color_id, p);
     return p->pixels ? p : NULL;
 }
 
@@ -1721,11 +1188,11 @@ static int
 avif_decode_grid_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t grid_id,
                       struct av1_image *out)
 {
-    int gi = avif_item_index(h, grid_id);
+    int gi = media_item_index(h, grid_id);
     if (gi < 0) {
         return -EINVAL;
     }
-    if (pre_read_item(h, f, gi, file_size) < 0) {
+    if (media_item_read(h, f, gi, file_size) < 0) {
         return -EINVAL;
     }
     const uint8_t *d = h->items[gi].data;
@@ -1773,10 +1240,10 @@ avif_decode_grid_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t grid_id,
     int got = 0;
 
     for (int j = 0; j < rows * cols; j++) {
-        int ti = avif_item_index(h, dimg->to_item_ids[j]);
+        int ti = media_item_index(h, dimg->to_item_ids[j]);
         struct av1_image tile;
 
-        if (ti < 0 || pre_read_item(h, f, ti, file_size) < 0) {
+        if (ti < 0 || media_item_read(h, f, ti, file_size) < 0) {
             goto fail;
         }
         memset(&tile, 0, sizeof(tile));
@@ -1861,193 +1328,6 @@ fail:
 
 #define AVIF_MAX_DERIVED_DEPTH 8
 
-static int
-avif_dimg_target(const AVIF *h, uint32_t id, uint32_t *target)
-{
-    for (int i = 0; i < h->meta.iref.refs_count; i++) {
-        const struct itemtype_ref_box *r = &h->meta.iref.refs[i];
-
-        if (r->type != FOURCC2UINT('d','i','m','g') ||
-            r->from_item_id != id) {
-            continue;
-        }
-        if (r->ref_count == 0) {
-            return -1;
-        }
-        *target = r->to_item_ids[0];
-        return 0;
-    }
-    return -1;
-}
-
-static uint16_t
-avif_be16(const uint8_t *p)
-{
-    return (uint16_t)((p[0] << 8) | p[1]);
-}
-
-static uint32_t
-avif_be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | p[3];
-}
-
-struct avif_iovl_header {
-    uint16_t fill[4];           /* R, G, B, A (straight alpha) */
-    uint32_t width, height;
-    int field_len;
-};
-
-/* ISO/IEC 23008-12 overlay derived image payload; see the matching parser
- * in format/heif.c.  For an 8 bit canvas the 16 bit fill values are
- * left-aligned, so the high byte is the sample. */
-static int
-avif_parse_iovl(const struct avif_item *it, uint16_t ref_count,
-                struct avif_iovl_header *ov, size_t *offsets_at)
-{
-    const uint8_t *d = it->data;
-    size_t len = (size_t)it->length;
-    size_t pos;
-
-    if (!d || len < 12 || d[0] != 0) {
-        return -EINVAL;
-    }
-    ov->field_len = (d[1] & 1) ? 4 : 2;
-    pos = 2;
-    for (int i = 0; i < 4; i++) {
-        ov->fill[i] = avif_be16(d + pos);
-        pos += 2;
-    }
-    if (pos + (size_t)2 * ov->field_len +
-            (size_t)ref_count * 2 * ov->field_len > len) {
-        return -EINVAL;
-    }
-    if (ov->field_len == 2) {
-        ov->width = avif_be16(d + pos);
-        ov->height = avif_be16(d + pos + 2);
-    } else {
-        ov->width = avif_be32(d + pos);
-        ov->height = avif_be32(d + pos + 4);
-    }
-    pos += (size_t)2 * ov->field_len;
-    if (!ov->width || !ov->height || ov->width > 65535 ||
-        ov->height > 65535) {
-        return -EINVAL;
-    }
-    *offsets_at = pos;
-    return 0;
-}
-
-static void
-avif_blend8(uint8_t *dst, const uint8_t *src)
-{
-    unsigned sa = src[3], da = dst[3], da2, oa;
-
-    if (sa == 0) {
-        return;
-    }
-    if (sa == 255) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = 255;
-        return;
-    }
-    da2 = (da * (255 - sa) + 127) / 255;
-    oa = sa + da2;
-    for (int c = 0; c < 3; c++) {
-        dst[c] = (uint8_t)((src[c] * sa + dst[c] * da2 + oa / 2) / oa);
-    }
-    dst[3] = (uint8_t)oa;
-}
-
-static void
-avif_blend16(uint16_t *dst, const uint16_t *src)
-{
-    uint32_t sa = src[3], da = dst[3];
-    uint64_t da2, oa;
-
-    if (sa == 0) {
-        return;
-    }
-    if (sa == 65535) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = 65535;
-        return;
-    }
-    da2 = ((uint64_t)da * (65535 - sa) + 32767) / 65535;
-    oa = sa + da2;
-    for (int c = 0; c < 3; c++) {
-        dst[c] = (uint16_t)(((uint64_t)src[c] * sa +
-                             (uint64_t)dst[c] * da2 + oa / 2) / oa);
-    }
-    dst[3] = (uint16_t)oa;
-}
-
-static void
-avif_fill_canvas(struct pic *canvas, const uint16_t fill[4])
-{
-    int wide = canvas->depth > 32;
-
-    for (int y = 0; y < canvas->height; y++) {
-        uint8_t *row = (uint8_t *)canvas->pixels +
-                       (size_t)y * canvas->pitch;
-        for (int x = 0; x < canvas->width; x++) {
-            if (wide) {
-                uint16_t *px = (uint16_t *)row + (size_t)x * 4;
-
-                px[0] = fill[2];
-                px[1] = fill[1];
-                px[2] = fill[0];
-                px[3] = fill[3];
-            } else {
-                uint8_t *px = row + (size_t)x * 4;
-
-                px[0] = (uint8_t)(fill[2] >> 8);
-                px[1] = (uint8_t)(fill[1] >> 8);
-                px[2] = (uint8_t)(fill[0] >> 8);
-                px[3] = (uint8_t)(fill[3] >> 8);
-            }
-        }
-    }
-}
-
-static void
-avif_overlay_blit(struct pic *canvas, const struct pic *src, int dx, int dy)
-{
-    int wide = canvas->depth > 32;
-    int bpp = wide ? 8 : 4;
-    long long x0 = dx < 0 ? 0 : dx;
-    long long y0 = dy < 0 ? 0 : dy;
-    long long x1 = (long long)dx + src->width;
-    long long y1 = (long long)dy + src->height;
-
-    if (x1 > canvas->width) {
-        x1 = canvas->width;
-    }
-    if (y1 > canvas->height) {
-        y1 = canvas->height;
-    }
-    for (long long y = y0; y < y1; y++) {
-        for (long long x = x0; x < x1; x++) {
-            const uint8_t *sp = (const uint8_t *)src->pixels +
-                                (size_t)(y - dy) * src->pitch +
-                                (size_t)(x - dx) * bpp;
-            uint8_t *dp = (uint8_t *)canvas->pixels +
-                          (size_t)y * canvas->pitch + (size_t)x * bpp;
-
-            if (wide) {
-                avif_blend16((uint16_t *)dp, (const uint16_t *)sp);
-            } else {
-                avif_blend8(dp, sp);
-            }
-        }
-    }
-}
-
 /* Resolve a derived item to the av01 or grid item that carries its coded
  * samples. */
 static int
@@ -2059,7 +1339,7 @@ avif_resolve_payload(const AVIF *h, uint32_t id, int depth, uint32_t *payload)
     if (depth > AVIF_MAX_DERIVED_DEPTH) {
         return -EINVAL;
     }
-    idx = avif_item_index(h, id);
+    idx = media_item_index(h, id);
     if (idx < 0) {
         return -EINVAL;
     }
@@ -2069,7 +1349,7 @@ avif_resolve_payload(const AVIF *h, uint32_t id, int depth, uint32_t *payload)
         return 0;
     }
     if (type == TYPE2UINT("iden") &&
-        avif_dimg_target(h, id, &target) == 0) {
+        media_item_dimg_target(h, id, &target) == 0) {
         return avif_resolve_payload(h, target, depth + 1, payload);
     }
     return -EINVAL;
@@ -2085,12 +1365,12 @@ avif_decode_item_image(AVIF *h, FILE *f, uint64_t file_size,
     if (avif_resolve_payload(h, rep_id, 0, &payload) < 0) {
         return -EINVAL;
     }
-    idx = avif_item_index(h, payload);
+    idx = media_item_index(h, payload);
     if (idx < 0) {
         return -EINVAL;
     }
     if (h->items[idx].type == TYPE2UINT("av01")) {
-        if (pre_read_item(h, f, idx, file_size) < 0) {
+        if (media_item_read(h, f, idx, file_size) < 0) {
             return -EINVAL;
         }
         return avif_decode_item(h, payload, h->items[idx].data,
@@ -2105,12 +1385,12 @@ static int
 avif_decode_alpha_for(AVIF *h, FILE *f, uint64_t file_size, uint32_t rep_id,
                       uint32_t payload_id, struct av1_image *alpha)
 {
-    int ai = avif_find_alpha_item(h, rep_id);
+    int ai = media_find_alpha_item(h, rep_id, TYPE2UINT("av01"));
 
     if (ai < 0 && payload_id != rep_id) {
-        ai = avif_find_alpha_item(h, payload_id);
+        ai = media_find_alpha_item(h, payload_id, TYPE2UINT("av01"));
     }
-    if (ai < 0 || pre_read_item(h, f, ai, file_size) < 0 ||
+    if (ai < 0 || media_item_read(h, f, ai, file_size) < 0 ||
         h->items[ai].length == 0) {
         return 0;
     }
@@ -2128,14 +1408,14 @@ avif_decode_overlay_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t id,
                          struct pic *out)
 {
     const struct itemtype_ref_box *ref = NULL;
-    struct avif_iovl_header ov;
+    struct media_iovl ov;
     struct pic *canvas = NULL;
-    struct avif_item *it;
+    struct media_item *it;
     size_t pos;
     int use_outer_color;
 
-    int idx = avif_item_index(h, id);
-    if (idx < 0 || pre_read_item(h, f, idx, file_size) < 0) {
+    int idx = media_item_index(h, id);
+    if (idx < 0 || media_item_read(h, f, idx, file_size) < 0) {
         return -EINVAL;
     }
     it = &h->items[idx];
@@ -2150,27 +1430,21 @@ avif_decode_overlay_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t id,
         VERR(avif, "overlay item %u has no dimg reference", id);
         return -EINVAL;
     }
-    if (avif_parse_iovl(it, ref->ref_count, &ov, &pos) < 0) {
+    if (media_iovl_parse(it, ref->ref_count, &ov, &pos) < 0) {
         VERR(avif, "malformed overlay item %u", id);
         return -EINVAL;
     }
 
-    use_outer_color = avif_item_colr(h, id) != NULL;
+    use_outer_color = media_item_colr(h, id) != NULL;
     for (int j = 0; j < ref->ref_count; j++) {
         uint32_t child = ref->to_item_ids[j];
         uint32_t payload;
         struct av1_image img, alpha;
         struct pic *cp;
-        int dx, dy, has_alpha;
+        int32_t dx, dy;
+        int has_alpha;
 
-        if (ov.field_len == 2) {
-            dx = (int16_t)avif_be16(it->data + pos);
-            dy = (int16_t)avif_be16(it->data + pos + 2);
-        } else {
-            dx = (int32_t)avif_be32(it->data + pos);
-            dy = (int32_t)avif_be32(it->data + pos + 4);
-        }
-        pos += (size_t)2 * ov.field_len;
+        media_iovl_offset(it, &ov, pos, j, &dx, &dy);
 
         if (avif_resolve_payload(h, child, 0, &payload) < 0) {
             VERR(avif, "overlay child %d (item %u) has no coded payload",
@@ -2199,7 +1473,7 @@ avif_decode_overlay_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t id,
             AVIF_free(cp);
             goto fail;
         }
-        avif_apply_transforms_pic(h, child, cp);
+        media_pic_apply_item_transforms(h, child, cp);
         if (!canvas) {
             out->width = (int)ov.width;
             out->height = (int)ov.height;
@@ -2213,7 +1487,7 @@ avif_decode_overlay_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t id,
                 AVIF_free(cp);
                 goto fail;
             }
-            avif_fill_canvas(out, ov.fill);
+            media_canvas_fill(out, ov.fill);
             canvas = out;
         }
         if (cp->depth != canvas->depth) {
@@ -2222,7 +1496,7 @@ avif_decode_overlay_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t id,
             AVIF_free(cp);
             goto fail;
         }
-        avif_overlay_blit(canvas, cp, dx, dy);
+        media_canvas_blit(canvas, cp, dx, dy);
         AVIF_free(cp);
     }
     if (!canvas) {
@@ -2247,7 +1521,7 @@ avif_decode_overlay_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t id,
         }
         av1_image_free(&oalpha);
     }
-    avif_apply_transforms_pic(h, id, out);
+    media_pic_apply_item_transforms(h, id, out);
     return 0;
 
 fail:
@@ -2265,7 +1539,7 @@ static struct pic *
 avif_decode_derived_primary(AVIF *h, FILE *f, uint64_t file_size,
                             uint32_t id, struct pic *out)
 {
-    int idx = avif_item_index(h, id);
+    int idx = media_item_index(h, id);
     uint32_t payload;
     struct av1_image img, alpha;
     int has_alpha;
@@ -2313,12 +1587,11 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
 
     struct pic *p = pic_alloc(sizeof(AVIF));
     AVIF *h = p->pic;
-    if (avif_parse_meta(h, f, (uint64_t)file_size) < 0) {
+    if (media_image_parse(h, f, (uint64_t)file_size) < 0) {
         fclose(f);
         AVIF_free(p);
         return NULL;
     }
-    avif_build_items(h);
 
     /* Metadata items hang off the primary picture; also record who they
      * are so AVIF_info() can report them. */
@@ -2327,10 +1600,10 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
     if (!primary_id && prim_idx >= 0) {
         primary_id = h->items[prim_idx].item->item_id;
     }
-    avif_collect_metadata(h, primary_id, f, (uint64_t)file_size);
+    media_image_collect_metadata(h, primary_id, f, (uint64_t)file_size);
 
     /* Track-based animation (avis brand + moov). */
-    if (h->moov_num > 0 && avif_is_avis(h)) {
+    if (h->moov_num > 0 && media_image_has_brand(h, FOURCC2UINT('a','v','i','s'))) {
         struct pic *first = NULL;
         int has_tracks = 0;
 
@@ -2365,17 +1638,17 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
 
     /* Static grid items: the primary is a 'grid' derived image and the
      * pixels live in the dimg tile items. */
-    int primary_idx = primary_id ? avif_item_index(h, primary_id) : -1;
+    int primary_idx = primary_id ? media_item_index(h, primary_id) : -1;
     if (primary_idx >= 0 &&
         h->items[primary_idx].type == FOURCC2UINT('g','r','i','d') &&
-        !avif_item_protected(h, primary_id)) {
+        !media_item_protected(h, primary_id)) {
         uint32_t color_id = primary_id;
-        int alpha_idx = avif_find_alpha_item(h, color_id);
+        int alpha_idx = media_find_alpha_item(h, color_id, TYPE2UINT("av01"));
         struct av1_image alpha;
         int has_alpha = 0;
 
         if (alpha_idx >= 0 &&
-            pre_read_item(h, f, alpha_idx, (uint64_t)file_size) == 0 &&
+            media_item_read(h, f, alpha_idx, (uint64_t)file_size) == 0 &&
             h->items[alpha_idx].length > 0) {
             has_alpha = avif_decode_item(h, h->items[alpha_idx].item->item_id,
                                          h->items[alpha_idx].data,
@@ -2416,7 +1689,7 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
          h->items[primary_idx].type == FOURCC2UINT('i','o','v','l'))) {
         struct pic *out;
 
-        if (avif_item_protected(h, primary_id)) {
+        if (media_item_protected(h, primary_id)) {
             VERR(avif, "derived primary item %u is protected", primary_id);
             fclose(f);
             AVIF_free(p);
@@ -2440,19 +1713,19 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
      * decoder.  The item payload is a low overhead bitstream. */
     int av01_idx = prim_idx;
     int protected_primary = av01_idx >= 0 &&
-        avif_item_protected(h, h->items[av01_idx].item->item_id);
+        media_item_protected(h, h->items[av01_idx].item->item_id);
     if (protected_primary) {
         VWARN(avif, "item %u is protected, not decoding",
               h->items[av01_idx].item->item_id);
     }
     if (!protected_primary && av01_idx >= 0 &&
-        pre_read_item(h, f, av01_idx, (uint64_t)file_size) == 0 &&
+        media_item_read(h, f, av01_idx, (uint64_t)file_size) == 0 &&
         h->items[av01_idx].length > 0) {
         uint32_t color_id = h->items[av01_idx].item->item_id;
-        int alpha_idx = avif_find_alpha_item(h, color_id);
+        int alpha_idx = media_find_alpha_item(h, color_id, TYPE2UINT("av01"));
         if (alpha_idx == av01_idx ||
             (alpha_idx >= 0 &&
-             (pre_read_item(h, f, alpha_idx, (uint64_t)file_size) < 0 ||
+             (media_item_read(h, f, alpha_idx, (uint64_t)file_size) < 0 ||
               h->items[alpha_idx].length == 0))) {
             alpha_idx = -1;
         }
@@ -2504,7 +1777,7 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
         }
         p = pic_alloc(sizeof(AVIF));
         h = p->pic;
-        if (avif_parse_meta(h, f, (uint64_t)file_size) < 0) {
+        if (media_image_parse(h, f, (uint64_t)file_size) < 0) {
             fclose(f);
             AVIF_free(p);
             return NULL;
@@ -2527,7 +1800,6 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
             p->height = ((struct ispe_box *)prop)->image_height;
         }
     }
-    avif_build_items(h);
     VINFO(avif, "no AV1 item decoded, using the ispe size %dx%d", p->width,
           p->height);
     /* ispe is two 32 bit fields; keep the int pitch arithmetic in range */
@@ -2548,210 +1820,46 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
     return p;
 }
 
-static void 
+static void
 AVIF_free(struct pic *p)
 {
-    AVIF * a = (AVIF *)p->pic;
-    if (a->items) {
-        for (int i = 0; i < a->meta.iloc.item_count; i++) {
-            free(a->items[i].data);
-        }
-        free(a->items);
-    }
-    if (a->moov) {
-        for (int i = 0; i < a->moov_num; i++) free_moov_box(a->moov + i);
-        free(a->moov);
-    }
-    if (a->ftyp.compatible_brands) {
-        free(a->ftyp.compatible_brands);
-    }
-    free_meta_box(&a->meta);
+    media_image_release((AVIF *)p->pic);
     free(p->pixels);
     pic_free(p);
 }
 
-
 static void
-AVIF_info(FILE *f, struct pic* p)
+avif_print_property(FILE *f, const struct box *b)
 {
-    AVIF * h = (AVIF *)p->pic;
-    fprintf(f, "AVIF file format:\n");
-    fprintf(f, "-----------------------\n");
-    char *s1;
-    /* read_ftyp() reads the box header straight into ftyp_box, so the
-     * "major_brand" member holds the box type, "minor_version" holds the
-     * ftyp major brand and compatible_brands[0] holds the minor version. */
-    fprintf(f, "\tbrand: %s", UINT2TYPE(h->ftyp.minor_version));
-    if (h->ftyp.compatible_brands && h->ftyp.size >= 20) {
-        fprintf(f, " compatible %s",
-                UINT2TYPE(h->ftyp.compatible_brands[1]));
+    if (b->type != TYPE2UINT("av1C")) {
+        return;
     }
-    fprintf(f, "\n");
-    fprintf(f, "\theight: %d, width: %d\n", p->height, p->width);
+    const struct av1C_box *av1c = (const struct av1C_box *)b;
 
-    fprintf(f, "\tmeta box --------------\n");
-    fprintf(f, "\t");
-    print_box(f, &h->meta.hdlr);
-    s1 = UINT2TYPE(h->meta.hdlr.handler_type);
-    fprintf(f, " pre_define=%d,handle_type=\"%s\"", h->meta.hdlr.pre_defined, s1);
-    if (h->meta.hdlr.name) {
-        fprintf(f, ",name=%s", h->meta.hdlr.name);
-    }
-    fprintf(f, "\n");
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.pitm);
-    fprintf(f, " item_id=%u", h->meta.pitm.item_id);
-    fprintf(f, "\n");
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iloc);
-    fprintf(f, "\n");
-    for (int i = 0; i < h->meta.iloc.item_count; i ++) {
-        fprintf(f, "\t\t");
-        if (h->meta.iloc.version == 1 || h->meta.iloc.version == 2) {
-            fprintf(f, "construct_method=%d,", h->meta.iloc.items[i].construct_method);
-        }
-        fprintf(f,"item_id=%u,data_ref_id=%d,base_offset=%" PRIu64
-                ",extent_count=%d\n",
-                h->meta.iloc.items[i].item_id,
-                h->meta.iloc.items[i].data_ref_id,
-                h->meta.iloc.items[i].base_offset,
-                h->meta.iloc.items[i].extent_count);
-        for (int j = 0; j < h->meta.iloc.items[i].extent_count; j ++) {
-            fprintf(f, "\t\t\t");
-            if (h->meta.iloc.version == 1 || h->meta.iloc.version == 2) {
-                fprintf(f, "extent_id=%" PRIu64 ",",
-                        h->meta.iloc.items[i].extents[j].extent_index);
-            }
-            fprintf(f, "extent_offset=%" PRIu64 ",extent_length=%" PRIu64 "\n",
-                    h->meta.iloc.items[i].extents[j].extent_offset,
-                    h->meta.iloc.items[i].extents[j].extent_length);
-        }
-    }
-    fprintf(f, "\n");
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iinf);
-    fprintf(f, "\n");
-    for (int i = 0; i < (int)h->meta.iinf.entry_count; i++) {
-        fprintf(f, "\t\t");
-        print_box(f, &h->meta.iinf.item_infos[i]);
-        s1 = UINT2TYPE(h->meta.iinf.item_infos[i].item_type);
-        fprintf(f, " item_id=%u,item_protection_index=%d,item_type=%s",
-            h->meta.iinf.item_infos[i].item_id, h->meta.iinf.item_infos[i].item_protection_index,
-            s1);
-        fprintf(f, "\n");
-    }
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iprp);
-    fprintf(f, "\n\t");
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iprp.ipco);
-    fprintf(f, "\n\t");
-    for (int i = 0; i < h->meta.iprp.ipco.n_property; i ++) {
-        fprintf(f, "\t\t");
-        print_box(f, h->meta.iprp.ipco.property[i]);
-        if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("ispe")) {
-            fprintf(f, ", width %d, height %d", 
-                ((struct ispe_box *)(h->meta.iprp.ipco.property[i]))->image_width,
-                ((struct ispe_box *)(h->meta.iprp.ipco.property[i]))->image_height);
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("av1C")) {
-            struct av1C_box * av1c = (struct av1C_box *)(h->meta.iprp.ipco.property[i]);
-
-            fprintf(f, " config marker %d, version %d, seq_profile %d, seq_level_idx_0 %d\n", av1c->marker,
-                    av1c->version, av1c->seq_profile, av1c->seq_level_idx_0);
-            fprintf(f, "\t\t\t\tseq_tier_0 %d, high_bitdepth %d, twelve_bit %d, monochrome %d\n",
-                av1c->seq_tier_0, av1c->high_bitdepth, av1c->twelve_bit, av1c->monochrome);
-            fprintf(f, "\t\t\t\tchroma_subsampling_x %d, chroma_subsampling_y %d, chroma_sample_position %d\n",
-                av1c->chroma_subsampling_x, av1c->chroma_subsampling_y, av1c->chroma_sample_position);
-    
-            fprintf(f, "\t\t\t\tinitial_presentation_delay_present %d", av1c->initial_presentation_delay_present);
-            if (av1c->initial_presentation_delay_present)
-                fprintf(f, " initial_presentation_delay_minus_one %d\n", av1c->initial_presentation_delay_minus_one);            
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("pixi")) {
-            struct pixi_box * pixi = (struct pixi_box *)(h->meta.iprp.ipco.property[i]);
-            fprintf(f, "\tnum_channels : %d\n", pixi->num_channels);
-            for (int i = 0; i < pixi->num_channels; i ++) {
-                fprintf(f, "\t\t\t\t bits_per_channel %d\n", pixi->bits_per_channel[i]);
-            }
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("irot")) {
-            fprintf(f, ", angle %d", ((struct irot_box *)
-                    h->meta.iprp.ipco.property[i])->angle * 90);
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("imir")) {
-            fprintf(f, ", axis %d", ((struct imir_box *)
-                    h->meta.iprp.ipco.property[i])->axis);
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("clap")) {
-            struct clap_box *clap = (struct clap_box *)
-                h->meta.iprp.ipco.property[i];
-            fprintf(f, ", width %d/%d, height %d/%d, offset %d/%d %d/%d",
-                    clap->cleanApertureWidthN, clap->cleanApertureWidthD,
-                    clap->cleanApertureHeightN, clap->cleanApertureHeightD,
-                    clap->horizOffN, clap->horizOffD,
-                    clap->vertOffN, clap->vertOffD);
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("pasp")) {
-            struct pasp_box *pasp = (struct pasp_box *)
-                h->meta.iprp.ipco.property[i];
-            fprintf(f, ", hSpacing %d, vSpacing %d", pasp->hSpacing,
-                    pasp->vSpacing);
-        }
-        fprintf(f, "\n\t");
-    }
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iprp.ipma);
-    fprintf(f, "\n");
-    for (int i = 0; i < (int)h->meta.iprp.ipma.entry_count; i++) {
-        struct ipma_item *ipma = &h->meta.iprp.ipma.entries[i];
-        fprintf(f, "\t\titem %d: association_count %d\n", ipma->item_id, ipma->association_count);
-        for (int j = 0; j < ipma->association_count; j ++) {
-            fprintf(f, "\t\t\tessential %d, id %d \n", ipma->property_index[j] >> 15, ipma->property_index[j] & 0x7fff);
-        }
-    }
-    fprintf(f, "\n");
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iref);
-    fprintf(f, "\n");
-    for (int i = 0; i < h->meta.iref.refs_count; i ++) {
-        fprintf(f, "\t\t");
-        s1 = UINT2TYPE(h->meta.iref.refs[i].type);
-        fprintf(f, "ref_type=%s,from_item_id=%d,ref_count=%d", s1,
-            h->meta.iref.refs[i].from_item_id,
-            h->meta.iref.refs[i].ref_count);
-        for (int j = 0; j < h->meta.iref.refs[i].ref_count; j ++) {
-            fprintf(f, ",to_item=%d",  h->meta.iref.refs[i].to_item_ids[j]);
-        }
-        fprintf(f, "\n");
-    }
-
-    if (h->exif_id || h->xmp_id || h->thumb_id ||
-        h->meta.ipro.protection_count) {
-        fprintf(f, "\tmetadata:\n");
-        if (h->exif_id) {
-            fprintf(f, "\t\texif item %u, %" PRIu64
-                    " bytes, orientation %d\n", h->exif_id,
-                    avif_item_size(h, h->exif_id), h->exif_orientation);
-        }
-        if (h->xmp_id) {
-            const struct infe_box *infe = avif_item_info(h, h->xmp_id);
-            fprintf(f, "\t\txmp item %u, %" PRIu64 " bytes, type %s\n",
-                    h->xmp_id, avif_item_size(h, h->xmp_id),
-                    infe && infe->content_type ? infe->content_type : "?");
-        }
-        if (h->thumb_id) {
-            fprintf(f, "\t\tthumbnail item %u, %" PRIu64 " bytes\n",
-                    h->thumb_id, avif_item_size(h, h->thumb_id));
-        }
-        if (h->meta.ipro.protection_count) {
-            fprintf(f, "\t\tprotection entries %d\n",
-                    h->meta.ipro.protection_count);
-        }
-        fprintf(f, "\n");
+    fprintf(f, " config marker %d, version %d, seq_profile %d, seq_level_idx_0 %d\n",
+            av1c->marker, av1c->version, av1c->seq_profile,
+            av1c->seq_level_idx_0);
+    fprintf(f, "\t\t\t\tseq_tier_0 %d, high_bitdepth %d, twelve_bit %d, monochrome %d\n",
+            av1c->seq_tier_0, av1c->high_bitdepth, av1c->twelve_bit,
+            av1c->monochrome);
+    fprintf(f, "\t\t\t\tchroma_subsampling_x %d, chroma_subsampling_y %d, "
+            "chroma_sample_position %d\n",
+            av1c->chroma_subsampling_x, av1c->chroma_subsampling_y,
+            av1c->chroma_sample_position);
+    fprintf(f, "\t\t\t\tinitial_presentation_delay_present %d",
+            av1c->initial_presentation_delay_present);
+    if (av1c->initial_presentation_delay_present) {
+        fprintf(f, " initial_presentation_delay_minus_one %d",
+                av1c->initial_presentation_delay_minus_one);
     }
 }
 
-
+static void
+AVIF_info(FILE *f, struct pic *p)
+{
+    media_image_print(f, "AVIF", (AVIF *)p->pic, p->width, p->height,
+                      avif_print_property);
+}
 
 static struct file_ops avif_ops = {
     .name = "AVIF",

@@ -24,10 +24,6 @@ static void HEIF_free(struct pic *p);
 static int heif_colr_override(const struct colr_box *colr,
                               struct hevc_color_override *ov);
 
-/* Derived images can reference each other; refuse reference cycles instead
- * of recursing forever. */
-#define HEIF_MAX_DERIVED_DEPTH 8
-
 static struct pic *heif_decode_item(HEIF *h, uint32_t id, int depth);
 static void heif_apply_output_color(HEIF *h, uint32_t id, struct pic *p);
 static int heif_grid_output_bits(HEIF *h, uint32_t grid_id);
@@ -200,233 +196,22 @@ int read_HEVCSampleEntry(FILE *f, struct SampleEntry **b)
     return 0;
 }
 
-struct heif_item *
-find_item_by_id(HEIF *h, uint32_t id)
-{
-    for (int i = 0; i < h->meta.iloc.item_count; i++) {
-        if (h->items[i].item->item_id == id) {
-            return h->items+i;
-        }
-    }
-    return NULL;
-}
-
-struct box *
-get_ipma_item_from_item_id(HEIF *h, uint32_t id, uint32_t fourcc)
-{
-    for (uint32_t i = 0; i < h->meta.iprp.ipma.entry_count; i++) {
-        for (int j = 0; j < h->meta.iprp.ipma.entries[i].association_count; j++) {
-            if (h->meta.iprp.ipma.entries[i].item_id == id) {
-                for (int k = 0; k < h->meta.iprp.ipma.entries[i].association_count; k++) {
-                    // int essential = h->meta.iprp.ipma.entries[i].property_index[k] >> 15;
-                    int property_index = h->meta.iprp.ipma.entries[i].property_index[k] & 0x7FFF;
-                    if (property_index < 1 ||
-                        property_index > (int)h->meta.iprp.ipco.n_property) {
-                        continue;
-                    }
-                    struct box *b = (struct box *)h->meta.iprp.ipco.property[property_index-1];
-                    if (b->type == fourcc) {
-                        return h->meta.iprp.ipco.property[property_index-1];
-                    }
-                }
-            }
-        }
-    }
-    return NULL;
-}
-
-struct hvcC_box *
+static struct hvcC_box *
 get_hvcc_from_item_id(HEIF *h, uint32_t id)
 {
-    return (struct hvcC_box *)get_ipma_item_from_item_id(h, id, FOURCC2UINT('h', 'v', 'c', 'C'));
+    return (struct hvcC_box *)media_item_property(h, id, TYPE2UINT("hvcC"));
 }
 
-struct auxC_box *
-get_auxc_from_item_id(HEIF *h, uint32_t id)
+static struct auxC_box *
+heif_auxc(HEIF *h, uint32_t id)
 {
-    return (struct auxC_box *)get_ipma_item_from_item_id(h, id, FOURCC2UINT('a', 'u', 'x', 'C'));
-
+    return (struct auxC_box *)media_item_property(h, id, TYPE2UINT("auxC"));
 }
 
-int has_primary_item(HEIF *h)
+static struct ispe_box *
+heif_ispe(HEIF *h, uint32_t id)
 {
-    return h->meta.pitm.type == FOURCC2UINT('p', 'i', 't', 'm');
-}
-
-uint32_t get_primary_item_id(HEIF *h)
-{
-    return h->meta.pitm.item_id;
-}
-
-static struct infe_box *
-heif_item_info(HEIF *h, uint32_t id)
-{
-    for (uint32_t i = 0; i < h->meta.iinf.entry_count; i++) {
-        if (h->meta.iinf.item_infos[i].item_id == id) {
-            return &h->meta.iinf.item_infos[i];
-        }
-    }
-    return NULL;
-}
-
-/* An item carrying a protection index is encrypted; the payload cannot be
- * decoded without the key, so the decoder must lay off it. */
-static bool
-heif_item_protected(HEIF *h, uint32_t id)
-{
-    struct infe_box *infe = heif_item_info(h, id);
-
-    return infe && infe->item_protection_index != 0;
-}
-
-static int
-heif_item_index(HEIF *h, uint32_t id)
-{
-    for (int i = 0; i < h->meta.iloc.item_count; i++) {
-        if (h->items[i].item->item_id == id) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static int
-heif_ref_targets(const struct itemtype_ref_box *r, uint32_t id)
-{
-    for (int i = 0; i < r->ref_count; i++) {
-        if (r->to_item_ids[i] == id) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static uint64_t
-heif_item_size(HEIF *h, uint32_t id)
-{
-    int idx = heif_item_index(h, id);
-    uint64_t total = 0;
-
-    if (idx < 0) {
-        return 0;
-    }
-    for (int i = 0; i < h->items[idx].item->extent_count; i++) {
-        total += h->items[idx].item->extents[i].extent_length;
-    }
-    return total;
-}
-
-/* XMP is a mime item whose content type is the RDF/XML one; other mime
- * items describe the picture differently. */
-static bool
-heif_is_xmp(HEIF *h, uint32_t id)
-{
-    struct infe_box *infe = heif_item_info(h, id);
-
-    return infe && infe->content_type &&
-           strncmp(infe->content_type, "application/rdf+xml", 19) == 0;
-}
-
-struct ispe_box *
-get_ispe_by_item_id(HEIF *h, uint32_t id)
-{
-    for (uint32_t i = 0; i < h->meta.iprp.ipma.entry_count; i++) {
-        if (h->meta.iprp.ipma.entries[i].item_id == id) {
-            for (int k = 0; k < h->meta.iprp.ipma.entries[i].association_count; k++) {
-                // int essential = h->meta.iprp.ipma.entries[i].property_index[k] >> 15;
-                int property_index = h->meta.iprp.ipma.entries[i].property_index[k] & 0x7FFF;
-                if (property_index < 1 ||
-                    property_index > (int)h->meta.iprp.ipco.n_property) {
-                    continue;
-                }
-                struct box *bb = h->meta.iprp.ipco.property[property_index - 1];
-                if (bb->type == FOURCC2UINT('i', 's', 'p', 'e')) {
-                    return (struct ispe_box *)bb;
-                }
-            }
-            break;
-        }
-    }
-    return NULL;
-}
-
-/* Concatenate every extent into one item payload.  Extents are stored back
- * to back in the file (method 0) or in the meta idat box (method 1); method
- * 2 addresses other items, which cannot be resolved into a byte range. */
-static void
-pre_read_item(HEIF * h, FILE *f, uint32_t idx)
-{
-    const struct item_location *loc = h->items[idx].item;
-    uint64_t total = 0, off = 0;
-
-    h->items[idx].data = NULL;
-    h->items[idx].length = 0;
-    if (loc->extent_count <= 0) {
-        return;
-    }
-    long here = ftell(f);
-    fseek(f, 0, SEEK_END);
-    uint64_t file_size = (uint64_t)ftell(f);
-    fseek(f, here, SEEK_SET);
-    for (int i = 0; i < loc->extent_count; i++) {
-        total += loc->extents[i].extent_length;
-        /* every extent is a slice of this file (or of idat inside it), so
-         * an item longer than the file is a damaged iloc, not a request
-         * for a multi-gigabyte buffer */
-        if (loc->extents[i].extent_length > file_size || total > file_size) {
-            VERR(heif, "item %u claims %" PRIu64 " bytes of a %" PRIu64 " byte file",
-                 loc->item_id, total, file_size);
-            return;
-        }
-    }
-    h->items[idx].data = malloc(total ? (size_t)total : 1);
-    if (!h->items[idx].data) {
-        VERR(heif, "cannot allocate %" PRIu64 " bytes for item %u", total,
-             loc->item_id);
-        return;
-    }
-    for (int i = 0; i < loc->extent_count; i++) {
-        const struct item_extent *e = &loc->extents[i];
-        uint64_t at = loc->base_offset + e->extent_offset;
-
-        if (e->extent_length == 0) {
-            continue;
-        }
-        if (loc->construct_method == 0) {
-            if (fseek(f, (long)at, SEEK_SET) != 0 ||
-                fread(h->items[idx].data + off, 1,
-                      (size_t)e->extent_length, f) !=
-                    (size_t)e->extent_length) {
-                VERR(heif, "cannot read item %u extent %d", loc->item_id, i);
-                goto fail;
-            }
-        } else if (loc->construct_method == 1) {
-            uint64_t idat_len =
-                h->meta.idat.data ? (uint64_t)h->meta.idat.size - 8 : 0;
-
-            if (at > idat_len || e->extent_length > idat_len - at) {
-                VERR(heif, "item %u extent %d runs past the idat box",
-                     loc->item_id, i);
-                goto fail;
-            }
-            memcpy(h->items[idx].data + off, h->meta.idat.data + at,
-                   (size_t)e->extent_length);
-        } else {
-            VWARN(heif, "item %u uses construction method %u, not supported",
-                  loc->item_id, (unsigned)loc->construct_method);
-            goto fail;
-        }
-        off += e->extent_length;
-    }
-    h->items[idx].length = off;
-    VDBG(heif, "read item %u, length %" PRIu64 ", method %u, extents %d",
-         loc->item_id, h->items[idx].length, (unsigned)loc->construct_method,
-         loc->extent_count);
-    return;
-fail:
-    free(h->items[idx].data);
-    h->items[idx].data = NULL;
-    h->items[idx].length = 0;
+    return (struct ispe_box *)media_item_property(h, id, TYPE2UINT("ispe"));
 }
 
 int decode_hvc1(uint8_t *data, uint64_t len, uint8_t *pixels, int pitch,
@@ -459,79 +244,6 @@ int decode_hvc1(uint8_t *data, uint64_t len, uint8_t *pixels, int pitch,
         return -EINVAL;
     }
     return 0;
-}
-
-/* Exif and XMP describe the primary item through cdsc; a thumbnail points
- * at it through thmb. */
-static void
-heif_collect_metadata(HEIF *h, uint32_t primary, FILE *f)
-{
-    if (!h->items) {
-        return;
-    }
-    for (int i = 0; i < h->meta.iref.refs_count; i++) {
-        struct itemtype_ref_box *r = &h->meta.iref.refs[i];
-        int idx;
-        uint32_t type;
-
-        if ((r->type != TYPE2UINT("cdsc") &&
-             r->type != TYPE2UINT("thmb")) ||
-            !primary || !heif_ref_targets(r, primary)) {
-            continue;
-        }
-        idx = heif_item_index(h, r->from_item_id);
-        if (idx < 0) {
-            continue;
-        }
-        type = h->items[idx].type;
-        if (r->type == TYPE2UINT("thmb")) {
-            if (!h->thumb_id) {
-                h->thumb_id = r->from_item_id;
-            }
-        } else if (type == TYPE2UINT("Exif")) {
-            if (!h->exif_id) {
-                h->exif_id = r->from_item_id;
-            }
-        } else if (type == TYPE2UINT("mime")) {
-            if (!h->xmp_id && heif_is_xmp(h, r->from_item_id)) {
-                h->xmp_id = r->from_item_id;
-            }
-        }
-    }
-    /* tolerate writers that omit the cdsc reference */
-    if (!h->exif_id) {
-        for (int i = 0; i < h->meta.iloc.item_count; i++) {
-            if (h->items[i].type == TYPE2UINT("Exif")) {
-                h->exif_id = h->items[i].item->item_id;
-                break;
-            }
-        }
-    }
-    if (!h->xmp_id) {
-        for (int i = 0; i < h->meta.iloc.item_count; i++) {
-            uint32_t id = h->items[i].item->item_id;
-
-            if (h->items[i].type == TYPE2UINT("mime") &&
-                heif_is_xmp(h, id)) {
-                h->xmp_id = id;
-                break;
-            }
-        }
-    }
-    if (h->exif_id) {
-        int idx = heif_item_index(h, h->exif_id);
-
-        if (idx >= 0) {
-            pre_read_item(h, f, idx);
-            if (h->items[idx].data && h->items[idx].length) {
-                h->exif_orientation =
-                    media_exif_orientation(h->items[idx].data,
-                                           h->items[idx].length);
-            }
-            free(h->items[idx].data);
-            h->items[idx].data = NULL;
-        }
-    }
 }
 
 static void
@@ -594,7 +306,7 @@ HEIF_load_one(int width, int height, uint8_t *data, int length,
 }
 
 static int
-read_grid_header(struct heif_item *it, struct grid *ig)
+read_grid_header(struct media_item *it, struct grid *ig)
 {
     if (it->length < 4) {
         return -EINVAL;
@@ -626,7 +338,7 @@ read_grid_header(struct heif_item *it, struct grid *ig)
 /* the dimg reference lists the tiles in raster order, so tile j belongs at
  * (j % columns, j / columns) on the grid canvas */
 static int
-decode_grid_items(HEIF *h, struct heif_item *it, struct pic *p)
+decode_grid_items(HEIF *h, struct media_item *it, struct pic *p)
 {
     struct grid ig;
     if (read_grid_header(it, &ig) < 0) {
@@ -658,15 +370,15 @@ decode_grid_items(HEIF *h, struct heif_item *it, struct pic *p)
         }
         struct hevc_color_override gov;
         int ghave = heif_colr_override((struct colr_box *)
-            get_ipma_item_from_item_id(h, it->item->item_id,
+            media_item_property(h, it->item->item_id,
                                        FOURCC2UINT('c','o','l','r')), &gov);
         int decoded = 0;
         for (int j = 0; j < ref->ref_count; j++) {
-            struct heif_item *item = find_item_by_id(h, ref->to_item_ids[j]);
+            struct media_item *item = media_item_find(h, ref->to_item_ids[j]);
             struct hvcC_box *conf =
                 get_hvcc_from_item_id(h, ref->to_item_ids[j]);
             struct ispe_box *ispe =
-                get_ispe_by_item_id(h, ref->to_item_ids[j]);
+                heif_ispe(h, ref->to_item_ids[j]);
             if (!item || item->type != TYPE2UINT("hvc1") || !conf || !ispe ||
                 !item->data || item->length == 0) {
                 VERR(heif, "grid tile %d is not a decodable hvc1 item", j);
@@ -730,11 +442,11 @@ static int
 decode_primary_item(HEIF *h, struct pic *p)
 {
     int num = 0;
-    if (!has_primary_item(h)) {
+    if (!media_image_has_primary(h)) {
         //no primary
         return num;
     }
-    uint32_t primary_id = get_primary_item_id(h);
+    uint32_t primary_id = media_image_primary_id(h);
     VINFO(heif, "primary id %u", primary_id);
     int pri_index = 0;
     for (pri_index = 0; pri_index < (int)h->meta.iloc.item_count; pri_index++) {
@@ -746,8 +458,8 @@ decode_primary_item(HEIF *h, struct pic *p)
     if (pri_index >= h->meta.iloc.item_count) {
         return 0;
     }
-    struct heif_item *pri_item = &h->items[pri_index];
-    if (heif_item_protected(h, primary_id)) {
+    struct media_item *pri_item = &h->items[pri_index];
+    if (media_item_protected(h, primary_id)) {
         VWARN(heif, "item %u is protected, not decoding", primary_id);
         return 0;
     }
@@ -789,7 +501,7 @@ decode_primary_item(HEIF *h, struct pic *p)
         }
         struct hevc_color_override pov;
         int phave = heif_colr_override((struct colr_box *)
-            get_ipma_item_from_item_id(h, primary_id,
+            media_item_property(h, primary_id,
                                        FOURCC2UINT('c','o','l','r')), &pov);
         if (decode_hvc1(pri_item->data, pri_item->length, p->pixels, p->pitch,
                         p->height, &conf->hps, p->depth,
@@ -801,45 +513,6 @@ decode_primary_item(HEIF *h, struct pic *p)
         num ++;
     }
     return num;
-}
-
-/* Auxiliary types from ISO/IEC 23008-12 and the CICP systems URNs: auxid 1
- * carries alpha, auxid 2 carries depth. */
-static bool
-heif_aux_is_alpha(const char *aux_type)
-{
-    return strcmp(aux_type, "urn:mpeg:hevc:2015:auxid:1") == 0 ||
-           strcmp(aux_type, "urn:mpeg:avc:2015:auxid:1") == 0 ||
-           strcmp(aux_type, "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha") == 0;
-}
-
-static bool
-heif_aux_is_depth(const char *aux_type)
-{
-    return strcmp(aux_type, "urn:mpeg:hevc:2015:auxid:2") == 0 ||
-           strcmp(aux_type, "urn:mpeg:avc:2015:auxid:2") == 0 ||
-           strcmp(aux_type, "urn:mpeg:mpegB:cicp:systems:auxiliary:depth") == 0;
-}
-
-/* A prem reference from the colour item to its alpha item says the stored
- * colour samples are already multiplied by alpha. */
-static bool
-heif_alpha_is_premultiplied(const HEIF *h, uint32_t color_id,
-                            uint32_t alpha_id)
-{
-    for (int i = 0; i < h->meta.iref.refs_count; i++) {
-        const struct itemtype_ref_box *r = &h->meta.iref.refs[i];
-        if (r->type != FOURCC2UINT('p', 'r', 'e', 'm') ||
-            r->from_item_id != color_id) {
-            continue;
-        }
-        for (int j = 0; j < r->ref_count; j++) {
-            if (r->to_item_ids[j] == alpha_id) {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 /* Only the alpha channel comes from the auxiliary plane.  The packed output
@@ -912,7 +585,7 @@ heif_colr_override(const struct colr_box *colr,
 static struct cs_profile *
 heif_color_profile(HEIF *h, uint32_t item_id)
 {
-    struct colr_box *colr = (struct colr_box *)get_ipma_item_from_item_id(
+    struct colr_box *colr = (struct colr_box *)media_item_property(
         h, item_id, FOURCC2UINT('c', 'o', 'l', 'r'));
 
     if (colr) {
@@ -979,18 +652,18 @@ decode_reference_items_for_primary(HEIF *h, uint32_t primary_id, struct pic *p)
         for (int j = 0; j < ref->ref_count; j++) {
             uint32_t id = ref->to_item_ids[j];
             if (id == primary_id) {
-                struct heif_item *r = find_item_by_id(h, ref->from_item_id);
+                struct media_item *r = media_item_find(h, ref->from_item_id);
                 if (!r) {
                     continue;
                 }
                 if (r->type == TYPE2UINT("hvc1") && ref->type == TYPE2UINT("auxl")) {
                     struct hvcC_box *conf = get_hvcc_from_item_id(h, r->item->item_id);
-                    struct auxC_box *auxc = get_auxc_from_item_id(h, r->item->item_id);
+                    struct auxC_box *auxc = heif_auxc(h, r->item->item_id);
                     if (!conf || !auxc || !auxc->aux_type) {
                         continue;
                     }
-                    if (heif_aux_is_alpha(auxc->aux_type)) {
-                        if (heif_item_protected(h, r->item->item_id)) {
+                    if (media_aux_is_alpha(auxc->aux_type)) {
+                        if (media_item_protected(h, r->item->item_id)) {
                             VWARN(heif, "alpha item %u is protected, skipping",
                                   r->item->item_id);
                             continue;
@@ -1000,10 +673,10 @@ decode_reference_items_for_primary(HEIF *h, uint32_t primary_id, struct pic *p)
                                   r->item->item_id);
                             continue;
                         }
-                        bool prem = heif_alpha_is_premultiplied(
+                        bool prem = media_alpha_premultiplied(
                             h, primary_id, r->item->item_id);
                         struct ispe_box *ispe =
-                            get_ispe_by_item_id(h, r->item->item_id);
+                            heif_ispe(h, r->item->item_id);
                         int aw = ispe ? (int)ispe->image_width : p->width;
                         int ah = ispe ? (int)ispe->image_height : p->height;
                         VDBG(heif, "decoding auxl image: alpha plane%s",
@@ -1019,7 +692,7 @@ decode_reference_items_for_primary(HEIF *h, uint32_t primary_id, struct pic *p)
                         }
                         heif_apply_alpha(p, p1, prem);
                         heif_pic_free(p1);
-                    } else if (heif_aux_is_depth(auxc->aux_type)) {
+                    } else if (media_aux_is_depth(auxc->aux_type)) {
                         VDBG(heif, "skipping auxl image: depth plane");
                     } else {
                         VDBG(heif, "skipping auxl image of type %s",
@@ -1071,56 +744,14 @@ is_aux_item(HEIF *h, uint32_t id)
     return false;
 }
 
-/* irot, imir and clap rewrite the packed picture after the alpha plane has
- * been merged, in the order the properties are associated in ipma. */
-static void
-heif_apply_transforms(HEIF *h, uint32_t item_id, struct pic *p)
-{
-    struct packed_frame frame = {
-        .pixels = p->pixels,
-        .width = p->width,
-        .height = p->height,
-        .pitch = p->pitch,
-        .bpp = p->depth >> 3,
-    };
-
-    if (packed_apply_transforms(&h->meta.iprp, item_id, &frame) < 0) {
-        return;
-    }
-    p->pixels = frame.pixels;
-    p->width = frame.width;
-    p->height = frame.height;
-    p->pitch = frame.pitch;
-}
-
 /* -------------------------------------------------------------------------
  * Derived image items: 'iden' (identity) and 'iovl' (overlay).
  * ---------------------------------------------------------------------- */
 
-/* The first dimg reference of an item, which lists its derived children in
- * the order the item payload expects them. */
-static int
-heif_dimg_target(HEIF *h, uint32_t id, uint32_t *target)
-{
-    for (int i = 0; i < h->meta.iref.refs_count; i++) {
-        struct itemtype_ref_box *r = &h->meta.iref.refs[i];
-
-        if (r->type != TYPE2UINT("dimg") || r->from_item_id != id) {
-            continue;
-        }
-        if (r->ref_count == 0) {
-            return -1;
-        }
-        *target = r->to_item_ids[0];
-        return 0;
-    }
-    return -1;
-}
-
 static int
 heif_item_has_color(HEIF *h, uint32_t id)
 {
-    return get_ipma_item_from_item_id(h, id, FOURCC2UINT('c','o','l','r')) ||
+    return media_item_property(h, id, FOURCC2UINT('c','o','l','r')) ||
            get_hvcc_from_item_id(h, id);
 }
 
@@ -1131,32 +762,32 @@ heif_apply_item_alpha(HEIF *h, uint32_t color_id, struct pic *p)
 {
     for (int i = 0; i < h->meta.iref.refs_count; i++) {
         struct itemtype_ref_box *ref = &h->meta.iref.refs[i];
-        struct heif_item *r;
+        struct media_item *r;
         struct hvcC_box *conf;
         struct auxC_box *auxc;
 
         if (ref->type != TYPE2UINT("auxl") ||
-            !heif_ref_targets(ref, color_id)) {
+            !media_ref_targets(ref, color_id)) {
             continue;
         }
-        r = find_item_by_id(h, ref->from_item_id);
+        r = media_item_find(h, ref->from_item_id);
         if (!r || r->type != TYPE2UINT("hvc1")) {
             continue;
         }
         conf = get_hvcc_from_item_id(h, r->item->item_id);
-        auxc = get_auxc_from_item_id(h, r->item->item_id);
+        auxc = heif_auxc(h, r->item->item_id);
         if (!conf || !auxc || !auxc->aux_type) {
             continue;
         }
-        if (!heif_aux_is_alpha(auxc->aux_type)) {
-            if (heif_aux_is_depth(auxc->aux_type)) {
+        if (!media_aux_is_alpha(auxc->aux_type)) {
+            if (media_aux_is_depth(auxc->aux_type)) {
                 VDBG(heif, "skipping auxl image: depth plane");
             } else {
                 VDBG(heif, "skipping auxl image of type %s", auxc->aux_type);
             }
             continue;
         }
-        if (heif_item_protected(h, r->item->item_id)) {
+        if (media_item_protected(h, r->item->item_id)) {
             VWARN(heif, "alpha item %u is protected, skipping",
                   r->item->item_id);
             continue;
@@ -1165,9 +796,9 @@ heif_apply_item_alpha(HEIF *h, uint32_t color_id, struct pic *p)
             VWARN(heif, "alpha item %u has no payload", r->item->item_id);
             continue;
         }
-        bool prem = heif_alpha_is_premultiplied(h, color_id,
+        bool prem = media_alpha_premultiplied(h, color_id,
                                                 r->item->item_id);
-        struct ispe_box *ispe = get_ispe_by_item_id(h, r->item->item_id);
+        struct ispe_box *ispe = heif_ispe(h, r->item->item_id);
         int aw = ispe ? (int)ispe->image_width : p->width;
         int ah = ispe ? (int)ispe->image_height : p->height;
         struct pic *alpha = HEIF_load_one(aw, ah, r->data, r->length,
@@ -1189,10 +820,10 @@ heif_apply_item_alpha(HEIF *h, uint32_t color_id, struct pic *p)
 static void
 heif_apply_output_color_depth(HEIF *h, uint32_t id, struct pic *p, int depth)
 {
-    struct heif_item *it = find_item_by_id(h, id);
+    struct media_item *it = media_item_find(h, id);
     uint32_t target;
 
-    if (!it || depth > HEIF_MAX_DERIVED_DEPTH) {
+    if (!it || depth > MEDIA_MAX_DERIVED_DEPTH) {
         return;
     }
     if (it->type == TYPE2UINT("iovl")) {
@@ -1203,7 +834,7 @@ heif_apply_output_color_depth(HEIF *h, uint32_t id, struct pic *p, int depth)
         return;
     }
     if (it->type == TYPE2UINT("iden") &&
-        heif_dimg_target(h, id, &target) == 0) {
+        media_item_dimg_target(h, id, &target) == 0) {
         heif_apply_output_color_depth(h, target, p, depth + 1);
     }
 }
@@ -1214,186 +845,16 @@ heif_apply_output_color(HEIF *h, uint32_t id, struct pic *p)
     heif_apply_output_color_depth(h, id, p, 0);
 }
 
-static uint16_t
-heif_be16(const uint8_t *p)
-{
-    return (uint16_t)((p[0] << 8) | p[1]);
-}
-
-static uint32_t
-heif_be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | p[3];
-}
-
-struct heif_iovl_header {
-    uint16_t fill[4];           /* R, G, B, A (straight alpha) */
-    uint32_t width, height;
-    int field_len;              /* 2 or 4 bytes per value */
-};
-
-/* ISO/IEC 23008-12 overlay derived image payload:
- *   u8 version, u8 flags, 4 x u16 fill, output size, 2 offsets per child.
- * The 16 bit values of an 8 bit output are left-aligned, so the high byte
- * carries the sample. */
-static int
-heif_parse_iovl(const struct heif_item *it, uint16_t ref_count,
-                struct heif_iovl_header *ov, size_t *offsets_at)
-{
-    const uint8_t *d = it->data;
-    size_t len = (size_t)it->length;
-    size_t pos;
-
-    if (!d || len < 12 || d[0] != 0) {
-        return -EINVAL;
-    }
-    ov->field_len = (d[1] & 1) ? 4 : 2;
-    pos = 2;
-    for (int i = 0; i < 4; i++) {
-        ov->fill[i] = heif_be16(d + pos);
-        pos += 2;
-    }
-    if (pos + (size_t)2 * ov->field_len +
-            (size_t)ref_count * 2 * ov->field_len > len) {
-        return -EINVAL;
-    }
-    if (ov->field_len == 2) {
-        ov->width = heif_be16(d + pos);
-        ov->height = heif_be16(d + pos + 2);
-    } else {
-        ov->width = heif_be32(d + pos);
-        ov->height = heif_be32(d + pos + 4);
-    }
-    pos += (size_t)2 * ov->field_len;
-    *offsets_at = pos;
-    /* A sanity bound keeps the pitch arithmetic and the allocation inside
-     * the range of int; real overlay canvases are far smaller. */
-    return ov->width && ov->height && ov->width <= 65535 &&
-           ov->height <= 65535 ? 0 : -EINVAL;
-}
-
-/* Source-over composite of one straight-alpha BGRA pixel. */
-static void
-heif_blend8(uint8_t *dst, const uint8_t *src)
-{
-    unsigned sa = src[3], da = dst[3], da2, oa;
-
-    if (sa == 0) {
-        return;
-    }
-    if (sa == 255) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = 255;
-        return;
-    }
-    da2 = (da * (255 - sa) + 127) / 255;
-    oa = sa + da2;
-    for (int c = 0; c < 3; c++) {
-        dst[c] = (uint8_t)((src[c] * sa + dst[c] * da2 + oa / 2) / oa);
-    }
-    dst[3] = (uint8_t)oa;
-}
-
-static void
-heif_blend16(uint16_t *dst, const uint16_t *src)
-{
-    uint32_t sa = src[3], da = dst[3];
-    uint64_t da2, oa;
-
-    if (sa == 0) {
-        return;
-    }
-    if (sa == 65535) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = 65535;
-        return;
-    }
-    da2 = ((uint64_t)da * (65535 - sa) + 32767) / 65535;
-    oa = sa + da2;
-    for (int c = 0; c < 3; c++) {
-        dst[c] = (uint16_t)(((uint64_t)src[c] * sa +
-                             (uint64_t)dst[c] * da2 + oa / 2) / oa);
-    }
-    dst[3] = (uint16_t)oa;
-}
-
-static void
-heif_fill_canvas(struct pic *canvas, const uint16_t fill[4])
-{
-    int wide = canvas->depth > 32;
-
-    for (int y = 0; y < canvas->height; y++) {
-        uint8_t *row = (uint8_t *)canvas->pixels +
-                       (size_t)y * canvas->pitch;
-        for (int x = 0; x < canvas->width; x++) {
-            if (wide) {
-                uint16_t *px = (uint16_t *)row + (size_t)x * 4;
-
-                px[0] = fill[2];
-                px[1] = fill[1];
-                px[2] = fill[0];
-                px[3] = fill[3];
-            } else {
-                uint8_t *px = row + (size_t)x * 4;
-
-                px[0] = (uint8_t)(fill[2] >> 8);
-                px[1] = (uint8_t)(fill[1] >> 8);
-                px[2] = (uint8_t)(fill[0] >> 8);
-                px[3] = (uint8_t)(fill[3] >> 8);
-            }
-        }
-    }
-}
-
-/* Place src at (dx,dy), clipping everything that falls outside the canvas. */
-static void
-heif_overlay_blit(struct pic *canvas, const struct pic *src, int dx, int dy)
-{
-    int wide = canvas->depth > 32;
-    int bpp = wide ? 8 : 4;
-    long long x0 = dx < 0 ? 0 : dx;
-    long long y0 = dy < 0 ? 0 : dy;
-    long long x1 = (long long)dx + src->width;
-    long long y1 = (long long)dy + src->height;
-
-    if (x1 > canvas->width) {
-        x1 = canvas->width;
-    }
-    if (y1 > canvas->height) {
-        y1 = canvas->height;
-    }
-    for (long long y = y0; y < y1; y++) {
-        for (long long x = x0; x < x1; x++) {
-            const uint8_t *sp = (const uint8_t *)src->pixels +
-                                (size_t)(y - dy) * src->pitch +
-                                (size_t)(x - dx) * bpp;
-            uint8_t *dp = (uint8_t *)canvas->pixels +
-                          (size_t)y * canvas->pitch + (size_t)x * bpp;
-
-            if (wide) {
-                heif_blend16((uint16_t *)dp, (const uint16_t *)sp);
-            } else {
-                heif_blend8(dp, sp);
-            }
-        }
-    }
-}
-
 static struct pic *
-heif_decode_overlay(HEIF *h, struct heif_item *it, uint32_t id, int depth)
+heif_decode_overlay(HEIF *h, struct media_item *it, uint32_t id, int depth)
 {
     const struct itemtype_ref_box *ref = NULL;
-    struct heif_iovl_header ov;
+    struct media_iovl ov;
     struct pic *canvas = NULL;
     size_t pos;
     int use_outer_color;
 
-    if (depth > HEIF_MAX_DERIVED_DEPTH) {
+    if (depth > MEDIA_MAX_DERIVED_DEPTH) {
         VERR(heif, "derived image nesting is too deep at item %u", id);
         return NULL;
     }
@@ -1408,7 +869,7 @@ heif_decode_overlay(HEIF *h, struct heif_item *it, uint32_t id, int depth)
         VERR(heif, "overlay item %u has no dimg reference", id);
         return NULL;
     }
-    if (heif_parse_iovl(it, ref->ref_count, &ov, &pos) < 0) {
+    if (media_iovl_parse(it, ref->ref_count, &ov, &pos) < 0) {
         VERR(heif, "malformed overlay item %u", id);
         return NULL;
     }
@@ -1416,17 +877,10 @@ heif_decode_overlay(HEIF *h, struct heif_item *it, uint32_t id, int depth)
     use_outer_color = heif_item_has_color(h, id);
     for (int j = 0; j < ref->ref_count; j++) {
         uint32_t child = ref->to_item_ids[j];
-        int dx, dy;
+        int32_t dx, dy;
         struct pic *cp;
 
-        if (ov.field_len == 2) {
-            dx = (int16_t)heif_be16(it->data + pos);
-            dy = (int16_t)heif_be16(it->data + pos + 2);
-        } else {
-            dx = (int32_t)heif_be32(it->data + pos);
-            dy = (int32_t)heif_be32(it->data + pos + 4);
-        }
-        pos += (size_t)2 * ov.field_len;
+        media_iovl_offset(it, &ov, pos, j, &dx, &dy);
 
         cp = heif_decode_item(h, child, depth + 1);
         if (!cp) {
@@ -1453,7 +907,7 @@ heif_decode_overlay(HEIF *h, struct heif_item *it, uint32_t id, int depth)
                 heif_pic_free(cp);
                 goto fail;
             }
-            heif_fill_canvas(canvas, ov.fill);
+            media_canvas_fill(canvas, ov.fill);
         }
         if (cp->depth != canvas->depth) {
             VERR(heif, "overlay children mix %d and %d bit samples",
@@ -1461,11 +915,11 @@ heif_decode_overlay(HEIF *h, struct heif_item *it, uint32_t id, int depth)
             heif_pic_free(cp);
             goto fail;
         }
-        heif_overlay_blit(canvas, cp, dx, dy);
+        media_canvas_blit(canvas, cp, dx, dy);
         heif_pic_free(cp);
     }
     heif_apply_item_alpha(h, id, canvas);
-    heif_apply_transforms(h, id, canvas);
+    media_pic_apply_item_transforms(h, id, canvas);
     return canvas;
 
 fail:
@@ -1482,19 +936,19 @@ fail:
 static struct pic *
 heif_decode_item(HEIF *h, uint32_t id, int depth)
 {
-    struct heif_item *it;
+    struct media_item *it;
 
-    if (depth > HEIF_MAX_DERIVED_DEPTH) {
+    if (depth > MEDIA_MAX_DERIVED_DEPTH) {
         VERR(heif, "derived image nesting is too deep at item %u", id);
         return NULL;
     }
-    it = find_item_by_id(h, id);
+    it = media_item_find(h, id);
     if (!it) {
         return NULL;
     }
     if (it->type == TYPE2UINT("hvc1")) {
         struct hvcC_box *conf = get_hvcc_from_item_id(h, id);
-        struct ispe_box *ispe = get_ispe_by_item_id(h, id);
+        struct ispe_box *ispe = heif_ispe(h, id);
         struct hevc_color_override ov;
         int have;
         struct pic *p;
@@ -1504,7 +958,7 @@ heif_decode_item(HEIF *h, uint32_t id, int depth)
             return NULL;
         }
         have = heif_colr_override((struct colr_box *)
-            get_ipma_item_from_item_id(h, id, FOURCC2UINT('c','o','l','r')),
+            media_item_property(h, id, FOURCC2UINT('c','o','l','r')),
             &ov);
         p = HEIF_load_one((int)ispe->image_width,
                           (int)ispe->image_height, it->data, it->length,
@@ -1514,7 +968,7 @@ heif_decode_item(HEIF *h, uint32_t id, int depth)
             return NULL;
         }
         heif_apply_item_alpha(h, id, p);
-        heif_apply_transforms(h, id, p);
+        media_pic_apply_item_transforms(h, id, p);
         return p;
     }
     if (it->type == TYPE2UINT("grid")) {
@@ -1535,14 +989,14 @@ heif_decode_item(HEIF *h, uint32_t id, int depth)
             return NULL;
         }
         heif_apply_item_alpha(h, id, p);
-        heif_apply_transforms(h, id, p);
+        media_pic_apply_item_transforms(h, id, p);
         return p;
     }
     if (it->type == TYPE2UINT("iden")) {
         uint32_t target;
         struct pic *p;
 
-        if (heif_dimg_target(h, id, &target) < 0) {
+        if (media_item_dimg_target(h, id, &target) < 0) {
             VERR(heif, "identity item %u has no dimg reference", id);
             return NULL;
         }
@@ -1551,7 +1005,7 @@ heif_decode_item(HEIF *h, uint32_t id, int depth)
             return NULL;
         }
         heif_apply_item_alpha(h, id, p);
-        heif_apply_transforms(h, id, p);
+        media_pic_apply_item_transforms(h, id, p);
         return p;
     }
     if (it->type == TYPE2UINT("iovl")) {
@@ -1599,16 +1053,16 @@ heif_grid_output_bits(HEIF *h, uint32_t grid_id)
 }
 
 static int
-decode_items(HEIF *h, FILE *f, struct pic *p)
+decode_items(HEIF *h, FILE *f, uint64_t file_size, struct pic *p)
 {
     int num = 0;
     for (int i = 0; i < h->item_num; i++) {
-        pre_read_item(h, f, i);
+        media_item_read(h, f, i, file_size);
     }
 
-    if (has_primary_item(h)) {
-        uint32_t primary_id = get_primary_item_id(h);
-        struct heif_item *pri = find_item_by_id(h, primary_id);
+    if (media_image_has_primary(h)) {
+        uint32_t primary_id = media_image_primary_id(h);
+        struct media_item *pri = media_item_find(h, primary_id);
         int derived = pri && (pri->type == TYPE2UINT("iden") ||
                               pri->type == TYPE2UINT("iovl"));
 
@@ -1621,7 +1075,7 @@ decode_items(HEIF *h, FILE *f, struct pic *p)
         if (!derived) {
             heif_apply_color(h, primary_id, p);
             num += decode_reference_items_for_primary(h, primary_id, p);
-            heif_apply_transforms(h, primary_id, p);
+            media_pic_apply_item_transforms(h, primary_id, p);
         }
         return num;
     }
@@ -1638,13 +1092,13 @@ decode_items(HEIF *h, FILE *f, struct pic *p)
             if (is_grid_tile(h, h->items[i].item->item_id) ||
                 is_aux_item(h, h->items[i].item->item_id) ||
                 is_thumbnail(h, h->items[i].item->item_id) ||
-                heif_item_protected(h, h->items[i].item->item_id)) {
+                media_item_protected(h, h->items[i].item->item_id)) {
                 continue;
             }
             //take it as real coded data
             VINFO(heif, "decoding id 0x%p len %" PRIu64, (void*)h->items[i].data, h->items[i].length);
             struct hvcC_box *conf = get_hvcc_from_item_id(h, h->items[i].item->item_id);
-            struct ispe_box *ispe = get_ispe_by_item_id(h, h->items[i].item->item_id);
+            struct ispe_box *ispe = heif_ispe(h, h->items[i].item->item_id);
             if (!conf || !ispe || !h->items[i].data ||
                 h->items[i].length == 0) {
                 continue;
@@ -1659,12 +1113,12 @@ decode_items(HEIF *h, FILE *f, struct pic *p)
                 continue;
             }
             heif_apply_color(h, h->items[i].item->item_id, p1);
-            heif_apply_transforms(h, h->items[i].item->item_id, p1);
+            media_pic_apply_item_transforms(h, h->items[i].item->item_id, p1);
             file_enqueue_pic(p1);
             num++;
         } else if (h->items[i].type == TYPE2UINT("grid")) {
             if (is_thumbnail(h, h->items[i].item->item_id) ||
-                heif_item_protected(h, h->items[i].item->item_id)) {
+                media_item_protected(h, h->items[i].item->item_id)) {
                 continue;
             }
             struct grid ig;
@@ -1680,7 +1134,7 @@ decode_items(HEIF *h, FILE *f, struct pic *p)
             }
             if (decode_grid_items(h, h->items + i, p1)) {
                 heif_apply_color(h, h->items[i].item->item_id, p1);
-                heif_apply_transforms(h, h->items[i].item->item_id, p1);
+                media_pic_apply_item_transforms(h, h->items[i].item->item_id, p1);
                 file_enqueue_pic(p1);
                 num++;
             } else {
@@ -1693,7 +1147,7 @@ decode_items(HEIF *h, FILE *f, struct pic *p)
             /* A derived item referenced by another one is a part of that
              * picture, not a picture of its own. */
             if (is_grid_tile(h, id) || is_thumbnail(h, id) ||
-                heif_item_protected(h, id)) {
+                media_item_protected(h, id)) {
                 continue;
             }
             struct pic *p1 = heif_decode_item(h, id, 0);
@@ -1706,71 +1160,6 @@ decode_items(HEIF *h, FILE *f, struct pic *p)
         }
     }
     return num;
-}
-
-static uint32_t heif_stsc_spc(const struct stsc_box *stsc, uint32_t ci) {
-    uint32_t one = ci + 1, r = 0;
-    for (uint32_t i = 0; i < stsc->entry_count; i++)
-        if (stsc->first_chunk[i] <= one) r = stsc->sample_per_chunk[i];
-    return r;
-}
-
-struct heif_sample_ref {
-    uint64_t offset;
-    uint32_t size;
-    uint32_t duration_ms;
-};
-
-/* Map every sample of a track to its file offset, size and duration. */
-static int
-heif_collect_samples(struct stbl_box *stbl, uint32_t timescale,
-                     struct heif_sample_ref **out, int *count_out)
-{
-    int count = (int)stbl->stsz.sample_count;
-
-    *out = NULL;
-    *count_out = 0;
-    if (count <= 0 || stbl->stco.entry_count == 0)
-        return -EINVAL;
-    struct heif_sample_ref *tab = calloc((size_t)count, sizeof(*tab));
-    if (!tab)
-        return -ENOMEM;
-    if (timescale == 0)
-        timescale = 1;
-    uint32_t ei = 0;
-    uint32_t erem = stbl->stts.entry_count ? stbl->stts.sample_count[0] : 0;
-    int si = 0;
-
-    for (uint32_t ci = 0; ci < stbl->stco.entry_count && si < count; ci++) {
-        uint64_t cum = stbl->stco.chunk_offset[ci];
-        uint32_t spc = heif_stsc_spc(&stbl->stsc, ci);
-
-        if (spc == 0)
-            spc = (uint32_t)(count - si);
-        for (uint32_t k = 0; k < spc && si < count; k++, si++) {
-            uint32_t dt = 0;
-            tab[si].offset = cum;
-            tab[si].size = stbl->stsz.entry_size[si];
-            if (ei < stbl->stts.entry_count) {
-                dt = stbl->stts.sample_delta[ei];
-                if (erem > 0 && --erem == 0 &&
-                    ei + 1 < stbl->stts.entry_count) {
-                    ei++;
-                    erem = stbl->stts.sample_count[ei];
-                }
-            }
-            tab[si].duration_ms =
-                (uint32_t)(((uint64_t)dt * 1000 + timescale / 2) / timescale);
-            cum += tab[si].size;
-        }
-    }
-    if (si != count) {
-        free(tab);
-        return -EINVAL;
-    }
-    *out = tab;
-    *count_out = count;
-    return 0;
 }
 
 static int
@@ -1807,78 +1196,6 @@ heif_find_alpha_track(const struct moov_box *b, int color_trak, int count,
         return t;
     }
     return -1;
-}
-
-/* Colour information carried by the sample entry (nclx or ICC). */
-static void
-heif_apply_entry_colr(const struct colr_box *colr, struct pic *p)
-{
-    struct cs_profile *cp = NULL;
-
-    if (colr->icc_data && colr->icc_len)
-        cp = cs_profile_from_icc(colr->icc_data, colr->icc_len);
-    if (!cp && colr->color_type == FOURCC2UINT('n','c','l','x'))
-        cp = cs_profile_from_cicp(colr->color_primaries,
-                                  colr->transfer_characteristics);
-    if (!cp)
-        return;
-    if (p->depth > 32)
-        cs_profile_apply_bgra16(cp, p->pixels, p->width, p->height, p->pitch);
-    else
-        cs_profile_apply_bgra(cp, p->pixels, p->width, p->height, p->pitch);
-    cs_profile_free(cp);
-}
-
-/* Clean aperture from the sample entry. */
-static void
-heif_apply_entry_clap(const struct clap_box *c, struct pic *p)
-{
-    int ox, oy, cw, ch;
-
-    if (packed_clap_rect(c, p->width, p->height, &ox, &oy, &cw, &ch) != 0)
-        return;
-    struct packed_frame f = {
-        .pixels = p->pixels,
-        .width = p->width,
-        .height = p->height,
-        .pitch = p->pitch,
-        .bpp = p->depth >> 3,
-    };
-    if (packed_frame_transform(&f, PACKED_CROP, cw, ch, ox, oy) < 0)
-        return;
-    p->pixels = f.pixels;
-    p->width = f.width;
-    p->height = f.height;
-    p->pitch = f.pitch;
-}
-
-/* Apply the track display matrix (rotation/mirror) to a decoded frame. */
-static void
-heif_apply_tkhd_transform(const struct trak_box *trak, struct pic *p)
-{
-    int kinds[2];
-    int n = tkhd_matrix_transforms(&trak->tkhd, kinds);
-
-    if (n <= 0)
-        return;
-    struct packed_frame f = {
-        .pixels = p->pixels,
-        .width = p->width,
-        .height = p->height,
-        .pitch = p->pitch,
-        .bpp = p->depth >> 3,
-    };
-    for (int i = 0; i < n; i++) {
-        int rot = kinds[i] == PACKED_ROT90 || kinds[i] == PACKED_ROT270;
-        if (packed_frame_transform(&f, kinds[i],
-                                   rot ? f.height : f.width,
-                                   rot ? f.width : f.height, 0, 0) < 0)
-            break;
-    }
-    p->pixels = f.pixels;
-    p->width = f.width;
-    p->height = f.height;
-    p->pitch = f.pitch;
 }
 
 static int
@@ -1918,13 +1235,13 @@ decode_moov(FILE *f, struct moov_box *b)
         }
 
         int count = (int)stbl->stsz.sample_count;
-        struct heif_sample_ref *ctab = NULL;
+        struct media_sample_ref *ctab = NULL;
         int cn = 0;
-        if (heif_collect_samples(stbl, mdhd->timescale, &ctab, &cn) != 0)
+        if (media_collect_samples(stbl, mdhd->timescale, &ctab, &cn) != 0)
             continue;
 
         int at = heif_find_alpha_track(b, t, count, used);
-        struct heif_sample_ref *atab = NULL;
+        struct media_sample_ref *atab = NULL;
         struct HEVCSampleEntry *ae = NULL;
         int aw = width, ah = height, an = 0;
         if (at >= 0) {
@@ -1934,7 +1251,7 @@ decode_moov(FILE *f, struct moov_box *b)
             heif_trak_supported(atrak, &astsd);
             ae = (struct HEVCSampleEntry *)
                 atrak->mdia.minf.stbl.stsd.entries[astsd];
-            if (heif_collect_samples(&atrak->mdia.minf.stbl,
+            if (media_collect_samples(&atrak->mdia.minf.stbl,
                                      atrak->mdia.mdhd.timescale,
                                      &atab, &an) != 0) {
                 atab = NULL;
@@ -1980,7 +1297,7 @@ decode_moov(FILE *f, struct moov_box *b)
                 break;
             }
             if (ce->has_colr)
-                heif_apply_entry_colr(&ce->colr, p1);
+                media_pic_apply_colr(&ce->colr, p1);
             if (atab && i < an) {
                 uint8_t *adata = malloc(atab[i].size ? atab[i].size : 1);
                 struct pic *pa = NULL;
@@ -2006,8 +1323,8 @@ decode_moov(FILE *f, struct moov_box *b)
                 }
             }
             if (ce->has_clap)
-                heif_apply_entry_clap(&ce->clap, p1);
-            heif_apply_tkhd_transform(trak, p1);
+                media_pic_apply_clap(&ce->clap, p1);
+            media_pic_apply_tkhd(trak, p1);
             pic_set_duration(p1, ctab[i].duration_ms);
             struct pic **grown = realloc(frames, (size_t)(decoded + 1) *
                                                  sizeof(*frames));
@@ -2069,80 +1386,20 @@ HEIF_load(const char *filename, int skip_flag)
     HEIF *h = p->pic;
     fseek(f, 0, SEEK_END);
     int64_t size = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    uint64_t file_size = size > 0 ? (uint64_t)size : 0;
 
-    size -= read_ftyp(f, &h->ftyp);
-    while (size >= 8) {
-        struct box b;
-        uint32_t type = probe_box(f, &b);
-        /* probe_box zeroes the size of a box that is shorter than its own
-         * header or runs past EOF; subtracting 0 would never end the loop */
-        if (b.size < 8 || (int64_t)b.size > size) {
-            VERR(heif, "box %s size %" PRIu64 " runs past the file",
-                 UINT2TYPE(type), b.size);
-            break;
-        }
-        VDBG(heif, "TOP: %s, left %"PRIu64", box %"PRIu64"", type2name(type), size, b.size);
-        switch (type) {
-        case FOURCC2UINT('m', 'e', 't', 'a'):
-            read_meta_box(f, &h->meta);
-            break;
-        case FOURCC2UINT('m', 'o', 'o', 'v'):
-            h->moov = realloc(h->moov, (h->moov_num + 1)*sizeof(struct moov_box));
-            read_moov_box(f, h->moov + h->moov_num);
-            h->moov_num++;
-            break;
-        case FOURCC2UINT('m', 'd', 'a', 't'):
-            // h->mdat_num++;
-            // if (h->mdat_num == 1) {
-            //     h->mdat = calloc(1, sizeof(struct mdat_box));
-            // } else {
-            //     h->mdat = realloc(h->mdat, h->mdat_num * sizeof(struct mdat_box));
-            // }
-            // read_mdat_box(f, h->mdat + h->mdat_num - 1);
-            fseek(f, b.size, SEEK_CUR);
-            break;
-        default:
-            fseek(f, b.size, SEEK_CUR);
-            break;
-        }
-        size -= b.size;
-        
-        VDBG(heif, "%s, read %" PRIu64 ", left %" PRIu64 "", UINT2TYPE(type),
-             b.size, size);
-    }
+    media_image_parse(h, f, file_size);
 
     // extract some info from meta box
-    if (has_primary_item(h)) {
-        struct ispe_box *ispe = get_ispe_by_item_id(h, get_primary_item_id(h));
+    if (media_image_has_primary(h)) {
+        struct ispe_box *ispe = heif_ispe(h, media_image_primary_id(h));
         if (ispe) {
             p->height = ispe->image_height;
             p->width = ispe->image_width;
             VDBG(heif, "width %d, height %d", p->width, p->height);
         }
     }
-    // for (int i = 0; i < h->meta.iprp.ipco.n_property; i++) {
-    //     VDBG(heif, "iprp ipco %s", type2name(h->meta.iprp.ipco.property[i]->type));
-    //     if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("ispe")) {
-    //         p->width = ((struct ispe_box *)(h->meta.iprp.ipco.property[i]))->image_width;
-    //         p->height = ((struct ispe_box *)(h->meta.iprp.ipco.property[i]))->image_height;
-    //         VDBG(heif, "width %d, height %d", p->width, p->height);
-    //     }
-    // }
-    h->item_num = h->meta.iloc.item_count;
-    h->items = calloc(h->meta.iloc.item_count, sizeof(struct heif_item));
-    for (int i = 0; i < h->meta.iloc.item_count; i ++) {
-        h->items[i].item = &h->meta.iloc.items[i];
-        for (int j = 0; j < (int)h->meta.iinf.entry_count; j++) {
-            if (h->meta.iinf.item_infos[j].item_id == h->items[i].item->item_id) {
-                h->items[i].type = h->meta.iinf.item_infos[j].item_type;
-                VDBG(heif, "item %d, type %s", h->items[i].item->item_id,
-                       type2name(h->items[i].type));
-            }
-        }
-    }
-
-    if (!skip_flag && has_primary_item(h) &&
+    if (!skip_flag && media_image_has_primary(h) &&
         (p->width <= 0 || p->height <= 0)) {
         VERR(heif, "no image size for the primary item");
         HEIF_free(p);
@@ -2160,8 +1417,8 @@ HEIF_load(const char *filename, int skip_flag)
 
     int alloc_w = ((p->width + 3) >> 2) << 2;
     p->depth = 32;
-    if (has_primary_item(h)) {
-        uint32_t pid = get_primary_item_id(h);
+    if (media_image_has_primary(h)) {
+        uint32_t pid = media_image_primary_id(h);
         struct hvcC_box *conf = get_hvcc_from_item_id(h, pid);
 
         p->depth = conf ? heif_output_bits(conf)
@@ -2172,16 +1429,17 @@ HEIF_load(const char *filename, int skip_flag)
     p->pixels = calloc(1, (size_t)p->pitch * p->height);
     p->format = p->depth > 32 ? CS_PIXELFORMAT_BGRA64
                               : CS_PIXELFORMAT_BGRA_BYTES;
-    heif_collect_metadata(h, has_primary_item(h) ? get_primary_item_id(h) : 0,
-                          f);
+    media_image_collect_metadata(
+        h, media_image_has_primary(h) ? media_image_primary_id(h) : 0, f,
+        file_size);
     int n = 0;
     int seq_frames = heif_has_sequence_frames(h);
     int p_queued = 0;
     if (!skip_flag) {
-        n = decode_items(h, f, p);
+        n = decode_items(h, f, file_size, p);
         /* if the file has both a primary still and a sequence, the still
          * is the first frame; queue it before the track frames */
-        if (has_primary_item(h) && seq_frames && n >= 1) {
+        if (media_image_has_primary(h) && seq_frames && n >= 1) {
             if (file_enqueue_pic(p)) {
                 p_queued = 1;
             }
@@ -2197,7 +1455,7 @@ HEIF_load(const char *filename, int skip_flag)
      * already queued. without one every frame was queued and p only holds
      * the container, so it must not be freed after being handed to the
      * queue. */
-    if (has_primary_item(h)) {
+    if (media_image_has_primary(h)) {
         if (p_queued) {
             return NULL;
         }
@@ -2212,7 +1470,7 @@ HEIF_load(const char *filename, int skip_flag)
         }
         /* A protected primary cannot be decrypted, so the container view
          * (zeroed pixels at the ispe size) is all that can be returned. */
-        if (heif_item_protected(h, get_primary_item_id(h))) {
+        if (media_item_protected(h, media_image_primary_id(h))) {
             VWARN(heif, "no decodable primary item, using the ispe size %dx%d",
                   p->width, p->height);
             if (p->pixels) {
@@ -2228,238 +1486,57 @@ HEIF_load(const char *filename, int skip_flag)
 static void
 HEIF_free(struct pic *p)
 {
-    HEIF * h = (HEIF *)p->pic;
-    // free_hevc_param_set();
-    if (h->ftyp.compatible_brands)
-        free(h->ftyp.compatible_brands);
-
-    struct meta_box *m = &h->meta;
-    free_meta_box(m);
-
-    for (int i = 0; i < h->moov_num; i++) {
-        free_moov_box(h->moov + i);
-    }
-    free(h->moov);
-
-    if (h->items) {
-        for (int i = 0; i < h->item_num; i++) {
-            free(h->items[i].data);
-        }
-        free(h->items);
-    }
-
+    media_image_release((HEIF *)p->pic);
     free(p->pixels);
     pic_free(p);
 }
 
-
 static void
-HEIF_info(FILE *f, struct pic* p)
+heif_print_property(FILE *f, const struct box *b)
 {
-    HEIF * h = (HEIF *)p->pic;
-    fprintf(f, "HEIF file format:\n");
-    fprintf(f, "-----------------------\n");
-    char *s1 = UINT2TYPE(h->ftyp.minor_version);
-    fprintf(f, "\tbrand: %s,", s1);
-    /* frames decoded from a file without a primary item carry an empty
-     * container, so the compatible brand list may be absent */
-    int nbrands = ((int)h->ftyp.size - 12) / 4;
-    if (h->ftyp.compatible_brands && nbrands >= 2) {
-        s1 = UINT2TYPE(h->ftyp.compatible_brands[1]);
-        fprintf(f, " compatible %s\n", s1);
-    } else {
-        fprintf(f, "\n");
+    if (b->type != TYPE2UINT("hvcC")) {
+        return;
     }
-    fprintf(f, "\theight: %d, width: %d\n", p->height, p->width);
+    const struct hvcC_box *hvcc = (const struct hvcC_box *)b;
 
-    fprintf(f, "\tmeta box --------------\n");
-    fprintf(f, "\t");
-    print_box(f, &h->meta.hdlr);
-    s1 = UINT2TYPE(h->meta.hdlr.handler_type);
-    fprintf(f, " pre_define=%d,handle_type=\"%s\"", h->meta.hdlr.pre_defined, s1);
-    if (h->meta.hdlr.name) {
-        fprintf(f, ",name=%s", h->meta.hdlr.name);
-    }
-    fprintf(f, "\n");
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.pitm);
-    fprintf(f, " item_id=%u", get_primary_item_id(h));
-    fprintf(f, "\n");
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iloc);
-    fprintf(f, "\n");
-    for (int i = 0; i < h->meta.iloc.item_count; i ++) {
-        fprintf(f, "\t\t");
-        if (h->meta.iloc.version == 1) {
-            fprintf(f, "construct_method=%d,", h->meta.iloc.items[i].construct_method);
-        }
-        fprintf(f, "item_id=%d,data_ref_id=%d,base_offset=%"PRIu64",extent_count=%d\n",
-                h->meta.iloc.items[i].item_id, h->meta.iloc.items[i].data_ref_id,
-                h->meta.iloc.items[i].base_offset, h->meta.iloc.items[i].extent_count);
-        for (int j = 0; j < h->meta.iloc.items[i].extent_count; j ++) {
-            fprintf(f, "\t\t\t");
-            if (h->meta.iloc.version == 1) {
-                fprintf(f, "extent_id=%"PRIu64",", h->meta.iloc.items[i].extents[j].extent_index);
-            }
-            fprintf(f, "extent_offset=%" PRIu64 ",extent_length=%" PRIu64 "\n",
-                    h->meta.iloc.items[i].extents[j].extent_offset,
-                    h->meta.iloc.items[i].extents[j].extent_length);
-        }
-    }
-    fprintf(f, "\n");
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iinf);
-    fprintf(f, "\n");
-    for (int i = 0; i < (int)h->meta.iinf.entry_count; i++) {
-        fprintf(f, "\t\t");
-        print_box(f, &h->meta.iinf.item_infos[i]);
-        s1 = UINT2TYPE(h->meta.iinf.item_infos[i].item_type);
-        fprintf(f, " item_id=%d,item_protection_index=%d,item_type=%s",
-            h->meta.iinf.item_infos[i].item_id, h->meta.iinf.item_infos[i].item_protection_index,
-            s1);
-        fprintf(f, "\n");
-    }
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iprp);
-    fprintf(f, "\n\t");
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iprp.ipco);
-    fprintf(f, "\n\t");
-    for (int i = 0; i < h->meta.iprp.ipco.n_property; i++) {
-        fprintf(f, "\t\t");
-        print_box(f, h->meta.iprp.ipco.property[i]);
-        if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("ispe")) {
-            struct ispe_box *ispe = (struct ispe_box *)h->meta.iprp.ipco.property[i];
-            fprintf(f, ", width %d, height %d", ispe->image_width, ispe->image_height);
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("pixi")) {
-            struct pixi_box *pixi = (struct pixi_box *)h->meta.iprp.ipco.property[i];
-            fprintf(f, ", num_channels %d", pixi->num_channels);
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("clap")) {
-            struct clap_box *clap = (struct clap_box *)h->meta.iprp.ipco.property[i];
-            fprintf(f, ", cleanApertureHeightD %d, cleanApertureHeightN %d, "
-                    "cleanApertureWidthD %d, cleanApertureWidthN %d,",
-                    clap->cleanApertureHeightD, clap->cleanApertureHeightN,
-                    clap->cleanApertureWidthD, clap->cleanApertureWidthN);
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("irot")) {
-            struct irot_box *irot = (struct irot_box *)h->meta.iprp.ipco.property[i];
-            fprintf(f, ", angle %d", irot->angle);
-        } else if (h->meta.iprp.ipco.property[i]->type == TYPE2UINT("hvcC")) {
-            struct hvcC_box * hvcc = (struct hvcC_box *)(h->meta.iprp.ipco.property[i]);
-
-            fprintf(f, " config version %d, profile_space %d, tier_flag %d, profile_idc %d\n", hvcc->configurationVersion,
-                    hvcc->general_profile_space, hvcc->general_tier_flag, hvcc->general_profile_idc);
-            uint16_t min_spatial_segmentation_idc = hvcc->min_spatial_segmentation_idc;
-            fprintf(f, "\t\t\t\tgeneral_profile_compatibility_flags 0x%x\n",
-                hvcc->general_profile_compatibility_flags);
-            fprintf(f, "\t\t\t\tmin_spatial_segmentation_idc %d, general_level_idc %d\n",
-                min_spatial_segmentation_idc, hvcc->general_level_idc);
-            fprintf(
-                f, "\t\t\t\tgeneral_constraint_indicator_flags 0x%" PRIx64 "\n",
-                (uint64_t)hvcc->general_constraint_indicator_flags[0] << 40 |
-                    (uint64_t)hvcc->general_constraint_indicator_flags[1] << 32 |
-                    (uint64_t)hvcc->general_constraint_indicator_flags[2] << 24 |
-                    (uint64_t)hvcc->general_constraint_indicator_flags[3] << 16 |
-                    (uint64_t)hvcc->general_constraint_indicator_flags[4] << 8 |
-                    (uint64_t)hvcc->general_constraint_indicator_flags[5]);
-
-            fprintf(f, "\t\t\t\tparallelismType %d, chroma_format_idc %d, bit_depth_luma_minus8 %d\n\t\t\t\tbit_depth_chroma_minus8 %d\n", 
-                hvcc->parallelismType, hvcc->chroma_format_idc, hvcc->bit_depth_luma_minus8, hvcc->bit_depth_chroma_minus8);
-            fprintf(f, "\t\t\t\tavgframerate %d, constantframerate %d\n\t\t\t\tnumtemporalLayers %d, temporalIdNested %d, lengthSizeMinusOne %d\n",
-                hvcc->avgframerate, hvcc->constantframerate, hvcc->numtemporalLayers, hvcc->temporalIdNested, hvcc->lengthSizeMinusOne);
-            for (int j = 0; j < hvcc->num_of_arrays; j ++) {
-                fprintf(f, "\t\t\t\t");
-                fprintf(f, "completeness %d, nal_unit_type %d", hvcc->nal_arrays[j].array_completeness, hvcc->nal_arrays[j].nal_unit_type);
-                fprintf(f, "\n");
-            }
-        }
-        fprintf(f, "\n\t");
-    }
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iprp.ipma);
-    fprintf(f, "\n");
-    for (int i = 0; i < (int)h->meta.iprp.ipma.entry_count; i++) {
-        struct ipma_item *ipma = &h->meta.iprp.ipma.entries[i];
-        fprintf(f, "\t\titem %d: association_count %d\n", ipma->item_id, ipma->association_count);
-        for (int j = 0; j < ipma->association_count; j ++) {
-            fprintf(f, "\t\t\tessential %d, id %d \n", ipma->property_index[j] >> 15, ipma->property_index[j] & 0x7fff);
-        }
-    }
-    fprintf(f, "\n");
-
-    fprintf(f, "\t");
-    print_box(f, &h->meta.iref);
-    fprintf(f, "\n");
-    for (int i = 0; i < h->meta.iref.refs_count; i ++) {
-        fprintf(f, "\t\t");
-        s1 = UINT2TYPE(h->meta.iref.refs[i].type);
-        fprintf(f, "ref_type=%s,from_item_id=%d,ref_count=%d", s1,
-            h->meta.iref.refs[i].from_item_id,
-            h->meta.iref.refs[i].ref_count);
-        for (int j = 0; j < h->meta.iref.refs[i].ref_count; j ++) {
-            fprintf(f, ",to_item=%d",  h->meta.iref.refs[i].to_item_ids[j]);
-        }
-        fprintf(f, "\n");
-    }
-    if (h->exif_id || h->xmp_id || h->thumb_id ||
-        h->meta.ipro.protection_count) {
-        fprintf(f, "\tmetadata:\n");
-        if (h->exif_id) {
-            fprintf(f, "\t\texif item %u, %" PRIu64
-                    " bytes, orientation %d\n", h->exif_id,
-                    heif_item_size(h, h->exif_id), h->exif_orientation);
-        }
-        if (h->xmp_id) {
-            struct infe_box *infe = heif_item_info(h, h->xmp_id);
-            fprintf(f, "\t\txmp item %u, %" PRIu64 " bytes, type %s\n",
-                    h->xmp_id, heif_item_size(h, h->xmp_id),
-                    infe && infe->content_type ? infe->content_type : "?");
-        }
-        if (h->thumb_id) {
-            fprintf(f, "\t\tthumbnail item %u, %" PRIu64 " bytes\n",
-                    h->thumb_id, heif_item_size(h, h->thumb_id));
-        }
-        if (h->meta.ipro.protection_count) {
-            fprintf(f, "\t\tprotection entries %d\n",
-                    h->meta.ipro.protection_count);
-        }
-        fprintf(f, "\n");
-    }
-    if (h->moov_num) {
-        for (int i = 0; i < h->moov_num; i++) {
-            fprintf(f, "\t");
-            struct moov_box *m = h->moov+i;
-            print_box(f, m);
-            fprintf(f, "\n");
-            fprintf(f, "\ttrak num %d\n", m->trak_num);
-            for (int i = 0; i < m->trak_num; i++) {
-                fprintf(f, "\t\t");
-                print_box(f, m->trak + i);
-                fprintf(f, "\n\t\t");
-                print_box(f, &m->trak[i].mdia);
-                fprintf(f, "\n\t\t");
-                fprintf(f, "\thandler type \"%s\"", type2name(m->trak[i].mdia.hdlr.handler_type));
-                fprintf(f, ": %s\n\t\t", m->trak[i].mdia.hdlr.name);
-                print_box(f, &m->trak[i].mdia.minf.stbl);
-                fprintf(f, "\n\t\tchunk count: %d\n", m->trak[i].mdia.minf.stbl.stco.entry_count);
-                for (uint32_t j = 0; j< m->trak[i].mdia.minf.stbl.stco.entry_count; j++) {
-                    fprintf(f, "\t\toffset: 0x%lx\n", (unsigned long)m->trak[i].mdia.minf.stbl.stco.chunk_offset[j]);
-                    /* stco counts chunks and stsz samples; they only line up
-                     * one to one in a well formed one-sample-per-chunk file */
-                    if (j < m->trak[i].mdia.minf.stbl.stsz.sample_count &&
-                        m->trak[i].mdia.minf.stbl.stsz.entry_size) {
-                        fprintf(f, "\t\tsize: 0x%x\n", m->trak[i].mdia.minf.stbl.stsz.entry_size[j]);
-                    }
-
-                }
-            }
-        }
+    fprintf(f, " config version %d, profile_space %d, tier_flag %d, profile_idc %d\n",
+            hvcc->configurationVersion, hvcc->general_profile_space,
+            hvcc->general_tier_flag, hvcc->general_profile_idc);
+    fprintf(f, "\t\t\t\tgeneral_profile_compatibility_flags 0x%x\n",
+            hvcc->general_profile_compatibility_flags);
+    fprintf(f, "\t\t\t\tmin_spatial_segmentation_idc %d, general_level_idc %d\n",
+            (uint16_t)hvcc->min_spatial_segmentation_idc,
+            hvcc->general_level_idc);
+    fprintf(f, "\t\t\t\tgeneral_constraint_indicator_flags 0x%" PRIx64 "\n",
+            (uint64_t)hvcc->general_constraint_indicator_flags[0] << 40 |
+                (uint64_t)hvcc->general_constraint_indicator_flags[1] << 32 |
+                (uint64_t)hvcc->general_constraint_indicator_flags[2] << 24 |
+                (uint64_t)hvcc->general_constraint_indicator_flags[3] << 16 |
+                (uint64_t)hvcc->general_constraint_indicator_flags[4] << 8 |
+                (uint64_t)hvcc->general_constraint_indicator_flags[5]);
+    fprintf(f, "\t\t\t\tparallelismType %d, chroma_format_idc %d, "
+            "bit_depth_luma_minus8 %d\n\t\t\t\tbit_depth_chroma_minus8 %d\n",
+            hvcc->parallelismType, hvcc->chroma_format_idc,
+            hvcc->bit_depth_luma_minus8, hvcc->bit_depth_chroma_minus8);
+    fprintf(f, "\t\t\t\tavgframerate %d, constantframerate %d\n"
+            "\t\t\t\tnumtemporalLayers %d, temporalIdNested %d, "
+            "lengthSizeMinusOne %d",
+            hvcc->avgframerate, hvcc->constantframerate,
+            hvcc->numtemporalLayers, hvcc->temporalIdNested,
+            hvcc->lengthSizeMinusOne);
+    for (int j = 0; j < hvcc->num_of_arrays; j++) {
+        fprintf(f, "\n\t\t\t\tcompleteness %d, nal_unit_type %d",
+                hvcc->nal_arrays[j].array_completeness,
+                hvcc->nal_arrays[j].nal_unit_type);
     }
 }
 
+static void
+HEIF_info(FILE *f, struct pic *p)
+{
+    media_image_print(f, "HEIF", (HEIF *)p->pic, p->width, p->height,
+                      heif_print_property);
+}
 
 static struct file_ops heif_ops = {
     .name = "HEIF",

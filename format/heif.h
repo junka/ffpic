@@ -7,6 +7,7 @@ extern "C" {
 #endif
 
 #include "basemedia.h"
+#include "mediaitem.h"
 #include "hevc.h"
 
 #pragma pack(push, 1)
@@ -111,33 +112,7 @@ struct exif_block {
 };
 
 
-struct heif_item {
-    const struct item_location *item; //just a ref to iloc
-    uint32_t type;
-    uint64_t length;
-    uint8_t *data;
-};
-
-typedef struct {
-    struct ftyp_box ftyp;
-    struct meta_box meta;
-
-    int moov_num;
-    struct moov_box *moov; //zero or more
-
-    // we don't have to read mdat directly, iloc will tell us
-    // int mdat_num;
-    // struct mdat_box *mdat; //zero or more
-
-    int item_num;
-    struct heif_item *items;
-
-    /* metadata items tied to the primary picture */
-    uint32_t exif_id;
-    uint32_t xmp_id;
-    uint32_t thumb_id;
-    int exif_orientation;   /* Exif Orientation tag, 0 when absent */
-} HEIF;
+typedef struct media_image HEIF;
 
 void HEIF_init(void);
 

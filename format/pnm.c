@@ -406,12 +406,52 @@ PNM_info(FILE *f, struct pic* p)
 }
 
 
+/* Write a binary PPM (P6, maxval 255).  PPM has no alpha channel, so a
+ * translucent source loses it; the decoder above reads P6 back exactly. */
+static void
+PNM_encode(struct pic *p, const char *fname)
+{
+    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
+                                 p->format);
+    if (!bgra) {
+        VERR(pnm, "cannot encode pixel format 0x%x", (unsigned)p->format);
+        return;
+    }
+    size_t row_len = (size_t)p->width * 3;
+    uint8_t *row = malloc(row_len);
+    FILE *f = row ? fopen(fname, "wb") : NULL;
+    if (!f) {
+        VERR(pnm, "cannot write %s", fname);
+        free(row);
+        free(bgra);
+        return;
+    }
+    fprintf(f, "P6\n%d %d\n255\n", p->width, p->height);
+    for (int y = 0; y < p->height; y++) {
+        const uint8_t *s = bgra + (size_t)y * p->width * 4;
+        for (int x = 0; x < p->width; x++, s += 4) {
+            row[3 * x] = s[2];
+            row[3 * x + 1] = s[1];
+            row[3 * x + 2] = s[0];
+        }
+        if (fwrite(row, row_len, 1, f) != 1) {
+            VERR(pnm, "short write to %s", fname);
+            break;
+        }
+    }
+    fclose(f);
+    free(row);
+    free(bgra);
+}
+
 static struct file_ops pnm_ops = {
     .name = "PNM",
+    .alias = "PPM",
     .probe = PNM_probe,
     .load = PNM_load,
     .free = PNM_free,
     .info = PNM_info,
+    .encode = PNM_encode,
 };
 
 void 

@@ -1,9 +1,9 @@
-/* Encoder round trips: BMP, PNG and JPEG.
+/* Encoder round trips: BMP, PNG, JPEG, PNM and TGA.
  *
  * A smooth test picture is handed to each encoder in several of the layouts
  * decoders produce (B,G,R,A bytes with a padded pitch, packed BGR24, 16 bit
  * BGRA64), written to disk, decoded again with our own decoder and compared
- * through cs_to_bgra32.  BMP and PNG are lossless and must come back exact;
+ * through cs_to_bgra32.  BMP, PNG, PNM and TGA are lossless and must come back exact;
  * JPEG must stay close.  The size is odd on purpose: 4:2:0 JPEG MCUs are
  * 16x16 and BMP rows are padded, so edges and padding are both exercised. */
 
@@ -139,6 +139,8 @@ main(void)
     for (size_t i = 0; i < sizeof(layouts) / sizeof(layouts[0]); i++) {
         failed += round_trip("BMP", layouts[i].format, layouts[i].name, 0, 0) != 0;
         failed += round_trip("PNG", layouts[i].format, layouts[i].name, 0, 0) != 0;
+        failed += round_trip("PNM", layouts[i].format, layouts[i].name, 0, 0) != 0;
+        failed += round_trip("TGA", layouts[i].format, layouts[i].name, 0, 0) != 0;
         /* The encoder uses the Annex K tables (quality 50).  Measured on
          * this picture: Pillow's quality 50 encode decoded by Pillow is off
          * by max 15 / mean 2.81, ours by 13 / 2.87; decoding either with

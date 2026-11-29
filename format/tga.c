@@ -9,6 +9,9 @@
 #include "tga.h"
 #include "colorspace.h"
 #include "utils.h"
+#include "vlog.h"
+
+VLOG_REGISTER(tga, DEBUG)
 
 static int 
 TGA_probe(FILE *f)
@@ -235,12 +238,81 @@ TGA_info(FILE *f, struct pic* p)
     }
 }
 
+/* Write an uncompressed true-colour TGA (image type 2), rows bottom up as
+ * the decoder above expects.  Opaque pictures are stored as 24 bit B,G,R;
+ * any translucent pixel switches to 32 bit B,G,R,A with 8 alpha bits.  The
+ * TGA 2.0 footer is appended so the file probes as TGA unambiguously. */
+static void
+TGA_encode(struct pic *p, const char *fname)
+{
+    if (p->width <= 0 || p->height <= 0 ||
+        p->width > 0xFFFF || p->height > 0xFFFF) {
+        VERR(tga, "%dx%d does not fit a TGA header", p->width, p->height);
+        return;
+    }
+    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
+                                 p->format);
+    if (!bgra) {
+        VERR(tga, "cannot encode pixel format 0x%x", (unsigned)p->format);
+        return;
+    }
+    size_t npix = (size_t)p->width * p->height;
+    int bpp = 3;
+    for (size_t i = 0; i < npix; i++) {
+        if (bgra[4 * i + 3] != 0xFF) {
+            bpp = 4;
+            break;
+        }
+    }
+    size_t row_len = (size_t)p->width * bpp;
+    uint8_t *row = malloc(row_len);
+    FILE *f = row ? fopen(fname, "wb") : NULL;
+    if (!f) {
+        VERR(tga, "cannot write %s", fname);
+        free(row);
+        free(bgra);
+        return;
+    }
+    struct tga_header h;
+    memset(&h, 0, sizeof(h));
+    h.image_type = IMAGE_UNCONPRESS_RGB;
+    h.width = (uint16_t)p->width;
+    h.height = (uint16_t)p->height;
+    h.bits_depth = (uint8_t)(bpp * 8);
+    h.descriptor = bpp == 4 ? 8 : 0;    /* alpha bits; origin bottom left */
+    int ok = fwrite(&h, sizeof(h), 1, f) == 1;
+    for (int y = p->height - 1; ok && y >= 0; y--) {
+        const uint8_t *s = bgra + (size_t)y * p->width * 4;
+        if (bpp == 4) {
+            memcpy(row, s, row_len);
+        } else {
+            for (int x = 0; x < p->width; x++, s += 4) {
+                row[3 * x] = s[0];
+                row[3 * x + 1] = s[1];
+                row[3 * x + 2] = s[2];
+            }
+        }
+        ok = fwrite(row, row_len, 1, f) == 1;
+    }
+    struct tga_footer foot;
+    memset(&foot, 0, sizeof(foot));
+    memcpy(foot.signature, "TRUEVISION-XFILE", 16);
+    foot.end = '.';
+    if (!ok || fwrite(&foot, sizeof(foot), 1, f) != 1) {
+        VERR(tga, "short write to %s", fname);
+    }
+    fclose(f);
+    free(row);
+    free(bgra);
+}
+
 static struct file_ops tga_ops = {
     .name = "TGA",
     .probe = TGA_probe,
     .load = TGA_load,
     .free = TGA_free,
     .info = TGA_info,
+    .encode = TGA_encode,
 };
 
 void TGA_init(void)

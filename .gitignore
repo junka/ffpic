@@ -11,3 +11,6 @@
 .*.swp
 /.vscode
 /build
+__pycache__/
+/python/runs
+*.pth

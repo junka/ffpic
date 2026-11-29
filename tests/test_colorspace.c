@@ -204,9 +204,56 @@ test_to_bgra32(void)
     return rc;
 }
 
+/* A separately coded alpha plane: rescaled to the output depth and, for
+ * premultiplied colour, divided back out at full output scale.  A 10 bit
+ * plane on 16 bit output is the AVIF high bit depth case. */
+static int
+test_attach_alpha(void)
+{
+    /* 16 bit output, 10 bit alpha: half alpha over half premultiplied
+     * colour is full colour, alpha 0 clears the colour */
+    uint16_t px16[2 * 4] = {32768, 16384, 8192, 65535, 1234, 1234, 1234, 65535};
+    uint16_t a10[2] = {512, 0};
+    struct cs_alpha_plane plane = {a10, 1, 2, 1, 10};
+    cs_attach_alpha((uint8_t *)px16, (int)sizeof(px16), 2, 1, 1, &plane, 1,
+                    CS_UNPREMUL_ROUND);
+    if (px16[0] < 65000 || px16[1] < 32000 || px16[1] > 33000 ||
+        px16[3] != (uint16_t)((512ull * 65535 + 511) / 1023) ||
+        px16[4] || px16[5] || px16[6] || px16[7]) {
+        printf("attach_alpha 16 bit: %u %u %u %u / %u %u %u %u\n", px16[0],
+               px16[1], px16[2], px16[3], px16[4], px16[5], px16[6], px16[7]);
+        return -1;
+    }
+    /* 8 bit output from a 10 bit plane: rounded shift; straight alpha
+     * leaves the colour alone */
+    uint8_t px8[4] = {10, 20, 30, 255};
+    uint16_t a10b[1] = {1022};
+    struct cs_alpha_plane p8 = {a10b, 1, 1, 1, 10};
+    cs_attach_alpha(px8, 4, 1, 1, 0, &p8, 0, CS_UNPREMUL_ROUND);
+    if (px8[0] != 10 || px8[1] != 20 || px8[2] != 30 || px8[3] != 255) {
+        printf("attach_alpha 8 bit: %u %u %u %u\n", px8[0], px8[1], px8[2],
+               px8[3]);
+        return -1;
+    }
+    /* libbpg arithmetic: alpha 0 turns the colour white */
+    uint8_t pb[8] = {64, 64, 64, 255, 1, 2, 3, 255};
+    uint8_t ab[8] = {128, 128, 128, 255, 0, 0, 0, 255};
+    struct cs_alpha_plane pbp = {ab, 0, 8, 4, 8};
+    cs_attach_alpha(pb, 8, 2, 1, 0, &pbp, 1, CS_UNPREMUL_LIBBPG);
+    if (pb[0] != 128 || pb[3] != 128 || pb[4] != 255 || pb[7] != 0) {
+        printf("attach_alpha libbpg: %u %u %u %u\n", pb[0], pb[3], pb[4],
+               pb[7]);
+        return -1;
+    }
+    return 0;
+}
+
 int
 main(void)
 {
+    if (test_attach_alpha()) {
+        return -1;
+    }
     if (test_to_bgra32()) {
         return -1;
     }

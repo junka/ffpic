@@ -524,47 +524,21 @@ heif_apply_alpha(struct pic *p, const struct pic *alpha, bool premultiplied)
     int w = p->width < alpha->width ? p->width : alpha->width;
     int h = p->height < alpha->height ? p->height : alpha->height;
     int wide = p->depth > 32;
-    int amax = wide ? 65535 : 255;
 
     if (w != p->width || h != p->height) {
         VWARN(heif, "alpha plane %dx%d does not match the colour item %dx%d",
               alpha->width, alpha->height, p->width, p->height);
     }
-    for (int y = 0; y < h; y++) {
-        const uint8_t *src = (const uint8_t *)alpha->pixels +
-                             (size_t)y * alpha->pitch;
-        uint8_t *dst = (uint8_t *)p->pixels + (size_t)y * p->pitch;
-        for (int x = 0; x < w; x++) {
-            int a;
-            uint8_t *px = dst + (size_t)x * (p->depth >> 3);
-
-            if (wide) {
-                a = ((const uint16_t *)src)[x * 4 + 0];
-                ((uint16_t *)px)[3] = (uint16_t)a;
-            } else {
-                a = src[x * 4 + 0];
-                px[3] = (uint8_t)a;
-            }
-            if (!premultiplied) {
-                continue;
-            }
-            for (int c = 0; c < 3; c++) {
-                int v = a ? (wide ? ((uint16_t *)px)[c] : px[c]) : 0;
-
-                if (a) {
-                    v = (v * amax + a / 2) / a;
-                    if (v > amax) {
-                        v = amax;
-                    }
-                }
-                if (wide) {
-                    ((uint16_t *)px)[c] = (uint16_t)v;
-                } else {
-                    px[c] = (uint8_t)v;
-                }
-            }
-        }
-    }
+    /* the alpha item decodes to grey BGRA of the same depth; take B */
+    struct cs_alpha_plane plane = {
+        .data = alpha->pixels,
+        .sample16 = wide,
+        .stride = (size_t)alpha->pitch / (wide ? 2 : 1),
+        .step = 4,
+        .bitdepth = wide ? 16 : 8,
+    };
+    cs_attach_alpha(p->pixels, p->pitch, w, h, wide, &plane, premultiplied,
+                    CS_UNPREMUL_ROUND);
 }
 
 /* The nclx matrix/range drive the YUV->RGB conversion; the primaries and

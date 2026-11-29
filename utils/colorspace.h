@@ -12,22 +12,21 @@ void YUV420_to_BGRA32(uint8_t *ptr, int pitch, uint8_t *yout, uint8_t *uout,
                       uint8_t *vout, int y_stride, int uv_stride, int mbrows,
                       int mbcols);
 
-void YUV420_to_BGRA32_16bit(uint8_t *ptr, int pitch, int16_t *yout,
-                            int16_t *uout, int16_t *vout, int y_stride,
-                            int uv_stride, int width, int height, int ctbsize,
-                            int bitdepth, int full_range, int matrix_coeffs);
+/* Decoded planar Y'CbCr samples, any bit depth up to 16, in int16_t.  u and
+ * v NULL means monochrome; ss_x/ss_y are the chroma subsampling shifts
+ * (4:2:0 is 1,1, 4:2:2 is 1,0, 4:4:4 is 0,0). */
+struct cs_yuv_planes {
+    const int16_t *y, *u, *v;
+    int y_stride, uv_stride;    /* in samples */
+    int ss_x, ss_y;
+    int bitdepth;
+    int full_range;
+    int matrix_coeffs;          /* ITU-T H.273 */
+};
 
-/* 4:4:4 and 4:2:2 counterparts — chroma planes are full-width/full-height
- * or half-width/full-height respectively; no sub-sampling index on U/V. */
-void YUV444_to_BGRA32_16bit(uint8_t *ptr, int pitch, int16_t *yout,
-                            int16_t *uout, int16_t *vout, int y_stride,
-                            int uv_stride, int width, int height, int ctbsize,
-                            int bitdepth, int full_range, int matrix_coeffs);
-
-void YUV422_to_BGRA32_16bit(uint8_t *ptr, int pitch, int16_t *yout,
-                            int16_t *uout, int16_t *vout, int y_stride,
-                            int uv_stride, int width, int height, int ctbsize,
-                            int bitdepth, int full_range, int matrix_coeffs);
+/* Convert to packed B,G,R,A: 8 bit, or 16 bit BGRA64 when wide. */
+void cs_yuv_to_bgra(uint8_t *dst, int pitch, int width, int height, int wide,
+                    const struct cs_yuv_planes *in);
 
 void BGR24_to_YUV420(uint8_t *ptr, int pitch, int16_t *Y, int16_t *U,
                       int16_t *V);
@@ -36,29 +35,6 @@ void BGRA32_to_YUV420(uint8_t *ptr, int pitch, int16_t *Y, int16_t *U, int16_t *
 
 void YUV400_to_BGRA32_8bit(uint8_t *ptr, int pitch, uint8_t *yout,
                             int y_stride, int mbrows, int mbcols, int ctbsize);
-
-void YUV400_to_BGRA32_16bit(uint8_t *ptr, int pitch, int16_t *yout,
-                            int y_stride, int width, int height, int ctbsize,
-                            int bitdepth);
-
-/* 16 bit packed BGRA output for high bit depth streams */
-void YUV420_to_BGRA64(uint8_t *ptr, int pitch, int16_t *yout, int16_t *uout,
-                      int16_t *vout, int y_stride, int uv_stride, int width,
-                      int height, int ctbsize, int bitdepth, int full_range,
-                      int matrix_coeffs);
-
-void YUV400_to_BGRA64(uint8_t *ptr, int pitch, int16_t *yout, int y_stride,
-                      int width, int height, int ctbsize, int bitdepth);
-
-void YUV444_to_BGRA64(uint8_t *ptr, int pitch, int16_t *yout, int16_t *uout,
-                      int16_t *vout, int y_stride, int uv_stride, int width,
-                      int height, int ctbsize, int bitdepth, int full_range,
-                      int matrix_coeffs);
-
-void YUV422_to_BGRA64(uint8_t *ptr, int pitch, int16_t *yout, int16_t *uout,
-                      int16_t *vout, int y_stride, int uv_stride, int width,
-                      int height, int ctbsize, int bitdepth, int full_range,
-                      int matrix_coeffs);
 
 struct cs_ops {
     void (*YUV_to_BGRA32)(uint8_t* dst, int pitch, void *Y, void *U, void *V, int vertical, int horizontal);
@@ -298,6 +274,30 @@ uint32_t CS_MasksToPixelFormatEnum(int bpp, uint32_t rmask, uint32_t gmask,
 const char *CS_GetPixelFormatName(uint32_t format);
 
 void blend_BGRA32_8bit_alpha(uint8_t *fg, uint8_t *bg, int pitch, int height);
+
+/* A separately coded alpha plane: one sample per pixel at
+ * data + y * stride + x * step (in samples). */
+struct cs_alpha_plane {
+    const void *data;
+    int sample16;       /* uint16_t samples, else uint8_t */
+    size_t stride;
+    int step;
+    int bitdepth;       /* significant bits of a sample */
+};
+
+/* How premultiplied colour is divided back by alpha. */
+enum cs_unpremul {
+    CS_UNPREMUL_ROUND,  /* v * max / a, rounded; colour 0 where a is 0 */
+    CS_UNPREMUL_LIBBPG, /* libbpg alpha_divide: fixed point reciprocal;
+                           colour max where a is 0 */
+};
+
+/* Put the plane into the A channel of packed BGRA (wide: 16 bit BGRA64)
+ * pixels, rescaled to the output depth, and when premultiplied divide the
+ * colour samples back by it. */
+void cs_attach_alpha(uint8_t *pixels, int pitch, int width, int height,
+                     int wide, const struct cs_alpha_plane *alpha,
+                     int premultiplied, enum cs_unpremul mode);
 
 /* Colour management for decoded still images.  A profile maps a packed
  * B,G,R,A buffer, 8 or 16 bit per channel, from the source colour space to

@@ -7712,7 +7712,6 @@ static int parse_slice_segment_layer(struct hevc_nalu_header *headr,
     }
     int y_stride = ((width + 3) >> 2) << 2;
     int uv_stride = (sps->chroma_format_idc == CHROMA_444) ? y_stride : (y_stride >> 1);
-    int ctu = 1 << sps->CtbLog2SizeY;
     int pixel_multiplier = (sps->chroma_format_idc == CHROMA_444) ? 3 : 2;
     struct picture p = {
         .size = height * y_stride,
@@ -7828,49 +7827,27 @@ static int parse_slice_segment_layer(struct hevc_nalu_header *headr,
         v_plane = p.pixel + p.v_offset +
                   (crop_y / sub_h) * uv_stride + crop_x / sub_w;
 
-        if (sps->chroma_format_idc == CHROMA_420) {
-            if (out_bits > 32) {
-                YUV420_to_BGRA64(pixels, out_pitch, y_plane, u_plane, v_plane,
-                        y_stride, uv_stride, crop_w, crop_h, ctu, sps->BitDepthY,
-                        full_range, matrix_coeffs);
-            } else {
-                YUV420_to_BGRA32_16bit(pixels, out_pitch, y_plane, u_plane,
-                        v_plane, y_stride, uv_stride, crop_w, crop_h, ctu,
-                        sps->BitDepthY, full_range, matrix_coeffs);
-            }
-        } else if (sps->chroma_format_idc == CHROMA_422) {
-            if (out_bits > 32) {
-                YUV422_to_BGRA64(pixels, out_pitch, y_plane, u_plane,
-                        v_plane, y_stride, uv_stride, crop_w, crop_h, ctu,
-                        sps->BitDepthY, full_range, matrix_coeffs);
-            } else {
-                YUV422_to_BGRA32_16bit(pixels, out_pitch, y_plane, u_plane,
-                        v_plane, y_stride, uv_stride, crop_w, crop_h, ctu,
-                        sps->BitDepthY, full_range, matrix_coeffs);
-            }
-        } else { /* CHROMA_444 */
-            if (out_bits > 32) {
-                YUV444_to_BGRA64(pixels, out_pitch, y_plane, u_plane,
-                        v_plane, y_stride, uv_stride, crop_w, crop_h, ctu,
-                        sps->BitDepthY, full_range, matrix_coeffs);
-            } else {
-                YUV444_to_BGRA32_16bit(pixels, out_pitch, y_plane, u_plane,
-                        v_plane, y_stride, uv_stride, crop_w, crop_h, ctu,
-                        sps->BitDepthY, full_range, matrix_coeffs);
-            }
-        }
+        struct cs_yuv_planes in = {
+            .y = y_plane,
+            .u = u_plane,
+            .v = v_plane,
+            .y_stride = y_stride,
+            .uv_stride = uv_stride,
+            .ss_x = sub_w == 2,
+            .ss_y = sub_h == 2,
+            .bitdepth = sps->BitDepthY,
+            .full_range = full_range,
+            .matrix_coeffs = matrix_coeffs,
+        };
+        cs_yuv_to_bgra(pixels, out_pitch, crop_w, crop_h, out_bits > 32, &in);
     } else if (sps->chroma_format_idc == CHROMA_400) {
         VDBG(hevc, "we got CHROMA_400");
-        if (out_bits > 32) {
-            YUV400_to_BGRA64(pixels, out_pitch,
-                             p.pixel + crop_y * y_stride + crop_x, y_stride,
-                             crop_w, crop_h, ctu, sps->BitDepthY);
-        } else {
-            YUV400_to_BGRA32_16bit(pixels, out_pitch,
-                                   p.pixel + crop_y * y_stride + crop_x,
-                                   y_stride, crop_w, crop_h, ctu,
-                                   sps->BitDepthY);
-        }
+        struct cs_yuv_planes in = {
+            .y = p.pixel + crop_y * y_stride + crop_x,
+            .y_stride = y_stride,
+            .bitdepth = sps->BitDepthY,
+        };
+        cs_yuv_to_bgra(pixels, out_pitch, crop_w, crop_h, out_bits > 32, &in);
     }
 
 out:

@@ -135,9 +135,11 @@ test_conversion_bounds(void)
     }
     memset(dst, 0xAA, (size_t)pitch * HEIGHT + GUARD);
 
-    YUV420_to_BGRA32_16bit(dst, pitch, planes, planes + size,
-                           planes + size * 3 / 2, y_stride, uv_stride, WIDTH,
-                           HEIGHT, CTB, 8, 0, 2);
+    struct cs_yuv_planes in = {
+        planes, planes + size, planes + size * 3 / 2, y_stride, uv_stride,
+        1, 1, 8, 0, 2,
+    };
+    cs_yuv_to_bgra(dst, pitch, WIDTH, HEIGHT, 0, &in);
 
     for (int i = pitch * HEIGHT; i < pitch * HEIGHT + GUARD; i++) {
         if (dst[i] != 0xAA) {
@@ -175,8 +177,10 @@ check_convert(const char *name, int y, int u, int v, int full_range,
     cb[0] = (int16_t)u;
     cr[0] = (int16_t)v;
 
-    YUV420_to_BGRA32_16bit(dst, PITCH, luma, cb, cr, W, 1, W, H, 64,
-                           8, full_range, matrix);
+    struct cs_yuv_planes in = {
+        luma, cb, cr, W, 1, 1, 1, 8, full_range, matrix,
+    };
+    cs_yuv_to_bgra(dst, PITCH, W, H, 0, &in);
     if (dst[0] != want_b || dst[1] != want_g || dst[2] != want_r ||
         dst[3] != 0xFF) {
         printf("%s: got %d,%d,%d,%d expected %d,%d,%d,255\n", name, dst[0],

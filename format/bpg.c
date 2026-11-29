@@ -233,81 +233,6 @@ BPG_parse_header(const uint8_t *buf, size_t buf_len, bpg_header_info *info)
     return 0;
 }
 
-/* ---- alpha merge -------------------------------------------------------- *
- *
- * The alpha1 plane is a monochrome HEVC picture decoded into its own BGRA
- * buffer: coding/hevc.c's YUV400 path replicates the luma into B/G/R and sets
- * alpha to opaque, exactly like libbpg's gray_to_gray path.  We therefore read
- * the plane's luma back out of channel 0 (B) and store it in the colour
- * buffer's channel 3 (A).
- *
- * libbpg's premultiplied_alpha semantics (alpha1_flag && alpha2_flag): the
- * colour samples are stored multiplied by alpha, so an output that carries
- * straight alpha has to divide them back.  comp_divide8/16 and the reciprocal
- * tables are copied from libbpg (alpha_divide8/alpha_divide16), including the
- * "alpha == 0 -> white" rule, so the numbers match the reference decoder.
- */
-static inline int
-bpg_comp_divide8(unsigned val, unsigned alpha, unsigned alpha_inv)
-{
-    if (val >= alpha)
-        return 255;
-    return (int)((val * alpha_inv + (1u << 15)) >> 16);
-}
-
-static inline int
-bpg_comp_divide16(unsigned val, unsigned alpha, unsigned alpha_inv)
-{
-    if (val >= alpha)
-        return 65535;
-    return (int)((val * alpha_inv + (1u << 14)) >> 15);
-}
-
-static void
-bpg_merge_alpha(uint8_t *dst, const uint8_t *alpha, int pitch,
-                int w, int h, int out_bits, int premultiplied)
-{
-    if (out_bits > 32) {
-        for (int y = 0; y < h; y++) {
-            uint16_t *d = (uint16_t *)(dst + (size_t)y * pitch);
-            const uint16_t *a = (const uint16_t *)(alpha + (size_t)y * pitch);
-            for (int x = 0; x < w; x++) {
-                uint16_t av = a[x * 4 + 0];
-                d[x * 4 + 3] = av;
-                if (premultiplied) {
-                    if (av == 0) {
-                        d[x * 4 + 0] = d[x * 4 + 1] = d[x * 4 + 2] = 65535;
-                    } else {
-                        unsigned inv = ((65535u << 15) + av / 2) / av;
-                        d[x * 4 + 0] = (uint16_t)bpg_comp_divide16(d[x * 4 + 0], av, inv);
-                        d[x * 4 + 1] = (uint16_t)bpg_comp_divide16(d[x * 4 + 1], av, inv);
-                        d[x * 4 + 2] = (uint16_t)bpg_comp_divide16(d[x * 4 + 2], av, inv);
-                    }
-                }
-            }
-        }
-    } else {
-        for (int y = 0; y < h; y++) {
-            uint8_t *d = dst + (size_t)y * pitch;
-            const uint8_t *a = alpha + (size_t)y * pitch;
-            for (int x = 0; x < w; x++) {
-                uint8_t av = a[x * 4 + 0];
-                d[x * 4 + 3] = av;
-                if (premultiplied) {
-                    if (av == 0) {
-                        d[x * 4 + 0] = d[x * 4 + 1] = d[x * 4 + 2] = 255;
-                    } else {
-                        unsigned inv = ((255u << 16) + av / 2 + 128) / av;
-                        d[x * 4 + 0] = (uint8_t)bpg_comp_divide8(d[x * 4 + 0], av, inv);
-                        d[x * 4 + 1] = (uint8_t)bpg_comp_divide8(d[x * 4 + 1], av, inv);
-                        d[x * 4 + 2] = (uint8_t)bpg_comp_divide8(d[x * 4 + 2], av, inv);
-                    }
-                }
-            }
-        }
-    }
-}
-
 struct pic *
 BPG_load(const char *filename, int skip_flag UNUSED)
 {
@@ -531,8 +456,22 @@ BPG_load(const char *filename, int skip_flag UNUSED)
         pic_free(p); return NULL;
     }
     if (has_alpha) {
-        bpg_merge_alpha(pixels, alpha_pixels, pitch, display_w, display_h,
-                        out_bits, premultiplied);
+        /* The alpha1 plane is a monochrome HEVC picture decoded like the
+         * colour one: hevc.c's YUV400 path replicates luma into B/G/R, as
+         * libbpg's gray_to_gray does, so the alpha is read back out of B.
+         * With alpha2 the colour is premultiplied; it is divided back with
+         * libbpg's alpha_divide8/16 arithmetic, including its "alpha == 0
+         * -> white" rule, so the numbers match the reference decoder. */
+        int wide = out_bits > 32;
+        struct cs_alpha_plane plane = {
+            .data = alpha_pixels,
+            .sample16 = wide,
+            .stride = (size_t)pitch / (wide ? 2 : 1),
+            .step = 4,
+            .bitdepth = wide ? 16 : 8,
+        };
+        cs_attach_alpha(pixels, pitch, display_w, display_h, wide, &plane,
+                        premultiplied, CS_UNPREMUL_LIBBPG);
     }
 
     /* 清理 */

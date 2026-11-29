@@ -19,10 +19,9 @@ extern int vlog_av1;
 VLOG_REGISTER(avif, DEBUG)
 
 static void AVIF_free(struct pic *p);
-static void avif_apply_alpha16(const struct av1_image *alpha, uint8_t *pixels,
-                               int pitch, int w, int h, int premultiplied);
-static void avif_apply_alpha(const struct av1_image *alpha, uint8_t *pixels,
-                             int pitch, int w, int h, int premultiplied);
+static void avif_attach_alpha(const struct av1_image *alpha, uint8_t *pixels,
+                              int pitch, int w, int h, int wide,
+                              int premultiplied);
 static void avif_colr_override_image(const struct colr_box *colr,
                                      struct av1_image *img);
 
@@ -782,12 +781,8 @@ avif_decode_moov_track(FILE *f, struct moov_box *moov, struct pic **first_pic_ou
             media_pic_apply_colr(&ce->colr, p);
         if (has_alpha) {
             if (alpha.width == img.width && alpha.height == img.height) {
-                if (wide)
-                    avif_apply_alpha16(&alpha, p->pixels, p->pitch,
-                                       img.width, img.height, 0);
-                else
-                    avif_apply_alpha(&alpha, p->pixels, p->pitch,
-                                     img.width, img.height, 0);
+                avif_attach_alpha(&alpha, p->pixels, p->pitch, img.width,
+                                  img.height, wide, 0);
             } else {
                 VWARN(avif, "alpha frame is %dx%d, picture is %dx%d",
                       alpha.width, alpha.height, img.width, img.height);
@@ -1000,82 +995,24 @@ avif_color_is_premultiplied(const AVIF *h, uint32_t color_id)
            media_item_property(h, color_id, TYPE2UINT("prem")) != NULL;
 }
 
-/* AVIF alpha is a separate monochrome image and is not premultiplied, so it
- * maps straight onto the alpha channel of the packed output.  When the
- * container signals premultiplied alpha (via the 'prem' property attached
- * to the colour item), we also divide the stored RGB values by the alpha
- * samples before writing them out. */
+/* AVIF alpha is a separate monochrome AV1 image mapped onto the alpha
+ * channel of the packed output.  A colour item marked premultiplied (see
+ * avif_color_is_premultiplied) has its colour divided back by alpha. */
 static void
-avif_apply_alpha16(const struct av1_image *alpha, uint8_t *pixels, int pitch,
-                   int w, int h, int premultiplied)
+avif_attach_alpha(const struct av1_image *alpha, uint8_t *pixels, int pitch,
+                  int w, int h, int wide, int premultiplied)
 {
-    int max = (1 << alpha->bitdepth) - 1;
-    const uint16_t *src = alpha->plane[0];
-    int stride = alpha->stride[0];
-
-    for (int y = 0; y < h; y++) {
-        uint16_t *row = (uint16_t *)(pixels + (size_t)y * pitch);
-        for (int x = 0; x < w; x++) {
-            int a = src[(size_t)y * stride + x];
-            a = a < 0 ? 0 : a > max ? max : a;
-            if (premultiplied) {
-                /* inverse-premultiply R,G,B in place */
-                if (a == 0) {
-                    row[x * 4 + 0] = 0;
-                    row[x * 4 + 1] = 0;
-                    row[x * 4 + 2] = 0;
-                } else {
-                    for (int c = 0; c < 3; c++) {
-                        int v = (int)row[x * 4 + c];
-                        v = (int)(((int64_t)v * max + a / 2) / a);
-                        if (v > max) {
-                            v = max;
-                        }
-                        row[x * 4 + c] = (uint16_t)v;
-                    }
-                }
-            }
-            row[x * 4 + 3] =
-                (uint16_t)(((int64_t)a * 65535 + max / 2) / max);
-        }
-    }
+    struct cs_alpha_plane plane = {
+        .data = alpha->plane[0],
+        .sample16 = 1,
+        .stride = (size_t)alpha->stride[0],
+        .step = 1,
+        .bitdepth = alpha->bitdepth,
+    };
+    cs_attach_alpha(pixels, pitch, w, h, wide, &plane, premultiplied,
+                    CS_UNPREMUL_ROUND);
 }
 
-static void
-avif_apply_alpha(const struct av1_image *alpha, uint8_t *pixels, int pitch,
-                 int w, int h, int premultiplied)
-{
-    int shift = alpha->bitdepth - 8;
-    const uint16_t *src = alpha->plane[0];
-    int stride = alpha->stride[0];
-
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            int a = src[(size_t)y * stride + x];
-            if (shift > 0) {
-                a = (a + (1 << (shift - 1))) >> shift;
-            }
-            a = a < 0 ? 0 : a > 255 ? 255 : a;
-            if (premultiplied) {
-                uint8_t *px = pixels + (size_t)y * pitch + x * 4;
-                if (a == 0) {
-                    px[0] = px[1] = px[2] = 0;
-                } else {
-                    int amax_clamped = 255;
-                    for (int c = 0; c < 3; c++) {
-                        int v = px[c];
-                        v = (int)(((int64_t)v * amax_clamped + a / 2) / a);
-                        if (v > 255) {
-                            v = 255;
-                        }
-                        px[c] = (uint8_t)v;
-                    }
-                }
-            }
-            pixels[(size_t)y * pitch + x * 4 + 3] = (uint8_t)a;
-        }
-    }
-}
 
 /* Pick the coded image item: pitm names it, and an AVIF with alpha keeps the
  * colour image there while the alpha plane is a separate auxiliary item. */
@@ -1149,13 +1086,8 @@ avif_pack_image(AVIF *h, struct pic *p, uint32_t color_id,
                 int prem = avif_color_is_premultiplied(h, color_id);
                 VDBG(avif, "colour item %u has prem=%d alpha",
                      color_id, prem);
-                if (wide) {
-                    avif_apply_alpha16(alpha, p->pixels, p->pitch,
-                                       img->width, img->height, prem);
-                } else {
-                    avif_apply_alpha(alpha, p->pixels, p->pitch,
-                                     img->width, img->height, prem);
-                }
+                avif_attach_alpha(alpha, p->pixels, p->pitch, img->width,
+                                  img->height, wide, prem);
             } else {
                 VWARN(avif, "alpha item is %dx%d, picture is %dx%d",
                      alpha->width, alpha->height, img->width, img->height);
@@ -1508,13 +1440,9 @@ avif_decode_overlay_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t id,
 
         if (oalpha.width == canvas->width &&
             oalpha.height == canvas->height) {
-            if (canvas->depth > 32) {
-                avif_apply_alpha16(&oalpha, canvas->pixels, canvas->pitch,
-                                   canvas->width, canvas->height, prem);
-            } else {
-                avif_apply_alpha(&oalpha, canvas->pixels, canvas->pitch,
-                                 canvas->width, canvas->height, prem);
-            }
+            avif_attach_alpha(&oalpha, canvas->pixels, canvas->pitch,
+                              canvas->width, canvas->height,
+                              canvas->depth > 32, prem);
         } else {
             VWARN(avif, "overlay alpha is %dx%d, canvas is %dx%d",
                   oalpha.width, oalpha.height, canvas->width, canvas->height);

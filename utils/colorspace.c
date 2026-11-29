@@ -687,59 +687,6 @@ clip_sample(float v)
     return (uint8_t)(v + 0.5f);
 }
 
-void YUV420_to_BGRA32_16bit(uint8_t *ptr, int pitch, int16_t *yout, int16_t *uout,
-                      int16_t *vout, int y_stride, int uv_stride, int width,
-                      int height, int ctbsize, int bitdepth, int full_range,
-                      int matrix_coeffs) {
-    int16_t *Y, *U, *V;
-    float y_scale, c_scale, y_offset;
-    float rv, gu, gv, bu;
-    float kr, kb;
-    int dc = 1 << (bitdepth - 1);
-
-    yuv_coefficients(matrix_coeffs, &kr, &kb);
-    /* Scale from source bit depth to 8-bit 0..255.  In limited range the
-     * source luma spans 219 * 2^(bd-8) and chroma spans 224 * 2^(bd-8); the
-     * chroma DC sits at 128 * 2^(bd-8).  Full range maps the whole bit depth
-     * linearly onto 0..255. */
-    float max_val = (1 << bitdepth) - 1;
-    y_scale = full_range ? 255.0f / max_val
-                         : 255.0f / (219 << (bitdepth - 8));
-    c_scale = full_range ? 255.0f / max_val
-                         : 255.0f / (224 << (bitdepth - 8));
-    y_offset = full_range ? 0.0f : -(16 << (bitdepth - 8)) * y_scale;
-    rv = 2.0f * (1.0f - kr) * c_scale;
-    bu = 2.0f * (1.0f - kb) * c_scale;
-    gu = 2.0f * kb * (1.0f - kb) / (1.0f - kr - kb) * c_scale;
-    gv = 2.0f * kr * (1.0f - kr) / (1.0f - kr - kb) * c_scale;
-
-    /* The last CTB column and row are usually partial, so clip every block
-     * to the real picture size; writing the full ctbsize would run past the
-     * destination buffer for any image that is not ctbsize aligned. */
-    for (int y = 0; y < height; y += ctbsize) {
-        for (int x = 0; x < width; x += ctbsize) {
-            int cw = (width - x < ctbsize) ? width - x : ctbsize;
-            int ch = (height - y < ctbsize) ? height - y : ctbsize;
-            Y = yout + y_stride * y + x;
-            U = uout + (y / 2) * uv_stride + x / 2;
-            V = vout + (y / 2) * uv_stride + x / 2;
-            uint8_t *p = ptr + y * pitch + x * 4;
-            for (int i = 0; i < ch; i++) {
-                for (int j = 0; j < cw; j++) {
-                    float yy = Y[i * y_stride + j] * y_scale + y_offset;
-                    float u = U[(i / 2) * uv_stride + (j / 2)] - dc;
-                    float v = V[(i / 2) * uv_stride + (j / 2)] - dc;
-                    p[4 * j] = clip_sample(yy + bu * u);
-                    p[4 * j + 1] = clip_sample(yy - gu * u - gv * v);
-                    p[4 * j + 2] = clip_sample(yy + rv * v);
-                    p[4 * j + 3] = 0xFF;
-                }
-                p += pitch;
-            }
-        }
-    }
-}
-
 void YUV420_to_BGRA32_8bit(uint8_t *ptr, int pitch, uint8_t *yout,
                            uint8_t *uout, uint8_t *vout, int y_stride,
                            int uv_stride, int mbrows, int mbcols, int ctbsize) {
@@ -784,134 +731,6 @@ void YUV420_to_BGRA32_8bit(uint8_t *ptr, int pitch, uint8_t *yout,
     }
 }
 
-void YUV400_to_BGRA32_16bit(uint8_t *ptr, int pitch, int16_t *yout,
-                            int y_stride, int width, int height, int ctbsize,
-                            int bitdepth) {
-    /* the destination is the display size, so a partial last ctb only
-     * writes its visible samples */
-    int mbcols = (width + ctbsize - 1) / ctbsize;
-    int mbrows = (height + ctbsize - 1) / ctbsize;
-    float scale = 255.0f / ((1 << bitdepth) - 1);
-
-    for (int y = 0; y < mbrows; y++) {
-        int rows = height - y * ctbsize < ctbsize ?
-                   height - y * ctbsize : ctbsize;
-        for (int x = 0; x < mbcols; x++) {
-            int cols = width - x * ctbsize < ctbsize ?
-                       width - x * ctbsize : ctbsize;
-            int16_t *Y = yout + y_stride * y * ctbsize + x * ctbsize;
-            uint8_t *p = ptr + (size_t)y * ctbsize * pitch + (size_t)x * ctbsize * 4;
-            for (int i = 0; i < rows; i++) {
-                for (int j = 0; j < cols; j++) {
-                    float v = Y[i * y_stride + j] * scale;
-                    uint8_t yy = clip_sample(v);
-                    p[4 * j] = yy;
-                    p[4 * j + 1] = yy;
-                    p[4 * j + 2] = yy;
-                    p[4 * j + 3] = 0xFF;
-                }
-                p += pitch;
-            }
-        }
-    }
-}
-
-/* 4:4:4 counterpart of YUV420_to_BGRA32_16bit — U and V are full resolution,
- * so no sub-sampling index is needed on chroma access. */
-void YUV444_to_BGRA32_16bit(uint8_t *ptr, int pitch, int16_t *yout,
-                            int16_t *uout, int16_t *vout, int y_stride,
-                            int uv_stride, int width, int height, int ctbsize,
-                            int bitdepth, int full_range, int matrix_coeffs) {
-    int16_t *Y, *U, *V;
-    float y_scale, c_scale, y_offset;
-    float rv, gu, gv, bu;
-    float kr, kb;
-    int dc = 1 << (bitdepth - 1);
-
-    yuv_coefficients(matrix_coeffs, &kr, &kb);
-    float max_val = (1 << bitdepth) - 1;
-    y_scale = full_range ? 255.0f / max_val
-                         : 255.0f / (219 << (bitdepth - 8));
-    c_scale = full_range ? 255.0f / max_val
-                         : 255.0f / (224 << (bitdepth - 8));
-    y_offset = full_range ? 0.0f : -(16 << (bitdepth - 8)) * y_scale;
-    rv = 2.0f * (1.0f - kr) * c_scale;
-    bu = 2.0f * (1.0f - kb) * c_scale;
-    gu = 2.0f * kb * (1.0f - kb) / (1.0f - kr - kb) * c_scale;
-    gv = 2.0f * kr * (1.0f - kr) / (1.0f - kr - kb) * c_scale;
-
-    for (int y = 0; y < height; y += ctbsize) {
-        for (int x = 0; x < width; x += ctbsize) {
-            int cw = (width - x < ctbsize) ? width - x : ctbsize;
-            int ch = (height - y < ctbsize) ? height - y : ctbsize;
-            Y = yout + y_stride * y + x;
-            U = uout + y * uv_stride + x;
-            V = vout + y * uv_stride + x;
-            uint8_t *p = ptr + y * pitch + x * 4;
-            for (int i = 0; i < ch; i++) {
-                for (int j = 0; j < cw; j++) {
-                    float yy = Y[i * y_stride + j] * y_scale + y_offset;
-                    float u = U[i * uv_stride + j] - dc;
-                    float v = V[i * uv_stride + j] - dc;
-                    p[4 * j] = clip_sample(yy + bu * u);
-                    p[4 * j + 1] = clip_sample(yy - gu * u - gv * v);
-                    p[4 * j + 2] = clip_sample(yy + rv * v);
-                    p[4 * j + 3] = 0xFF;
-                }
-                p += pitch;
-            }
-        }
-    }
-}
-
-/* 4:2:2 counterpart — chroma is half-width, full-height, so j/2 selects
- * the right chroma column but the row index i is identical to luma. */
-void YUV422_to_BGRA32_16bit(uint8_t *ptr, int pitch, int16_t *yout,
-                            int16_t *uout, int16_t *vout, int y_stride,
-                            int uv_stride, int width, int height, int ctbsize,
-                            int bitdepth, int full_range, int matrix_coeffs) {
-    int16_t *Y, *U, *V;
-    float y_scale, c_scale, y_offset;
-    float rv, gu, gv, bu;
-    float kr, kb;
-    int dc = 1 << (bitdepth - 1);
-
-    yuv_coefficients(matrix_coeffs, &kr, &kb);
-    float max_val = (1 << bitdepth) - 1;
-    y_scale = full_range ? 255.0f / max_val
-                         : 255.0f / (219 << (bitdepth - 8));
-    c_scale = full_range ? 255.0f / max_val
-                         : 255.0f / (224 << (bitdepth - 8));
-    y_offset = full_range ? 0.0f : -(16 << (bitdepth - 8)) * y_scale;
-    rv = 2.0f * (1.0f - kr) * c_scale;
-    bu = 2.0f * (1.0f - kb) * c_scale;
-    gu = 2.0f * kb * (1.0f - kb) / (1.0f - kr - kb) * c_scale;
-    gv = 2.0f * kr * (1.0f - kr) / (1.0f - kr - kb) * c_scale;
-
-    for (int y = 0; y < height; y += ctbsize) {
-        for (int x = 0; x < width; x += ctbsize) {
-            int cw = (width - x < ctbsize) ? width - x : ctbsize;
-            int ch = (height - y < ctbsize) ? height - y : ctbsize;
-            Y = yout + y_stride * y + x;
-            U = uout + y * uv_stride + x / 2;
-            V = vout + y * uv_stride + x / 2;
-            uint8_t *p = ptr + y * pitch + x * 4;
-            for (int i = 0; i < ch; i++) {
-                for (int j = 0; j < cw; j++) {
-                    float yy = Y[i * y_stride + j] * y_scale + y_offset;
-                    float u = U[i * uv_stride + (j / 2)] - dc;
-                    float v = V[i * uv_stride + (j / 2)] - dc;
-                    p[4 * j] = clip_sample(yy + bu * u);
-                    p[4 * j + 1] = clip_sample(yy - gu * u - gv * v);
-                    p[4 * j + 2] = clip_sample(yy + rv * v);
-                    p[4 * j + 3] = 0xFF;
-                }
-                p += pitch;
-            }
-        }
-    }
-}
-
 static uint16_t
 clip_sample16(float v)
 {
@@ -924,175 +743,76 @@ clip_sample16(float v)
     return (uint16_t)(v + 0.5f);
 }
 
-/* High bit depth counterpart of YUV420_to_BGRA32_16bit: the output keeps 16
- * bits per channel, with limited range stretched to the full 0..65535. */
-void YUV420_to_BGRA64(uint8_t *ptr, int pitch, int16_t *yout, int16_t *uout,
-                      int16_t *vout, int y_stride, int uv_stride, int width,
-                      int height, int ctbsize, int bitdepth, int full_range,
-                      int matrix_coeffs) {
-    int16_t *Y, *U, *V;
-    int max = (1 << bitdepth) - 1;
-    int dc = 1 << (bitdepth - 1);
-    float y_scale, c_scale, y_offset;
-    float rv, gu, gv, bu;
-    float kr, kb;
-
-    yuv_coefficients(matrix_coeffs, &kr, &kb);
-    y_scale = full_range ? 65535.0f / max
-                         : 65535.0f / (219 << (bitdepth - 8));
-    c_scale = full_range ? 65535.0f / max
-                         : 65535.0f / (224 << (bitdepth - 8));
-    y_offset = full_range ? 0.0f : -(16 << (bitdepth - 8)) * y_scale;
-    rv = 2.0f * (1.0f - kr) * c_scale;
-    bu = 2.0f * (1.0f - kb) * c_scale;
-    gu = 2.0f * kb * (1.0f - kb) / (1.0f - kr - kb) * c_scale;
-    gv = 2.0f * kr * (1.0f - kr) / (1.0f - kr - kb) * c_scale;
-
-    for (int y = 0; y < height; y += ctbsize) {
-        for (int x = 0; x < width; x += ctbsize) {
-            int cw = (width - x < ctbsize) ? width - x : ctbsize;
-            int ch = (height - y < ctbsize) ? height - y : ctbsize;
-            Y = yout + y_stride * y + x;
-            U = uout + (y / 2) * uv_stride + x / 2;
-            V = vout + (y / 2) * uv_stride + x / 2;
-            uint16_t *p = (uint16_t *)(ptr + (size_t)y * pitch + (size_t)x * 8);
-            for (int i = 0; i < ch; i++) {
-                for (int j = 0; j < cw; j++) {
-                    float yy = Y[i * y_stride + j] * y_scale + y_offset;
-                    float u = U[(i / 2) * uv_stride + (j / 2)] - dc;
-                    float v = V[(i / 2) * uv_stride + (j / 2)] - dc;
-                    p[4 * j] = clip_sample16(yy + bu * u);
-                    p[4 * j + 1] = clip_sample16(yy - gu * u - gv * v);
-                    p[4 * j + 2] = clip_sample16(yy + rv * v);
-                    p[4 * j + 3] = 0xFFFF;
-                }
-                p = (uint16_t *)((uint8_t *)p + pitch);
-            }
-        }
+/* Store one B,G,R sample triple, 8 or 16 bit per channel, opaque. */
+static inline void
+cs_store_bgr(uint8_t *row, int x, int wide, float b, float g, float r)
+{
+    if (wide) {
+        uint16_t *px = (uint16_t *)row + (size_t)x * 4;
+        px[0] = clip_sample16(b);
+        px[1] = clip_sample16(g);
+        px[2] = clip_sample16(r);
+        px[3] = 0xFFFF;
+    } else {
+        uint8_t *px = row + (size_t)x * 4;
+        px[0] = clip_sample(b);
+        px[1] = clip_sample(g);
+        px[2] = clip_sample(r);
+        px[3] = 0xFF;
     }
 }
 
-/* 16 bit counterparts of the 4:4:4 and 4:2:2 paths.  YUV444 has full
- * resolution chroma; YUV422 keeps the full vertical resolution but one
- * chroma sample per two luma samples horizontally. */
-void YUV444_to_BGRA64(uint8_t *ptr, int pitch, int16_t *yout, int16_t *uout,
-                      int16_t *vout, int y_stride, int uv_stride, int width,
-                      int height, int ctbsize, int bitdepth, int full_range,
-                      int matrix_coeffs) {
-    int16_t *Y, *U, *V;
-    int max_val = (1 << bitdepth) - 1;
-    int dc = 1 << (bitdepth - 1);
-    float y_scale, c_scale, y_offset;
-    float rv, gu, gv, bu;
-    float kr, kb;
+void
+cs_yuv_to_bgra(uint8_t *dst, int pitch, int width, int height, int wide,
+               const struct cs_yuv_planes *in)
+{
+    int bd = in->bitdepth;
+    float out_max = wide ? 65535.0f : 255.0f;
+    int max = (1 << bd) - 1;
 
-    yuv_coefficients(matrix_coeffs, &kr, &kb);
-    y_scale = full_range ? 65535.0f / max_val
-                         : 65535.0f / (219 << (bitdepth - 8));
-    c_scale = full_range ? 65535.0f / max_val
-                         : 65535.0f / (224 << (bitdepth - 8));
-    y_offset = full_range ? 0.0f : -(16 << (bitdepth - 8)) * y_scale;
-    rv = 2.0f * (1.0f - kr) * c_scale;
-    bu = 2.0f * (1.0f - kb) * c_scale;
-    gu = 2.0f * kb * (1.0f - kb) / (1.0f - kr - kb) * c_scale;
-    gv = 2.0f * kr * (1.0f - kr) / (1.0f - kr - kb) * c_scale;
-
-    for (int y = 0; y < height; y += ctbsize) {
-        for (int x = 0; x < width; x += ctbsize) {
-            int cw = (width - x < ctbsize) ? width - x : ctbsize;
-            int ch = (height - y < ctbsize) ? height - y : ctbsize;
-            Y = yout + y_stride * y + x;
-            U = uout + y * uv_stride + x;
-            V = vout + y * uv_stride + x;
-            uint16_t *p = (uint16_t *)(ptr + (size_t)y * pitch + (size_t)x * 8);
-            for (int i = 0; i < ch; i++) {
-                for (int j = 0; j < cw; j++) {
-                    float yy = Y[i * y_stride + j] * y_scale + y_offset;
-                    float u = U[i * uv_stride + j] - dc;
-                    float v = V[i * uv_stride + j] - dc;
-                    p[4 * j] = clip_sample16(yy + bu * u);
-                    p[4 * j + 1] = clip_sample16(yy - gu * u - gv * v);
-                    p[4 * j + 2] = clip_sample16(yy + rv * v);
-                    p[4 * j + 3] = 0xFFFF;
-                }
-                p = (uint16_t *)((uint8_t *)p + pitch);
+    if (!in->u || !in->v) {
+        /* monochrome: the luma range is stretched, never offset */
+        float scale = out_max / max;
+        for (int y = 0; y < height; y++) {
+            const int16_t *Y = in->y + (size_t)y * in->y_stride;
+            uint8_t *row = dst + (size_t)y * pitch;
+            for (int x = 0; x < width; x++) {
+                float v = Y[x] * scale;
+                cs_store_bgr(row, x, wide, v, v, v);
             }
         }
+        return;
     }
-}
 
-void YUV422_to_BGRA64(uint8_t *ptr, int pitch, int16_t *yout, int16_t *uout,
-                      int16_t *vout, int y_stride, int uv_stride, int width,
-                      int height, int ctbsize, int bitdepth, int full_range,
-                      int matrix_coeffs) {
-    int16_t *Y, *U, *V;
-    int max_val = (1 << bitdepth) - 1;
-    int dc = 1 << (bitdepth - 1);
-    float y_scale, c_scale, y_offset;
-    float rv, gu, gv, bu;
     float kr, kb;
+    yuv_coefficients(in->matrix_coeffs, &kr, &kb);
+    /* Scale from the source bit depth onto the output range.  In limited
+     * range the source luma spans 219 * 2^(bd-8) and chroma 224 * 2^(bd-8),
+     * with the chroma DC at 128 * 2^(bd-8).  Full range maps the whole bit
+     * depth linearly. */
+    float y_scale = in->full_range ? out_max / max
+                                   : out_max / (219 << (bd - 8));
+    float c_scale = in->full_range ? out_max / max
+                                   : out_max / (224 << (bd - 8));
+    float y_offset = in->full_range ? 0.0f : -(16 << (bd - 8)) * y_scale;
+    float rv = 2.0f * (1.0f - kr) * c_scale;
+    float bu = 2.0f * (1.0f - kb) * c_scale;
+    float gu = 2.0f * kb * (1.0f - kb) / (1.0f - kr - kb) * c_scale;
+    float gv = 2.0f * kr * (1.0f - kr) / (1.0f - kr - kb) * c_scale;
+    int dc = 1 << (bd - 1);
 
-    yuv_coefficients(matrix_coeffs, &kr, &kb);
-    y_scale = full_range ? 65535.0f / max_val
-                         : 65535.0f / (219 << (bitdepth - 8));
-    c_scale = full_range ? 65535.0f / max_val
-                         : 65535.0f / (224 << (bitdepth - 8));
-    y_offset = full_range ? 0.0f : -(16 << (bitdepth - 8)) * y_scale;
-    rv = 2.0f * (1.0f - kr) * c_scale;
-    bu = 2.0f * (1.0f - kb) * c_scale;
-    gu = 2.0f * kb * (1.0f - kb) / (1.0f - kr - kb) * c_scale;
-    gv = 2.0f * kr * (1.0f - kr) / (1.0f - kr - kb) * c_scale;
-
-    for (int y = 0; y < height; y += ctbsize) {
-        for (int x = 0; x < width; x += ctbsize) {
-            int cw = (width - x < ctbsize) ? width - x : ctbsize;
-            int ch = (height - y < ctbsize) ? height - y : ctbsize;
-            Y = yout + y_stride * y + x;
-            U = uout + y * uv_stride + x / 2;
-            V = vout + y * uv_stride + x / 2;
-            uint16_t *p = (uint16_t *)(ptr + (size_t)y * pitch + (size_t)x * 8);
-            for (int i = 0; i < ch; i++) {
-                for (int j = 0; j < cw; j++) {
-                    float yy = Y[i * y_stride + j] * y_scale + y_offset;
-                    float u = U[i * uv_stride + (j / 2)] - dc;
-                    float v = V[i * uv_stride + (j / 2)] - dc;
-                    p[4 * j] = clip_sample16(yy + bu * u);
-                    p[4 * j + 1] = clip_sample16(yy - gu * u - gv * v);
-                    p[4 * j + 2] = clip_sample16(yy + rv * v);
-                    p[4 * j + 3] = 0xFFFF;
-                }
-                p = (uint16_t *)((uint8_t *)p + pitch);
-            }
-        }
-    }
-}
-
-void YUV400_to_BGRA64(uint8_t *ptr, int pitch, int16_t *yout, int y_stride,
-                      int width, int height, int ctbsize, int bitdepth) {
-    int max = (1 << bitdepth) - 1;
-    float scale = 65535.0f / max;
-    int mbcols = (width + ctbsize - 1) / ctbsize;
-    int mbrows = (height + ctbsize - 1) / ctbsize;
-
-    for (int y = 0; y < mbrows; y++) {
-        int rows = height - y * ctbsize < ctbsize ?
-                   height - y * ctbsize : ctbsize;
-        for (int x = 0; x < mbcols; x++) {
-            int cols = width - x * ctbsize < ctbsize ?
-                       width - x * ctbsize : ctbsize;
-            int16_t *Y = yout + y_stride * y * ctbsize + x * ctbsize;
-            uint16_t *p = (uint16_t *)(ptr + (size_t)y * ctbsize * pitch +
-                                       (size_t)x * ctbsize * 8);
-            for (int i = 0; i < rows; i++) {
-                for (int j = 0; j < cols; j++) {
-                    uint16_t v = clip_sample16(Y[i * y_stride + j] * scale);
-                    p[4 * j] = v;
-                    p[4 * j + 1] = v;
-                    p[4 * j + 2] = v;
-                    p[4 * j + 3] = 0xFFFF;
-                }
-                p = (uint16_t *)((uint8_t *)p + pitch);
-            }
+    for (int y = 0; y < height; y++) {
+        const int16_t *Y = in->y + (size_t)y * in->y_stride;
+        size_t crow = (size_t)(y >> in->ss_y) * in->uv_stride;
+        const int16_t *U = in->u + crow;
+        const int16_t *V = in->v + crow;
+        uint8_t *row = dst + (size_t)y * pitch;
+        for (int x = 0; x < width; x++) {
+            float yy = Y[x] * y_scale + y_offset;
+            float u = U[x >> in->ss_x] - dc;
+            float v = V[x >> in->ss_x] - dc;
+            cs_store_bgr(row, x, wide, yy + bu * u, yy - gu * u - gv * v,
+                         yy + rv * v);
         }
     }
 }
@@ -2096,6 +1816,89 @@ void blend_BGRA32_8bit_alpha(uint8_t *fg, uint8_t *bg, int pitch, int height) {
             fg[y * pitch + 4 * x + 1] = fg[y * pitch + 4 * x + 1] * alpha +(1 - alpha) * bg[y * pitch + 4 * x + 1];
             fg[y * pitch + 4 * x + 2] = fg[y * pitch + 4 * x + 2] * alpha +(1 - alpha) * bg[y * pitch + 4 * x + 2];
             fg[y * pitch + 4 * x + 3] = alpha * 255;
+        }
+    }
+}
+
+/* ---- separately coded alpha ---------------------------------------------- */
+
+static unsigned
+cs_alpha_sample(const struct cs_alpha_plane *a, int x, int y, int wide)
+{
+    size_t at = (size_t)y * a->stride + (size_t)x * a->step;
+    unsigned v = a->sample16 ? ((const uint16_t *)a->data)[at]
+                             : ((const uint8_t *)a->data)[at];
+    int out_bits = wide ? 16 : 8;
+    unsigned max = (1u << a->bitdepth) - 1;
+
+    if (a->bitdepth == out_bits) {
+        return v;
+    }
+    if (v > max) {
+        v = max;
+    }
+    if (a->bitdepth > out_bits) {
+        /* rounded shift down to 8 bits, the AV1 output convention */
+        int shift = a->bitdepth - out_bits;
+        v = (v + (1u << (shift - 1))) >> shift;
+        return v > 255 ? 255 : v;
+    }
+    unsigned omax = (1u << out_bits) - 1;
+    return (unsigned)(((uint64_t)v * omax + max / 2) / max);
+}
+
+/* libbpg alpha_divide8 / alpha_divide16 */
+static unsigned
+cs_unpremul_libbpg(unsigned v, unsigned a, int wide)
+{
+    if (wide) {
+        unsigned inv = ((65535u << 15) + a / 2) / a;
+        return v >= a ? 65535 : (unsigned)((v * inv + (1u << 14)) >> 15);
+    }
+    unsigned inv = ((255u << 16) + a / 2 + 128) / a;
+    return v >= a ? 255 : (unsigned)((v * inv + (1u << 15)) >> 16);
+}
+
+void
+cs_attach_alpha(uint8_t *pixels, int pitch, int width, int height, int wide,
+                const struct cs_alpha_plane *alpha, int premultiplied,
+                enum cs_unpremul mode)
+{
+    unsigned max = wide ? 65535 : 255;
+
+    for (int y = 0; y < height; y++) {
+        uint8_t *row = pixels + (size_t)y * pitch;
+        for (int x = 0; x < width; x++) {
+            unsigned a = cs_alpha_sample(alpha, x, y, wide);
+            unsigned c[3];
+
+            for (int k = 0; k < 3; k++) {
+                c[k] = wide ? ((uint16_t *)row)[x * 4 + k] : row[x * 4 + k];
+            }
+            if (premultiplied) {
+                for (int k = 0; k < 3; k++) {
+                    if (a == 0) {
+                        c[k] = mode == CS_UNPREMUL_LIBBPG ? max : 0;
+                    } else if (mode == CS_UNPREMUL_LIBBPG) {
+                        c[k] = cs_unpremul_libbpg(c[k], a, wide);
+                    } else {
+                        uint64_t v = ((uint64_t)c[k] * max + a / 2) / a;
+                        c[k] = v > max ? max : (unsigned)v;
+                    }
+                }
+            }
+            for (int k = 0; k < 3; k++) {
+                if (wide) {
+                    ((uint16_t *)row)[x * 4 + k] = (uint16_t)c[k];
+                } else {
+                    row[x * 4 + k] = (uint8_t)c[k];
+                }
+            }
+            if (wide) {
+                ((uint16_t *)row)[x * 4 + 3] = (uint16_t)a;
+            } else {
+                row[x * 4 + 3] = (uint8_t)a;
+            }
         }
     }
 }

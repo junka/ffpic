@@ -58,7 +58,14 @@ int PNG_encode_stream(struct pic *p, FILE *f){
     for(size_t i=0;i<npx&&!has_alpha;i++)has_alpha=bgra[i*4+3]!=0xFF;
     int channels=has_alpha?4:3;
     int color_type=has_alpha?TRUECOLOR_ALPHA:TRUECOLOR;
-    int bpr=p->width*channels; int raw_len=(bpr+1)*p->height;
+    /* deflate_encode_zlib works on int lengths: the filtered rows plus the
+     * worst case growth of stored blocks must fit */
+    int64_t raw64=((int64_t)p->width*channels+1)*p->height;
+    if(p->width<=0||p->height<=0||raw64>INT_MAX-(raw64/65535+1)*6-64){
+        VERR(png,"%dx%d is too large to encode",p->width,p->height);
+        free(bgra);return -1;
+    }
+    int bpr=p->width*channels; int raw_len=(int)raw64;
     uint8_t *raw=malloc((size_t)raw_len); if(!raw){free(bgra);return -1;}
     for(int y=0;y<p->height;y++){
         uint8_t *dst=raw+(int64_t)(bpr+1)*y+1;
@@ -156,7 +163,10 @@ int PNG_encode_stream(struct pic *p, FILE *f){
 #pragma GCC diagnostic pop
 #endif
     }
-    int cap=raw_len*4+64; if(cap<256)cap=256;
+    /* every block is fixed Huffman only when that is smaller than storing
+     * it, so the stream never exceeds the input plus 6 bytes per 65535 byte
+     * block, the 2 byte zlib header and the 4 byte Adler-32 */
+    int cap=raw_len+(raw_len/65535+1)*6+64;
     uint8_t *zb=malloc((size_t)cap); if(!zb){free(raw);return -1;}
     int zl=deflate_encode_zlib(raw,raw_len,zb,cap); free(raw);
     if(zl<=0){VERR(png,"deflate encode failed");free(zb);return -1;}
@@ -194,8 +204,8 @@ void PNG_encode(struct pic *p, const char *filename){
     if(!p||!filename)return;
     FILE *f=fopen(filename,"wb");
     if(!f){VERR(png,"cannot open %s",filename);return;}
-    if(PNG_encode_stream(p,f)<0)VERR(png,"cannot encode %s",filename);
-    fclose(f);
+    int ok=PNG_encode_stream(p,f)==0;
+    if(!file_encode_finish(f,filename,ok))VERR(png,"cannot encode %s",filename);
 }
 
 

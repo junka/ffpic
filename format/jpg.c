@@ -1468,6 +1468,12 @@ jpg_mcu_420(const uint8_t *bgra, int width, int height, int x0, int y0,
 
 void JPG_encode(struct pic *p, const char *fname)
 {
+    /* SOF stores each dimension in 16 bits */
+    if (p->width <= 0 || p->height <= 0 || p->width > 0xFFFF ||
+        p->height > 0xFFFF) {
+        VERR(jpg, "%dx%d does not fit a JPEG", p->width, p->height);
+        return;
+    }
     /* whatever the decoder produced, encode from tight B,G,R,A */
     uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
                                  p->format);
@@ -1491,12 +1497,6 @@ void JPG_encode(struct pic *p, const char *fname)
     struct huffman_symbol *uv_dc = huffman_symbol_alloc((uint8_t *)uv_dc_count, (uint8_t *)uv_dc_sym);
     struct huffman_symbol *uv_ac = huffman_symbol_alloc((uint8_t *)uv_ac_count, (uint8_t *)uv_ac_sym);
 
-    FILE *f = fopen(fname, "wb");
-    if (!f) {
-        free(bgra);
-        return;
-    }
-    write_soi(f);
     for (int i = 0; i < 3; i++) {
         d[i] = malloc(sizeof(struct jpg_decoder));
         if (i == 0) {
@@ -1505,14 +1505,6 @@ void JPG_encode(struct pic *p, const char *fname)
             init_encoder(d[i], 1, uv_dc, uv_ac);
         }
     }
-    write_app0(f);
-    write_dqt(0, y_quant, f);
-    write_dqt(1, uv_quant, f);
-    write_sof(p->height, p->width, f, virt, horiz);
-    write_dht(0, 0, y_dc_count, y_dc_sym, f);
-    write_dht(0, 1, y_ac_count, y_ac_sym, f);
-    write_dht(1, 0, uv_dc_count, uv_dc_sym, f);
-    write_dht(1, 1, uv_ac_count, uv_ac_sym, f);
 
     int16_t Y[64 * 4], U[64], V[64];
     // prepare huffman code table, planar yuv
@@ -1539,7 +1531,11 @@ void JPG_encode(struct pic *p, const char *fname)
         }
     }
     free(bgra);
-    ALIGN_BYTE(hdec->v);
+    /* the last entropy coded byte is padded with 1 bits (T.81 F.1.2.3) */
+    if (hdec->v->offset > 0) {
+        int pad = 8 - hdec->v->offset;
+        bits_vec_write_bits(hdec->v, (1 << pad) - 1, pad);
+    }
 
     for (int i = 0; i < 3; i++) {
         destroy_decoder(d[i]);
@@ -1551,13 +1547,24 @@ void JPG_encode(struct pic *p, const char *fname)
         free(syms[i]);
     }
 
-    write_sos(f);
-    // write compressed data here
-    bits_vec_dump(hdec->v);
-    HEXDUMP(vlog_get_stream(), "This ", "", hdec->v->start, 32);
-    write_compress_data(hdec->v->start, hdec->v->len, f);
-    write_eoi(f);
-    fclose(f);
+    FILE *f = fopen(fname, "wb");
+    if (f) {
+        write_soi(f);
+        write_app0(f);
+        write_dqt(0, y_quant, f);
+        write_dqt(1, uv_quant, f);
+        write_sof(p->height, p->width, f, virt, horiz);
+        write_dht(0, 0, y_dc_count, y_dc_sym, f);
+        write_dht(0, 1, y_ac_count, y_ac_sym, f);
+        write_dht(1, 0, uv_dc_count, uv_dc_sym, f);
+        write_dht(1, 1, uv_ac_count, uv_ac_sym, f);
+        write_sos(f);
+        write_compress_data(hdec->v->start, hdec->v->len, f);
+        write_eoi(f);
+    }
+    if (!file_encode_finish(f, fname, f && !ferror(f))) {
+        VERR(jpg, "cannot write %s", fname);
+    }
     huffman_codec_free(hdec);
 }
 

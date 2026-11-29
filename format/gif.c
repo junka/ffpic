@@ -912,7 +912,7 @@ gif_exact_palette(const uint8_t *bgra, size_t npx, int max, uint32_t *pal)
  * pixel weighted mean colour of its cells. */
 struct gif_cell {
     uint32_t count;
-    uint32_t sum[3];    /* r, g, b sums over the pixels in the cell */
+    uint64_t sum[3];    /* r, g, b sums over the pixels in the cell */
 };
 
 struct gif_box {
@@ -1076,6 +1076,12 @@ GIF_encode(struct pic *p, const char *fname)
         VERR(gif, "%dx%d does not fit a GIF", p->width, p->height);
         return;
     }
+    /* lzw_encode_gif takes int lengths, and its output buffer is sized
+     * for the worst case of 1.5 bytes per pixel */
+    if ((size_t)p->width * p->height > ((size_t)INT_MAX - 16) / 3 * 2) {
+        VERR(gif, "%dx%d is too large to encode", p->width, p->height);
+        return;
+    }
     uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
                                  p->format);
     if (!bgra) {
@@ -1102,7 +1108,8 @@ GIF_encode(struct pic *p, const char *fname)
     int *err = calloc((size_t)(w + 2) * 2 * 3, sizeof(int));
     int16_t *cache = malloc(sizeof(int16_t) * 32768);
     FILE *f = NULL;
-    if (n < 0 || !idx || !z || !err || !cache || zcap > INT_MAX) {
+    if (n < 0 || !idx || !z || !err || !cache) {
+        VERR(gif, "out of memory for %dx%d", w, h);
         goto out;
     }
     if (n == 0) {
@@ -1202,13 +1209,10 @@ GIF_encode(struct pic *p, const char *fname)
     }
     uint8_t tail[2] = {0, 0x3B};
     ok = ok && fwrite(tail, sizeof(tail), 1, f) == 1;
-    if (!ok) {
+    if (!file_encode_finish(f, fname, ok)) {
         VERR(gif, "short write to %s", fname);
     }
 out:
-    if (f) {
-        fclose(f);
-    }
     free(idx);
     free(z);
     free(err);

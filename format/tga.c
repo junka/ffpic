@@ -311,6 +311,7 @@ TGA_encode(struct pic *p, const char *fname)
     uint8_t *raw = malloc(raw_len);
     uint8_t *rle = malloc(rle_cap);
     if (!raw || !rle) {
+        VERR(tga, "out of memory for %dx%d", p->width, p->height);
         free(raw);
         free(rle);
         free(bgra);
@@ -343,15 +344,11 @@ TGA_encode(struct pic *p, const char *fname)
     foot.end = '.';
 
     FILE *f = fopen(fname, "wb");
-    if (!f) {
+    int ok = f && fwrite(&h, sizeof(h), 1, f) == 1 &&
+             fwrite(use_rle ? rle : raw, use_rle ? rle_len : raw_len, 1, f) == 1 &&
+             fwrite(&foot, sizeof(foot), 1, f) == 1;
+    if (!file_encode_finish(f, fname, ok)) {
         VERR(tga, "cannot write %s", fname);
-    } else {
-        if (fwrite(&h, sizeof(h), 1, f) != 1 ||
-            fwrite(use_rle ? rle : raw, use_rle ? rle_len : raw_len, 1, f) != 1 ||
-            fwrite(&foot, sizeof(foot), 1, f) != 1) {
-            VERR(tga, "short write to %s", fname);
-        }
-        fclose(f);
     }
     free(raw);
     free(rle);

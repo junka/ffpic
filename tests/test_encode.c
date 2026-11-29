@@ -148,6 +148,256 @@ round_trip(const char *codec, uint32_t format, const char *fmt_name,
     return rc;
 }
 
+static int
+file_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fclose(f);
+    }
+    return f != NULL;
+}
+
+/* encode a w x h B,G,R,A picture with codec into path; pixels may be NULL
+ * when the encoder is expected to refuse the size before reading them */
+static void
+encode_bgra(const char *codec, uint8_t *pixels, int w, int h, int format,
+            const char *path)
+{
+    struct pic src;
+    memset(&src, 0, sizeof(src));
+    src.width = w;
+    src.height = h;
+    src.format = format;
+    src.depth = 32;
+    src.pitch = w * 4;
+    src.pixels = pixels;
+    file_find_codec(codec)->encode(&src, path);
+}
+
+/* decode path and return tight B,G,R,A, or NULL */
+static uint8_t *
+decode_bgra(const char *path, int w, int h)
+{
+    struct file_ops *dec = file_probe(path);
+    struct pic *p = dec ? file_load(dec, path, 0) : NULL;
+    uint8_t *bgra = p && p->width == w && p->height == h ?
+        cs_to_bgra32(p->pixels, p->width, p->height, p->pitch, p->format) :
+        NULL;
+    if (p) {
+        file_free(dec, p);
+    }
+    return bgra;
+}
+
+static uint32_t
+le32(const uint8_t *b)
+{
+    return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+/* Sizes a format cannot hold, and a pixel format no encoder can read, are
+ * refused without leaving a file behind; an existing file of that name is
+ * not left half overwritten either. */
+static int
+encoder_refusals(void)
+{
+    int failed = 0;
+    const char *path = "encode_refused.out";
+    static const struct {
+        const char *codec;
+        int w, h;
+    } big[] = {
+        {"JPG", 70000, 1},          /* SOF holds 16 bit dimensions */
+        {"JPG", 1, 70000},
+        {"GIF", 65535, 65535},      /* fits the header, not the LZW buffer */
+        {"BMP", 40000, 40000},      /* over 4 GB */
+        {"TGA", 70000, 1},
+        {"ICO", 257, 1},
+        {"PSD", 30001, 1},
+    };
+    remove(path);
+    for (size_t i = 0; i < sizeof(big) / sizeof(big[0]); i++) {
+        uint8_t *px = big[i].w * (size_t)big[i].h <= 70000 ?
+            calloc((size_t)big[i].w * big[i].h, 4) : NULL;
+        encode_bgra(big[i].codec, px, big[i].w, big[i].h,
+                    CS_PIXELFORMAT_BGRA_BYTES, path);
+        free(px);
+        if (file_exists(path)) {
+            printf("%s %dx%d: wrote a file instead of refusing\n",
+                   big[i].codec, big[i].w, big[i].h);
+            failed++;
+            remove(path);
+        } else {
+            printf("%s %dx%d: refused\n", big[i].codec, big[i].w, big[i].h);
+        }
+    }
+    static const char *codecs[] = {"BMP", "PNG", "PNM", "TGA", "TIFF", "ICO",
+                                   "PSD", "GIF", "JPG"};
+    uint8_t px[4 * 4] = {0};
+    for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            fputs("old", f);
+            fclose(f);
+        }
+        encode_bgra(codecs[i], px, 2, 2, 0x7FFFFFFF, path);
+        f = fopen(path, "rb");
+        char old[4] = {0};
+        int kept = f && fread(old, 1, 3, f) == 3 && !strcmp(old, "old");
+        int gone = !f;
+        if (f) {
+            fclose(f);
+        }
+        /* refused before opening, or opened and removed: either is fine,
+         * a truncated or partial file is not */
+        if (!kept && !gone) {
+            printf("%s, unknown pixel format: left a partial file\n", codecs[i]);
+            failed++;
+        } else {
+            printf("%s, unknown pixel format: refused\n", codecs[i]);
+        }
+        remove(path);
+    }
+    return failed;
+}
+
+/* BMP declares 72 dpi (2835 pixels per metre) */
+static int
+bmp_resolution(void)
+{
+    const char *path = "encode_bmp_dpi.bmp";
+    uint8_t px[4 * 4] = {0}, hdr[54];
+    encode_bgra("BMP", px, 2, 2, CS_PIXELFORMAT_BGRA_BYTES, path);
+    FILE *f = fopen(path, "rb");
+    int ok = f && fread(hdr, sizeof(hdr), 1, f) == 1 &&
+             le32(hdr + 38) == 2835 && le32(hdr + 42) == 2835;
+    if (f) {
+        fclose(f);
+    }
+    remove(path);
+    printf("BMP resolution: %s\n", ok ? "ok, 2835 px/m" : "wrong");
+    return !ok;
+}
+
+/* Every TIFF strip of odd length is followed by a zero pad byte, not by
+ * whatever the output buffer held there. */
+static int
+tiff_strip_padding(void)
+{
+    const char *path = "encode_tiff_pad.tif";
+    int w = 301, h = 397, failed = 0, odd = 0;
+    uint8_t *px = malloc((size_t)w * h * 4);
+    uint32_t seed = 12345;
+    for (size_t i = 0; px && i < (size_t)w * h * 4; i++) {
+        seed = seed * 1103515245 + 12345;
+        px[i] = (i & 3) == 3 ? 0xFF : (uint8_t)((seed >> 16) & 0x0F);
+    }
+    encode_bgra("TIFF", px, w, h, CS_PIXELFORMAT_BGRA_BYTES, path);
+    free(px);
+    FILE *f = fopen(path, "rb");
+    uint8_t *b = NULL;
+    long len = 0;
+    if (f && fseek(f, 0, SEEK_END) == 0 && (len = ftell(f)) > 8 &&
+        fseek(f, 0, SEEK_SET) == 0 && (b = malloc((size_t)len)) &&
+        fread(b, (size_t)len, 1, f) == 1) {
+        uint32_t ifd = le32(b + 4), n = b[ifd] | b[ifd + 1] << 8;
+        uint32_t offs = 0, cnts = 0, nstrips = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint8_t *e = b + ifd + 2 + 12 * i;
+            int tag = e[0] | e[1] << 8;
+            if (tag == 273 || tag == 279) {
+                nstrips = le32(e + 4);
+                uint32_t at = nstrips > 1 ? le32(e + 8) : (uint32_t)(e + 8 - b);
+                if (tag == 273) {
+                    offs = at;
+                } else {
+                    cnts = at;
+                }
+            }
+        }
+        for (uint32_t s = 0; offs && cnts && s < nstrips; s++) {
+            uint32_t o = le32(b + offs + 4 * s), c = le32(b + cnts + 4 * s);
+            if (c & 1) {
+                odd++;
+                if (o + c >= (uint32_t)len || b[o + c] != 0) {
+                    failed++;
+                }
+            }
+        }
+    } else {
+        failed++;
+    }
+    if (f) {
+        fclose(f);
+    }
+    free(b);
+    remove(path);
+    printf("TIFF strip padding: %s (%d odd strips)\n", failed ? "wrong" : "ok",
+           odd);
+    return failed;
+}
+
+/* Noise does not compress: PNG falls back to stored blocks, which must
+ * fit the output buffer sized for exactly that worst case. */
+static int
+png_incompressible(void)
+{
+    const char *path = "encode_png_noise.png";
+    int w = 300, h = 257, failed = 0;
+    size_t n = (size_t)w * h * 4;
+    uint8_t *px = malloc(n);
+    uint32_t seed = 99;
+    for (size_t i = 0; px && i < n; i++) {
+        seed = seed * 1103515245 + 12345;
+        px[i] = (uint8_t)(seed >> 16);
+    }
+    encode_bgra("PNG", px, w, h, CS_PIXELFORMAT_BGRA_BYTES, path);
+    uint8_t *got = decode_bgra(path, w, h);
+    failed = !px || !got || memcmp(px, got, n) != 0;
+    printf("PNG noise %dx%d: %s\n", w, h, failed ? "did not round trip" : "ok");
+    free(px);
+    free(got);
+    remove(path);
+    return failed;
+}
+
+/* More than 2^32 / 255 pixels in one 5:5:5 cell: the median cut sums of
+ * a near white picture used to wrap and turn it almost black. */
+static int
+gif_large_cell(void)
+{
+    const char *path = "encode_gif_white.gif";
+    int w = 4200, h = 4100, failed = 0;
+    size_t npx = (size_t)w * h;
+    uint8_t *px = malloc(npx * 4);
+    for (int y = 0; px && y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            uint8_t *d = px + ((size_t)y * w + x) * 4;
+            /* 512 colours, all of them 248..255: one cell */
+            d[0] = (uint8_t)(248 + ((x / 8 + y / 8) & 7));
+            d[1] = (uint8_t)(248 + (y & 7));
+            d[2] = (uint8_t)(248 + (x & 7));
+            d[3] = 0xFF;
+        }
+    }
+    encode_bgra("GIF", px, w, h, CS_PIXELFORMAT_BGRA_BYTES, path);
+    free(px);
+    uint8_t *got = decode_bgra(path, w, h);
+    int lowest = 255;
+    for (size_t i = 0; got && i < npx * 4; i++) {
+        if ((i & 3) != 3 && got[i] < lowest) {
+            lowest = got[i];
+        }
+    }
+    failed = !got || lowest < 240;
+    printf("GIF %dx%d near white: %s, darkest sample %d\n", w, h,
+           failed ? "wrong" : "ok", lowest);
+    free(got);
+    remove(path);
+    return failed;
+}
+
 /* TIFF LZW straight through lzw_encode_tiff and back: empty, one byte,
  * and 300 KB mixing runs with noise, which passes 4094 codes many times */
 static int
@@ -267,6 +517,11 @@ main(void)
      * mean 12.24; ffmpeg's palettegen + paletteuse (Floyd-Steinberg) max 96,
      * mean 13.00 on the same picture. */
     failed += round_trip("GIF", CS_PIXELFORMAT_BGR24, "bgr24", 70, 13.0) != 0;
+    failed += encoder_refusals();
+    failed += bmp_resolution();
+    failed += tiff_strip_padding();
+    failed += png_incompressible();
+    failed += gif_large_cell();
     file_ops_deinit();
     return failed ? 1 : 0;
 }

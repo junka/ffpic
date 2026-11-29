@@ -307,10 +307,9 @@ ICO_encode(struct pic *p, const char *fname)
     } else {
         ok = 0;
     }
-    if (!ok) {
+    if (!file_encode_finish(f, fname, ok)) {
         VERR(ico, "cannot encode %s", fname);
     }
-    fclose(f);
 }
 
 static struct file_ops ico_ops = {

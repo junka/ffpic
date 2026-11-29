@@ -537,15 +537,21 @@ BMP_info(FILE* f, struct pic* p)
     fprintf(f, "\n");
 }
 
+/* A 54 byte header (BITMAPFILEHEADER + BITMAPINFOHEADER) for a bottom-up
+ * 32bpp BI_RGB bitmap, followed by room for the pixels.  The caller has
+ * checked that the file size fits in 32 bits. */
 static uint8_t *alloc_bmp_with_head(uint32_t w, uint32_t h)
 {
     struct bmp_file_header *bmp_p;
-    long file_length = (w * h * (32 >> 3));
-    uint8_t *d_ptr = (uint8_t *)malloc(file_length + 54);
+    size_t image_size = (size_t)w * h * 4;
+    uint8_t *d_ptr = (uint8_t *)malloc(image_size + 54);
+    if (!d_ptr) {
+        return NULL;
+    }
 
     bmp_p = (struct bmp_file_header *)d_ptr;
     bmp_p->file_type = 0x4D42;
-    bmp_p->file_size = 54 + w * h * 4;
+    bmp_p->file_size = (uint32_t)(54 + image_size);
     bmp_p->reserved1 = 0x0;
     bmp_p->reserved2 = 0x0;
     bmp_p->offset_data = 0x36;
@@ -559,9 +565,10 @@ static uint8_t *alloc_bmp_with_head(uint32_t w, uint32_t h)
     info_p->planes = 1;
     info_p->bit_count = 32;
     info_p->compression = 0;
-    info_p->size_image = w * h * 4;
-    info_p->x_pixels_per_meter = 0x60;
-    info_p->y_pixels_per_meter = 0x60;
+    info_p->size_image = (uint32_t)image_size;
+    // 2835 pixels per metre is 72 dpi
+    info_p->x_pixels_per_meter = 2835;
+    info_p->y_pixels_per_meter = 2835;
     // a 32bpp bi_rgb bitmap carries no colour table
     info_p->colors_used = 0;
     info_p->colors_important = 0;
@@ -572,6 +579,11 @@ static uint8_t *alloc_bmp_with_head(uint32_t w, uint32_t h)
 void
 BMP_encode(struct pic *p, const char * fname)
 {
+    if (p->width <= 0 || p->height <= 0 ||
+        (uint64_t)p->width * p->height * 4 > UINT32_MAX - 54) {
+        VERR(bmp, "%dx%d does not fit a BMP", p->width, p->height);
+        return;
+    }
     // the header written below is always 32bpp, whatever the decoder held
     uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
                                  p->format);
@@ -579,23 +591,26 @@ BMP_encode(struct pic *p, const char * fname)
         VERR(bmp, "cannot encode pixel format 0x%x", (unsigned)p->format);
         return;
     }
-    FILE *fd = fopen(fname, "wb");
-    if (!fd) {
+    size_t pitch = (size_t)p->width * 4;
+    uint8_t *data = alloc_bmp_with_head(p->width, p->height);
+    if (!data) {
+        VERR(bmp, "out of memory for %dx%d", p->width, p->height);
         free(bgra);
         return;
     }
-    int pitch = p->width * 4;
-    uint8_t *data = alloc_bmp_with_head(p->width, p->height);
-    long file_length = 54L + (long)pitch * p->height;
+    size_t file_length = 54 + pitch * p->height;
     uint8_t *out = data + 54;
 
     for (int i = 0; i < p->height; i++) {
         // a positive height means the rows are stored bottom up
         memcpy(out + (size_t)(p->height - 1 - i) * pitch,
-               bgra + (size_t)i * pitch, (size_t)pitch);
+               bgra + (size_t)i * pitch, pitch);
     }
-    fwrite(data, file_length, 1, fd);
-    fclose(fd);
+    FILE *fd = fopen(fname, "wb");
+    int ok = fd && fwrite(data, file_length, 1, fd) == 1;
+    if (!file_encode_finish(fd, fname, ok)) {
+        VERR(bmp, "cannot write %s", fname);
+    }
     free(data);
     free(bgra);
 }

@@ -396,6 +396,7 @@ PSD_encode(struct pic *p, const char *fname)
     uint8_t *counts = malloc(nrows * 2);
     FILE *f = NULL;
     if (!planes || !packed || !counts) {
+        VERR(psd, "out of memory for %zux%zu", w, h);
         goto out;
     }
     /* R, G, B(, A) planes from B,G,R,A pixels */
@@ -459,6 +460,7 @@ PSD_encode(struct pic *p, const char *fname)
         memcpy(rec + 67, "Layer 0", 7);
         info_len += info_len & 1;       /* padded to an even length */
         if (info_len > UINT32_MAX - 8) {
+            VERR(psd, "%zux%zu is too large for a layer", w, h);
             goto out;
         }
     }
@@ -513,13 +515,10 @@ PSD_encode(struct pic *p, const char *fname)
     } else if (ok) {
         ok = fwrite(planes, npx * nchan, 1, f) == 1;
     }
-    if (!ok) {
+    if (!file_encode_finish(f, fname, ok)) {
         VERR(psd, "short write to %s", fname);
     }
 out:
-    if (f) {
-        fclose(f);
-    }
     free(planes);
     free(packed);
     free(counts);

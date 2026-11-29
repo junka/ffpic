@@ -646,7 +646,7 @@ TIFF_encode(struct pic *p, const char *fname)
                 d[i] = (uint8_t)(d[i] - d[i - spp]);
             }
         }
-        if (out.n > UINT32_MAX - zcap || tw_reserve(&out, zcap) != 0) {
+        if (out.n > UINT32_MAX - zcap - 1 || tw_reserve(&out, zcap + 1) != 0) {
             ok = 0;
             break;
         }
@@ -659,7 +659,9 @@ TIFF_encode(struct pic *p, const char *fname)
         offs[s] = (uint32_t)out.n;
         cnts[s] = (uint32_t)z;
         out.n += (size_t)z;
-        out.n += out.n & 1;    /* keep the next value word aligned */
+        if (out.n & 1) {
+            out.p[out.n++] = 0;    /* keep the next value word aligned */
+        }
     }
 
     /* the out-of-line values: BitsPerSample, the resolutions and, for more
@@ -720,13 +722,9 @@ TIFF_encode(struct pic *p, const char *fname)
     }
 
     FILE *f = ok ? fopen(fname, "wb") : NULL;
-    if (!f) {
+    ok = f && fwrite(out.p, out.n, 1, f) == 1;
+    if (!file_encode_finish(f, fname, ok)) {
         VERR(tiff, "cannot write %s", fname);
-    } else {
-        if (fwrite(out.p, out.n, 1, f) != 1) {
-            VERR(tiff, "short write to %s", fname);
-        }
-        fclose(f);
     }
     free(out.p);
     free(raw);

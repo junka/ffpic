@@ -526,11 +526,13 @@ PNM_encode(struct pic *p, const char *fname)
             }
         }
         if (fwrite(row, row_len, 1, f) != 1) {
-            VERR(pnm, "short write to %s", fname);
             break;
         }
     }
-    fclose(f);
+    int ok = !ferror(f);
+    if (!file_encode_finish(f, fname, ok)) {
+        VERR(pnm, "short write to %s", fname);
+    }
     free(row);
     free(bgra);
 }

@@ -110,6 +110,18 @@ file_find_codec(const char *name)
     return NULL;
 }
 
+int
+file_encode_finish(FILE *f, const char *fname, int ok)
+{
+    if (f && fclose(f) != 0) {
+        ok = 0;
+    }
+    if (!ok && f) {
+        remove(fname);
+    }
+    return ok;
+}
+
 void
 file_ops_init(void)
 {

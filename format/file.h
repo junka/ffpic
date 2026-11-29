@@ -70,6 +70,11 @@ void file_free(struct file_ops* ops, struct pic *p);
 void file_info(struct file_ops *ops, struct pic *p);
 struct file_ops *file_find_codec(const char *name);
 
+/* Finish an encoder's output: close f (when not NULL) and, if the write
+ * failed (ok == 0) or the close did, delete the partial file.  Returns
+ * whether fname is now a complete file. */
+int file_encode_finish(FILE *f, const char *fname, int ok);
+
 //
 struct pic *file_dequeue_pic(void);
 bool file_enqueue_pic(struct pic *p);

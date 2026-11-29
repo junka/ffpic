@@ -24,6 +24,13 @@ int lzw_decode_tiff(int legacy, int codesize, const uint8_t *compressed,
  * 16 is always enough. */
 int lzw_encode_tiff(const uint8_t *in, int in_len, uint8_t *out, int out_cap);
 
+/* Encode indices (each below 1 << codesize, codesize 2..8) as a GIF LZW
+ * stream: LSB first, codesize + 1 up to 12 bit codes, a clear code first,
+ * EOI last, no sub-block framing.  Returns the bytes written, or -1 for
+ * bad input or a too small out; in_len * 3 / 2 + 16 is always enough. */
+int lzw_encode_gif(int codesize, const uint8_t *in, int in_len, uint8_t *out,
+                   int out_cap);
+
 #ifdef __cplusplus
 }
 #endif

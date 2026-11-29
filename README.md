@@ -32,7 +32,7 @@ JPEG as they do not require DCT or entropy coding.
 
 | Name  |          Status          | Notes |
 |:-----:|:------------------------:|:------|
-|  GIF  |            Full           | Graphics Interchange Format: static and animated; frames are composed on the logical screen honouring the 89a disposal methods, transparent-colour index and interlace flag, and carry their delay time as the frame duration |
+|  GIF  |            Full           | Graphics Interchange Format: static and animated; frames are composed on the logical screen honouring the 89a disposal methods, transparent-colour index and interlace flag, and carry their delay time as the frame duration.  As in ffmpeg, the canvas (and a frame disposed to the background) is transparent when that frame has a transparent index, the background colour otherwise |
 |  PNG  |            Full           | Portable Network Graphics: every colour type and bit depth (1–16), palette and `tRNS` transparency, Adam7 interlace; decoded to B,G,R,A |
 |  BMP  |            Full           | Microsoft BMP: 1/4/8 bit palette, 16/24/32 bit, RLE4/RLE8, bitfields, OS/2 headers |
 |  PBM  |            Full           | Portable BitMap (black/white) |
@@ -59,7 +59,7 @@ below).
 
 #### Encoding Capability
 
-Eight encoders ship:
+Nine encoders ship:
 
 - **BMP** (`BMP_encode`) — always writes a 32-bit uncompressed DIB (BI_RGB, bottom-up) with a 54-byte BITMAPINFOHEADER.
 - **JPEG** (`JPG_encode`) — baseline sequential (SOF0), 8-bit, three components (YCbCr 4:2:0),
@@ -85,8 +85,12 @@ Eight encoders ship:
   transparency as channel −1; the layer count is written as −1, which per the spec marks the
   composite's first alpha channel as the merged transparency.  ffmpeg decodes these exactly;
   macOS ImageIO applies the alpha to the colours twice when it reads any PSD composite.
+- **GIF** (`GIF_encode`) — a single image GIF89a.  Up to 256 colours (255 with transparency) are
+  kept exactly; more are reduced by median cut over a 5:5:5 histogram and Floyd–Steinberg
+  dithered.  Pixels with alpha below 128 become the transparent index, declared in a Graphic
+  Control Extension.  LZW is `lzw_encode_gif` in `coding/lzw.c`.
 
-All eight take whatever layout the decoder produced (`cs_to_bgra32` in `utils/colorspace.c`
+All nine take whatever layout the decoder produced (`cs_to_bgra32` in `utils/colorspace.c`
 converts it), and `test_encode` round trips each through our own decoders.  Invoke them
 through the `transcode` helper:
 
@@ -99,9 +103,10 @@ through the `transcode` helper:
 ./transcode --codec tiff  some_input.png     # -> some_input.png_transcode.TIFF
 ./transcode --codec ico   icon_256.png       # -> icon_256.png_transcode.ICO
 ./transcode --codec psd   some_input.png     # -> some_input.png_transcode.PSD
+./transcode --codec gif   some_input.png     # -> some_input.png_transcode.GIF
 ```
 
-There is no encoder for HEIF, AVIF, WEBP, GIF, EXR, JP2, or SVG — those are
+There is no encoder for HEIF, AVIF, WEBP, EXR, JP2, or SVG — those are
 decode-only in this tree.
 
 #### Quick Start / Build
@@ -137,7 +142,7 @@ After build, the main binaries land in the build directory:
 | `picinfo` | Probes the format, prints all container/header metadata, optionally skips pixel decode | `./picinfo [--skip_decode \| -s] path/to/file` |
 | `sdlshow` | Decodes one image and displays it in a SDL3 window — small images (<180×60) are centred inside a 480×360 canvas, larger images use their native dimensions; animations run to exhaustion | `./sdlshow path/to/file` |
 | `transbmp` | Decodes one image and writes it to a 32-bit BMP (same directory, same name) | `./transbmp path/to/file` |
-| `transcode` | Decodes one image and re-encodes it through a named encoder (see Encoding Capability above) | `./transcode --codec <bmp\|jpg\|png\|ppm\|tga\|tiff\|ico\|psd> path/to/file` |
+| `transcode` | Decodes one image and re-encodes it through a named encoder (see Encoding Capability above) | `./transcode --codec <bmp\|jpg\|png\|ppm\|tga\|tiff\|ico\|psd\|gif> path/to/file` |
 
 Run the unit test suite with ctest (only after `-DBUILD_TESTING=ON`; the registered suite is
 19 tests, including `test_tile_map` — a math-only unit test for HEVC CT-address remapping that

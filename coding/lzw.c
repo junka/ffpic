@@ -431,3 +431,106 @@ lzw_encode_tiff(const uint8_t *in, int in_len, uint8_t *out, int out_cap)
     free(vals);
     return rc ? -1 : b.pos;
 }
+
+/* GIF codes are packed LSB first */
+static int
+lzw_put_lsb(struct lzw_bits *b, int code, int nbits)
+{
+    b->acc |= (uint32_t)code << b->nacc;
+    b->nacc += nbits;
+    while (b->nacc >= 8) {
+        if (b->pos >= b->cap) {
+            return -1;
+        }
+        b->out[b->pos++] = (uint8_t)b->acc;
+        b->acc >>= 8;
+        b->nacc -= 8;
+    }
+    return 0;
+}
+
+int
+lzw_encode_gif(int codesize, const uint8_t *in, int in_len, uint8_t *out,
+               int out_cap)
+{
+    if (!in || !out || in_len < 0 || out_cap <= 0 ||
+        codesize < LZW_GIF_MIN_CODE_SIZE || codesize > LZW_GIF_MAX_CODE_SIZE) {
+        return -1;
+    }
+    const int clear = 1 << codesize, eoi = clear + 1, first = clear + 2;
+    int32_t *keys = malloc(sizeof(int32_t) * LZW_HASH_SIZE);
+    int16_t *vals = malloc(sizeof(int16_t) * LZW_HASH_SIZE);
+    if (!keys || !vals) {
+        free(keys);
+        free(vals);
+        return -1;
+    }
+    for (int i = 0; i < LZW_HASH_SIZE; i++) {
+        keys[i] = -1;
+    }
+    struct lzw_bits b = {out, out_cap, 0, 0, 0};
+    int nbits = codesize + 1, next = first, rc = 0;
+    /* The decoder's table, mirrored: it adds no entry for the first code
+     * after a clear, one for every later code, and widens its codes right
+     * after an addition fills 1 << nbits.  next is the encoder's own table,
+     * one entry ahead; at 4095 it is full and a clear starts over. */
+    int dnext = first, fresh = 1;
+#define GIF_PUT(code) do {                                   \
+        rc |= lzw_put_lsb(&b, (code), nbits);                \
+        if (!fresh && dnext < 4096 && ++dnext == (1 << nbits) && nbits < 12) { \
+            nbits++;                                         \
+        }                                                    \
+        fresh = 0;                                           \
+    } while (0)
+
+    rc |= lzw_put_lsb(&b, clear, nbits);
+    if (in_len > 0) {
+        int w = in[0];
+        if (w >= clear) {
+            rc = -1;    /* an index beyond the code size */
+        }
+        for (int i = 1; i < in_len && rc == 0; i++) {
+            if (in[i] >= clear) {
+                rc = -1;
+                break;
+            }
+            int32_t key = (w << 8) | in[i];
+            unsigned h = ((unsigned)key * 2654435761u) >> 19;
+            while (keys[h] != -1 && keys[h] != key) {
+                h = (h + 1) & (LZW_HASH_SIZE - 1);
+            }
+            if (keys[h] == key) {
+                w = vals[h];
+                continue;
+            }
+            GIF_PUT(w);
+            if (next >= 4095) {
+                rc |= lzw_put_lsb(&b, clear, nbits);
+                for (int k = 0; k < LZW_HASH_SIZE; k++) {
+                    keys[k] = -1;
+                }
+                next = first;
+                nbits = codesize + 1;
+                dnext = first;
+                fresh = 1;
+            } else {
+                keys[h] = key;
+                vals[h] = (int16_t)next++;
+            }
+            w = in[i];
+        }
+        if (rc == 0) {
+            GIF_PUT(w);
+        }
+    }
+    if (rc == 0) {
+        rc |= lzw_put_lsb(&b, eoi, nbits);
+    }
+#undef GIF_PUT
+    if (rc == 0 && b.nacc > 0) {
+        rc |= lzw_put_lsb(&b, 0, 8 - b.nacc);
+    }
+    free(keys);
+    free(vals);
+    return rc ? -1 : b.pos;
+}

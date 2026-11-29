@@ -1,10 +1,10 @@
-/* Encoder round trips: BMP, PNG, JPEG, PNM/PAM, TGA, TIFF, ICO and PSD.
+/* Encoder round trips: BMP, PNG, JPEG, PNM/PAM, TGA, TIFF, ICO, PSD and GIF.
  *
  * A smooth test picture is handed to each encoder in several of the layouts
  * decoders produce (B,G,R,A bytes with a padded pitch, packed BGR24, 16 bit
  * BGRA64), written to disk, decoded again with our own decoder and compared
- * through cs_to_bgra32.  all but JPEG are lossless and must come back exact;
- * JPEG must stay close.  The size is odd on purpose: 4:2:0 JPEG MCUs are
+ * through cs_to_bgra32.  The lossless ones must come back exact; JPEG, and
+ * GIF beyond 256 colours, must stay close.  GIF alpha is one bit.  The size is odd on purpose: 4:2:0 JPEG MCUs are
  * 16x16 and BMP rows are padded, so edges and padding are both exercised. */
 
 #include <stdint.h>
@@ -111,13 +111,18 @@ round_trip(const char *codec, uint32_t format, const char *fmt_name,
     } else {
         int worst = 0;
         long sum = 0;
+        int binary = !strcmp(codec, "GIF");    /* transparent or opaque */
         for (int y = 0; y < H; y++) {
             for (int x = 0; x < W; x++) {
                 uint8_t want[4];
                 test_rgb(x, y, &want[2], &want[1], &want[0]);
                 const uint8_t *got = bgra + ((size_t)y * W + x) * 4;
                 want[3] = test_alpha(x, y);
-                for (int c = 0; c < (alpha ? 4 : 3); c++) {
+                if (binary) {
+                    want[3] = want[3] >= 128 ? 255 : 0;
+                }
+                /* a transparent GIF pixel has no colour to compare */
+                for (int c = (binary && !want[3]) ? 3 : 0; c < (alpha ? 4 : 3); c++) {
                     int d = abs(got[c] - want[c]);
                     sum += d;
                     worst = d > worst ? d : worst;
@@ -168,6 +173,25 @@ lzw_round_trip(void)
             printf("lzw %d bytes: ok, %d compressed\n", n, zl);
         }
     }
+    /* GIF LZW at every code size, indices masked to fit it */
+    for (int cs = 2; in && z && back && cs <= 8; cs++) {
+        int n = cs == 8 ? N : 70000;
+        uint8_t *m = malloc((size_t)n);
+        for (int i = 0; m && i < n; i++) {
+            m[i] = in[i] & ((1 << cs) - 1);
+        }
+        int zl = m ? lzw_encode_gif(cs, m, n, z, N * 3 / 2 + 16) : -1;
+        int got = zl < 0 ? -1 : lzw_decode_gif(1, cs, z, zl, back, N);
+        if (got != n || memcmp(m, back, (size_t)n)) {
+            printf("gif lzw code size %d, %d bytes: encoded %d, decoded %d\n",
+                   cs, n, zl, got);
+            failed++;
+        } else {
+            printf("gif lzw code size %d, %d bytes: ok, %d compressed\n", cs,
+                   n, zl);
+        }
+        free(m);
+    }
     free(in);
     free(z);
     free(back);
@@ -196,6 +220,8 @@ main(void)
         failed += round_trip("TIFF", layouts[i].format, layouts[i].name, 0, 0) != 0;
         failed += round_trip("ICO", layouts[i].format, layouts[i].name, 0, 0) != 0;
         failed += round_trip("PSD", layouts[i].format, layouts[i].name, 0, 0) != 0;
+        /* 777 colours: median cut to 256 and dithering */
+        failed += round_trip("GIF", layouts[i].format, layouts[i].name, 24, 3.0) != 0;
         /* The encoder uses the Annex K tables (quality 50).  Measured on
          * this picture: Pillow's quality 50 encode decoded by Pillow is off
          * by max 15 / mean 2.81, ours by 13 / 2.87; decoding either with
@@ -214,12 +240,19 @@ main(void)
         failed += round_trip("ICO", layouts[i].format, layouts[i].name, 0, 0) != 0;
         failed += round_trip("PSD", layouts[i].format, layouts[i].name, 0, 0) != 0;
     }
+    /* a blocky translucent picture is 30 colours plus the transparent slot */
+    blocky = 1;
+    failed += round_trip("GIF", CS_PIXELFORMAT_BGRA_BYTES, "bgra", 0, 0) != 0;
+    failed += round_trip("GIF", CS_PIXELFORMAT_BGRA64, "bgra64", 0, 0) != 0;
+    blocky = 0;
     alpha = 0;
     /* TGA picks RLE for the blocky picture; the large one is 45 TIFF strips */
     blocky = 1;
     failed += round_trip("TGA", CS_PIXELFORMAT_BGRA_BYTES, "bgra", 0, 0) != 0;
     failed += round_trip("TIFF", CS_PIXELFORMAT_BGRA_BYTES, "bgra", 0, 0) != 0;
     failed += round_trip("PSD", CS_PIXELFORMAT_BGRA_BYTES, "bgra", 0, 0) != 0;
+    failed += round_trip("GIF", CS_PIXELFORMAT_BGRA_BYTES, "bgra", 0, 0) != 0;
+    failed += round_trip("GIF", CS_PIXELFORMAT_BGR24, "bgr24", 0, 0) != 0;
     W = 256;    /* the largest icon, stored as 0 in the directory */
     H = 256;
     failed += round_trip("ICO", CS_PIXELFORMAT_BGRA_BYTES, "bgra", 0, 0) != 0;
@@ -229,6 +262,11 @@ main(void)
     blocky = 0;
     failed += round_trip("TGA", CS_PIXELFORMAT_BGR24, "bgr24", 0, 0) != 0;
     failed += round_trip("TIFF", CS_PIXELFORMAT_BGR24, "bgr24", 0, 0) != 0;
+    /* enough pixels for LZW clear codes, and colours wrapping past 255 into
+     * all 65536 combinations of the test picture.  Measured: ours max 62,
+     * mean 12.24; ffmpeg's palettegen + paletteuse (Floyd-Steinberg) max 96,
+     * mean 13.00 on the same picture. */
+    failed += round_trip("GIF", CS_PIXELFORMAT_BGR24, "bgr24", 70, 13.0) != 0;
     file_ops_deinit();
     return failed ? 1 : 0;
 }

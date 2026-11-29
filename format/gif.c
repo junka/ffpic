@@ -421,21 +421,40 @@ gif_copy_canvas(uint8_t *dst, int dst_pitch,
                (size_t)w * 4);
 }
 
+/* What an empty canvas, or a frame disposed to the background, is filled
+ * with.  As ffmpeg does: transparent (white with zero alpha) when the frame
+ * in question has a transparent index or there is no global palette,
+ * otherwise the opaque background colour.  Browsers ignore the background
+ * colour altogether; ffmpeg is what the reference frames come from. */
 static void
-gif_fill_background(uint8_t *canvas, int pitch, const GIF *g)
+gif_background_pixel(const GIF *g, const Graphic *gr, uint8_t px[4])
+{
+    bool transp = gr && gr->has_control && gr->control &&
+                  gr->control->transparent_color_flag;
+    if (transp || !g->ls_dsc.global_color_table_flag || !g->global_ct) {
+        px[0] = px[1] = px[2] = 0xFF;
+        px[3] = 0;
+        return;
+    }
+    Color bg = g->global_ct[g->ls_dsc.background_color_index];
+    px[0] = bg.b;
+    px[1] = bg.g;
+    px[2] = bg.r;
+    px[3] = 0xFF;
+}
+
+/* the canvas before the first frame, which decides how it is filled */
+static void
+gif_fill_background(uint8_t *canvas, int pitch, const GIF *g,
+                    const Graphic *first)
 {
     int w = g->ls_dsc.screen_witdh, h = g->ls_dsc.screen_height;
-    Color bg = {0, 0, 0};
-    bg.r = 0xFF; bg.g = bg.b = 0;
-    if (g->ls_dsc.global_color_table_flag && g->global_ct) {
-        int idx = g->ls_dsc.background_color_index;
-        if (idx < GIF_MAX_COLOR_TABLE) bg = g->global_ct[idx];
-    }
+    uint8_t px[4];
+    gif_background_pixel(g, first, px);
     for (int y = 0; y < h; y++) {
         uint8_t *row = canvas + (size_t)y * pitch;
         for (int x = 0; x < w; x++) {
-            row[x*4+0] = bg.b; row[x*4+1] = bg.g;
-            row[x*4+2] = bg.r; row[x*4+3] = 0xFF;
+            memcpy(row + x * 4, px, 4);
         }
     }
 }
@@ -499,12 +518,8 @@ gif_dispose_clear_prev(uint8_t *canvas, int pitch,
     int L = img->image_dsc.left, T = img->image_dsc.top;
     int W = img->image_dsc.width, H = img->image_dsc.height;
     int cw = g->ls_dsc.screen_witdh, ch = g->ls_dsc.screen_height;
-    Color bg = {0, 0, 0};
-    bg.r = 0xFF;
-    if (g->ls_dsc.global_color_table_flag && g->global_ct) {
-        int idx = g->ls_dsc.background_color_index;
-        if (idx < GIF_MAX_COLOR_TABLE) bg = g->global_ct[idx];
-    }
+    uint8_t px[4];
+    gif_background_pixel(g, prev, px);
     for (int y = 0; y < H; y++) {
         int cy = T + y;
         if (cy < 0 || cy >= ch) continue;
@@ -512,8 +527,7 @@ gif_dispose_clear_prev(uint8_t *canvas, int pitch,
         for (int x = 0; x < W; x++) {
             int cx = L + x;
             if (cx < 0 || cx >= cw) continue;
-            row[cx*4+0] = bg.b; row[cx*4+1] = bg.g;
-            row[cx*4+2] = bg.r; row[cx*4+3] = 0xFF;
+            memcpy(row + cx * 4, px, 4);
         }
     }
 }
@@ -526,7 +540,9 @@ pic_new_fullcanvas(int w, int h)
     p->width = w; p->height = h; p->depth = 32;
     p->pitch = ((w * 32 + 31) >> 5) << 2;   /* 32-byte aligned */
     p->pixels = calloc((size_t)p->pitch * h, 1);
-    p->format = CS_PIXELFORMAT_BGRA8888;
+    /* the canvas holds B,G,R,A bytes; BGRA8888 names a packed word from
+     * its high bits down, which is those bytes reversed on little endian */
+    p->format = CS_PIXELFORMAT_BGRA_BYTES;
     p->left = 0; p->top = 0;
     return p;
 }
@@ -569,7 +585,7 @@ GIF_load(const char *filename, int skip_flag UNUSED)
             GIF_free(holder);
             return NULL;
         }
-        gif_fill_background(canvas, pitch, g);
+        gif_fill_background(canvas, pitch, g, gr);
         gif_compose_frame(canvas, pitch, gr, g);
 
         struct pic *p = pic_new_fullcanvas(cw, ch);
@@ -599,7 +615,15 @@ GIF_load(const char *filename, int skip_flag UNUSED)
      * 下一帧若 prev_dispose==3 就恢复到这里。只需要一张：
      * 单帧路径（dispose=0/1/2） prev_before 始终被覆盖但未被使用；
      * dispose=3 只看这一张，因为它要恢复的是上一帧 compose 之前。 */
-    gif_fill_background(canvas, pitch, g);
+    {
+        const Graphic *first = NULL;
+        for (int i = 0; i < g->graphic_count && !first; i++) {
+            if (graphic_is_image(&g->graphics[i])) {
+                first = &g->graphics[i];
+            }
+        }
+        gif_fill_background(canvas, pitch, g, first);
+    }
     gif_copy_canvas(prev_before, pitch, canvas, pitch, g);
 
     int prev_dispose = 1;   /* previous frame's disposal, default: do nothing */
@@ -845,12 +869,360 @@ void GIF_free(struct pic *p) {
     p->pixels = NULL;
     pic_free(p);
 }
+/* ------------------------------------------------------------ encoder */
+
+/* a pixel with less alpha than this becomes the transparent index; GIF
+ * transparency is all or nothing */
+#define GIF_ALPHA_CUT 128
+
+/* Exact palette: the distinct colours of the opaque pixels, if there are
+ * at most max of them.  Returns the count, or -1 when there are more. */
+static int
+gif_exact_palette(const uint8_t *bgra, size_t npx, int max, uint32_t *pal)
+{
+    enum { SLOTS = 1024 };    /* open addressing, under a quarter full */
+    uint32_t keys[SLOTS];
+    memset(keys, 0xFF, sizeof(keys));
+    int n = 0;
+    for (size_t i = 0; i < npx; i++) {
+        const uint8_t *s = bgra + 4 * i;
+        if (s[3] < GIF_ALPHA_CUT) {
+            continue;
+        }
+        uint32_t c = (uint32_t)s[2] << 16 | (uint32_t)s[1] << 8 | s[0];
+        unsigned h = (c * 2654435761u) >> 22;
+        while (keys[h] != 0xFFFFFFFFu && keys[h] != c) {
+            h = (h + 1) & (SLOTS - 1);
+        }
+        if (keys[h] == c) {
+            continue;
+        }
+        if (n == max) {
+            return -1;
+        }
+        keys[h] = c;
+        pal[n++] = c;
+    }
+    return n;
+}
+
+/* Median cut over a 5:5:5 histogram: start from one box holding every
+ * cell, repeatedly split the box with the most pixels (that can still be
+ * split) at the pixel median of its longest axis, then give each box the
+ * pixel weighted mean colour of its cells. */
+struct gif_cell {
+    uint32_t count;
+    uint32_t sum[3];    /* r, g, b sums over the pixels in the cell */
+};
+
+struct gif_box {
+    int lo[3], hi[3];   /* inclusive 5 bit bounds */
+    uint64_t count;
+};
+
+static uint64_t
+gif_box_count(const struct gif_cell *hist, struct gif_box *b)
+{
+    /* shrink to the occupied cells while counting */
+    int lo[3] = {31, 31, 31}, hi[3] = {0, 0, 0};
+    uint64_t n = 0;
+    for (int r = b->lo[0]; r <= b->hi[0]; r++)
+        for (int g = b->lo[1]; g <= b->hi[1]; g++)
+            for (int c = b->lo[2]; c <= b->hi[2]; c++) {
+                uint32_t k = hist[r << 10 | g << 5 | c].count;
+                if (!k) {
+                    continue;
+                }
+                n += k;
+                int v[3] = {r, g, c};
+                for (int a = 0; a < 3; a++) {
+                    lo[a] = v[a] < lo[a] ? v[a] : lo[a];
+                    hi[a] = v[a] > hi[a] ? v[a] : hi[a];
+                }
+            }
+    if (n) {
+        memcpy(b->lo, lo, sizeof(lo));
+        memcpy(b->hi, hi, sizeof(hi));
+    }
+    b->count = n;
+    return n;
+}
+
+static int
+gif_median_cut(const uint8_t *bgra, size_t npx, int max, uint32_t *pal)
+{
+    struct gif_cell *hist = calloc(32768, sizeof(*hist));
+    struct gif_box *box = malloc(sizeof(*box) * (size_t)max);
+    if (!hist || !box) {
+        free(hist);
+        free(box);
+        return -1;
+    }
+    for (size_t i = 0; i < npx; i++) {
+        const uint8_t *s = bgra + 4 * i;
+        if (s[3] < GIF_ALPHA_CUT) {
+            continue;
+        }
+        struct gif_cell *c = &hist[(s[2] >> 3) << 10 | (s[1] >> 3) << 5 | s[0] >> 3];
+        c->count++;
+        c->sum[0] += s[2];
+        c->sum[1] += s[1];
+        c->sum[2] += s[0];
+    }
+    int n = 1;
+    box[0] = (struct gif_box){{0, 0, 0}, {31, 31, 31}, 0};
+    if (!gif_box_count(hist, &box[0])) {
+        n = 0;
+    }
+    while (n > 0 && n < max) {
+        int pick = -1;
+        for (int i = 0; i < n; i++) {
+            int splittable = box[i].lo[0] < box[i].hi[0] ||
+                             box[i].lo[1] < box[i].hi[1] ||
+                             box[i].lo[2] < box[i].hi[2];
+            if (splittable && (pick < 0 || box[i].count > box[pick].count)) {
+                pick = i;
+            }
+        }
+        if (pick < 0) {
+            break;      /* every box is down to one cell */
+        }
+        struct gif_box *b = &box[pick];
+        int axis = 0;
+        for (int a = 1; a < 3; a++) {
+            if (b->hi[a] - b->lo[a] > b->hi[axis] - b->lo[axis]) {
+                axis = a;
+            }
+        }
+        /* pixels per slice along the axis, then the median slice */
+        uint64_t slice[32] = {0};
+        for (int r = b->lo[0]; r <= b->hi[0]; r++)
+            for (int g = b->lo[1]; g <= b->hi[1]; g++)
+                for (int c = b->lo[2]; c <= b->hi[2]; c++) {
+                    int v[3] = {r, g, c};
+                    slice[v[axis]] += hist[r << 10 | g << 5 | c].count;
+                }
+        uint64_t acc = 0;
+        int cut = b->lo[axis];
+        for (int v = b->lo[axis]; v < b->hi[axis]; v++) {
+            acc += slice[v];
+            cut = v;
+            if (acc * 2 >= b->count) {
+                break;
+            }
+        }
+        struct gif_box nb = *b;
+        b->hi[axis] = cut;
+        nb.lo[axis] = cut + 1;
+        gif_box_count(hist, b);
+        gif_box_count(hist, &nb);
+        box[n++] = nb;
+    }
+    for (int i = 0; i < n; i++) {
+        uint64_t sum[3] = {0, 0, 0}, k = 0;
+        for (int r = box[i].lo[0]; r <= box[i].hi[0]; r++)
+            for (int g = box[i].lo[1]; g <= box[i].hi[1]; g++)
+                for (int c = box[i].lo[2]; c <= box[i].hi[2]; c++) {
+                    const struct gif_cell *cell = &hist[r << 10 | g << 5 | c];
+                    k += cell->count;
+                    for (int a = 0; a < 3; a++) {
+                        sum[a] += cell->sum[a];
+                    }
+                }
+        uint32_t rgb[3];
+        for (int a = 0; a < 3; a++) {
+            rgb[a] = k ? (uint32_t)((sum[a] + k / 2) / k) : 0;
+        }
+        pal[i] = rgb[0] << 16 | rgb[1] << 8 | rgb[2];
+    }
+    free(hist);
+    free(box);
+    return n;
+}
+
+static int
+gif_nearest(const uint32_t *pal, int n, int r, int g, int b)
+{
+    int best = 0;
+    int bestd = INT_MAX;
+    for (int i = 0; i < n; i++) {
+        int dr = (int)(pal[i] >> 16) - r;
+        int dg = (int)(pal[i] >> 8 & 0xFF) - g;
+        int db = (int)(pal[i] & 0xFF) - b;
+        int d = dr * dr + dg * dg + db * db;
+        if (d < bestd) {
+            bestd = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static int
+gif_clamp8(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/* Write a single image GIF89a.  A picture of at most 256 colours (255
+ * when some pixel is transparent) keeps them exactly; anything else is
+ * reduced by median cut and Floyd-Steinberg dithered.  Pixels with alpha
+ * below GIF_ALPHA_CUT become the transparent index, which a Graphic
+ * Control Extension declares. */
+static void
+GIF_encode(struct pic *p, const char *fname)
+{
+    if (p->width <= 0 || p->height <= 0 || p->width > 0xFFFF || p->height > 0xFFFF) {
+        VERR(gif, "%dx%d does not fit a GIF", p->width, p->height);
+        return;
+    }
+    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
+                                 p->format);
+    if (!bgra) {
+        VERR(gif, "cannot encode pixel format 0x%x", (unsigned)p->format);
+        return;
+    }
+    const int w = p->width, h = p->height;
+    const size_t npx = (size_t)w * h;
+    int transparent = 0;
+    for (size_t i = 0; i < npx && !transparent; i++) {
+        transparent = bgra[4 * i + 3] < GIF_ALPHA_CUT;
+    }
+    const int max = transparent ? 255 : 256;
+    uint32_t pal[256];
+    int exact = 1;
+    int n = gif_exact_palette(bgra, npx, max, pal);
+    if (n < 0) {
+        exact = 0;
+        n = gif_median_cut(bgra, npx, max, pal);
+    }
+    uint8_t *idx = malloc(npx);
+    size_t zcap = npx * 3 / 2 + 16;
+    uint8_t *z = malloc(zcap);
+    int *err = calloc((size_t)(w + 2) * 2 * 3, sizeof(int));
+    int16_t *cache = malloc(sizeof(int16_t) * 32768);
+    FILE *f = NULL;
+    if (n < 0 || !idx || !z || !err || !cache || zcap > INT_MAX) {
+        goto out;
+    }
+    if (n == 0) {
+        pal[n++] = 0;    /* every pixel transparent: one dummy colour */
+    }
+    const int tindex = n;           /* the slot after the colours */
+    const int entries = n + transparent;
+    int bits = 1;
+    while ((1 << bits) < entries) {
+        bits++;
+    }
+    const int codesize = bits < 2 ? 2 : bits;
+
+    /* the nearest palette entry of each 5:5:5 cell, found when first used;
+     * the exact path looks colours up at full precision instead */
+    for (int i = 0; i < 32768; i++) {
+        cache[i] = -1;
+    }
+    for (int y = 0; y < h; y++) {
+        /* two error rows of (w + 2) * 3, the current and the next */
+        int *cur = err + (size_t)(y & 1) * (w + 2) * 3;
+        int *nxt = err + (size_t)((y + 1) & 1) * (w + 2) * 3;
+        memset(nxt, 0, sizeof(int) * (size_t)(w + 2) * 3);
+        for (int x = 0; x < w; x++) {
+            const uint8_t *s = bgra + 4 * ((size_t)y * w + x);
+            uint8_t *d = idx + (size_t)y * w + x;
+            if (s[3] < GIF_ALPHA_CUT) {
+                *d = (uint8_t)tindex;
+                continue;
+            }
+            if (exact) {
+                uint32_t c = (uint32_t)s[2] << 16 | (uint32_t)s[1] << 8 | s[0];
+                int k = 0;
+                while (pal[k] != c) {
+                    k++;
+                }
+                *d = (uint8_t)k;
+                continue;
+            }
+            int *e = cur + (x + 1) * 3;
+            int r = gif_clamp8(s[2] + e[0] / 16);
+            int g = gif_clamp8(s[1] + e[1] / 16);
+            int b = gif_clamp8(s[0] + e[2] / 16);
+            int cell = (r >> 3) << 10 | (g >> 3) << 5 | b >> 3;
+            if (cache[cell] < 0) {
+                cache[cell] = (int16_t)gif_nearest(pal, n, (r & ~7) | 4,
+                                                   (g & ~7) | 4, (b & ~7) | 4);
+            }
+            int k = cache[cell];
+            *d = (uint8_t)k;
+            /* spread the error: 7/16 right, 3/16, 5/16, 1/16 below */
+            int q[3] = {r - (int)(pal[k] >> 16), g - (int)(pal[k] >> 8 & 0xFF),
+                        b - (int)(pal[k] & 0xFF)};
+            for (int a = 0; a < 3; a++) {
+                cur[(x + 2) * 3 + a] += q[a] * 7;
+                nxt[x * 3 + a] += q[a] * 3;
+                nxt[(x + 1) * 3 + a] += q[a] * 5;
+                nxt[(x + 2) * 3 + a] += q[a];
+            }
+        }
+    }
+    int zl = lzw_encode_gif(codesize, idx, (int)npx, z, (int)zcap);
+    if (zl < 0) {
+        VERR(gif, "lzw encode failed");
+        goto out;
+    }
+
+    f = fopen(fname, "wb");
+    if (!f) {
+        VERR(gif, "cannot write %s", fname);
+        goto out;
+    }
+    uint8_t hdr[13] = {'G', 'I', 'F', '8', '9', 'a'};
+    hdr[6] = (uint8_t)w;
+    hdr[7] = (uint8_t)(w >> 8);
+    hdr[8] = (uint8_t)h;
+    hdr[9] = (uint8_t)(h >> 8);
+    /* global colour table of 2^bits entries, 8 bit colour resolution */
+    hdr[10] = (uint8_t)(0x80 | 0x70 | (bits - 1));
+    int ok = fwrite(hdr, sizeof(hdr), 1, f) == 1;
+    for (int i = 0; ok && i < (1 << bits); i++) {
+        uint32_t c = i < n ? pal[i] : 0;
+        uint8_t rgb[3] = {(uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c};
+        ok = fwrite(rgb, 3, 1, f) == 1;
+    }
+    if (ok && transparent) {
+        uint8_t gce[8] = {0x21, 0xF9, 4, 0x01, 0, 0, (uint8_t)tindex, 0};
+        ok = fwrite(gce, sizeof(gce), 1, f) == 1;
+    }
+    uint8_t desc[11] = {0x2C, 0, 0, 0, 0, (uint8_t)w, (uint8_t)(w >> 8),
+                        (uint8_t)h, (uint8_t)(h >> 8), 0, (uint8_t)codesize};
+    ok = ok && fwrite(desc, sizeof(desc), 1, f) == 1;
+    /* the LZW data in sub-blocks of at most 255 bytes, then a terminator */
+    for (int o = 0; ok && o < zl; o += 255) {
+        uint8_t len = (uint8_t)(zl - o < 255 ? zl - o : 255);
+        ok = fwrite(&len, 1, 1, f) == 1 && fwrite(z + o, len, 1, f) == 1;
+    }
+    uint8_t tail[2] = {0, 0x3B};
+    ok = ok && fwrite(tail, sizeof(tail), 1, f) == 1;
+    if (!ok) {
+        VERR(gif, "short write to %s", fname);
+    }
+out:
+    if (f) {
+        fclose(f);
+    }
+    free(idx);
+    free(z);
+    free(err);
+    free(cache);
+    free(bgra);
+}
+
 static struct file_ops gif_ops = {
     .name = "GIF",
     .probe = GIF_probe,
     .load = GIF_load,
     .free = GIF_free,
     .info = GIF_info,
+    .encode = GIF_encode,
 };
 
 void GIF_init(void)

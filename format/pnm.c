@@ -483,41 +483,32 @@ PNM_info(FILE *f, struct pic* p)
 /* Write a binary PPM (P6, maxval 255) for an opaque picture, or a PAM
  * (P7, TUPLTYPE RGB_ALPHA) when some pixel is translucent, since PPM has
  * no alpha channel. */
-static void
-PNM_encode(struct pic *p, const char *fname)
+static int
+PNM_encode(const struct enc_image *im, FILE *f)
 {
-    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
-                                 p->format);
-    if (!bgra) {
-        VERR(pnm, "cannot encode pixel format 0x%x", (unsigned)p->format);
-        return;
-    }
+    const uint8_t *bgra = im->bgra;
     int depth = 3;
-    for (size_t i = 0; i < (size_t)p->width * p->height; i++) {
+    for (size_t i = 0; i < (size_t)im->width * im->height; i++) {
         if (bgra[4 * i + 3] != 0xFF) {
             depth = 4;
             break;
         }
     }
-    size_t row_len = (size_t)p->width * depth;
+    size_t row_len = (size_t)im->width * depth;
     uint8_t *row = malloc(row_len);
-    FILE *f = row ? fopen(fname, "wb") : NULL;
-    if (!f) {
-        VERR(pnm, "cannot write %s", fname);
-        free(row);
-        free(bgra);
-        return;
+    if (!row) {
+        return -ENOMEM;
     }
     if (depth == 3) {
-        fprintf(f, "P6\n%d %d\n255\n", p->width, p->height);
+        fprintf(f, "P6\n%d %d\n255\n", im->width, im->height);
     } else {
         fprintf(f, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\n"
-                   "TUPLTYPE RGB_ALPHA\nENDHDR\n", p->width, p->height);
+                   "TUPLTYPE RGB_ALPHA\nENDHDR\n", im->width, im->height);
     }
-    for (int y = 0; y < p->height; y++) {
-        const uint8_t *s = bgra + (size_t)y * p->width * 4;
+    for (int y = 0; y < im->height; y++) {
+        const uint8_t *s = bgra + (size_t)y * im->width * 4;
         uint8_t *d = row;
-        for (int x = 0; x < p->width; x++, s += 4, d += depth) {
+        for (int x = 0; x < im->width; x++, s += 4, d += depth) {
             d[0] = s[2];
             d[1] = s[1];
             d[2] = s[0];
@@ -529,12 +520,8 @@ PNM_encode(struct pic *p, const char *fname)
             break;
         }
     }
-    int ok = !ferror(f);
-    if (!file_encode_finish(f, fname, ok)) {
-        VERR(pnm, "short write to %s", fname);
-    }
     free(row);
-    free(bgra);
+    return ferror(f) ? -EIO : 0;
 }
 
 static struct file_ops pnm_ops = {

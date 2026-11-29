@@ -15,6 +15,13 @@ extern "C" {
 #define READ_OK(dst, size, nitem, f) (fread(dst, size, nitem, f) == nitem)
 #define READ_FAIL(dst, size, nitem, f) (fread(dst, size, nitem, f) != nitem)
 
+/* The picture an encoder writes: tightly packed 8 bit B,G,R,A rows. */
+struct enc_image {
+    const uint8_t *bgra;
+    int width;
+    int height;
+};
+
 struct file_ops {
     const char *name;
     const char *alias;
@@ -22,7 +29,9 @@ struct file_ops {
     struct pic* (*load)(const char *filename, int skip_flag);
     void (*free)(struct pic *p);
     void (*info)(FILE *f, struct pic* p);
-    void (*encode)(struct pic *p, const char *fname);
+    /* Write im to f; 0 on success or a negative errno.  file_encode() does
+     * the pixel conversion and owns the output file. */
+    int (*encode)(const struct enc_image *im, FILE *f);
     TAILQ_ENTRY(file_ops) next;
 };
 
@@ -70,10 +79,10 @@ void file_free(struct file_ops* ops, struct pic *p);
 void file_info(struct file_ops *ops, struct pic *p);
 struct file_ops *file_find_codec(const char *name);
 
-/* Finish an encoder's output: close f (when not NULL) and, if the write
- * failed (ok == 0) or the close did, delete the partial file.  Returns
- * whether fname is now a complete file. */
-int file_encode_finish(FILE *f, const char *fname, int ok);
+/* Encode p into fname with ops.  The picture is converted to BGRA first and
+ * the encoder writes to a scratch stream, so a refused or failed encode
+ * leaves fname untouched.  Returns 0 or a negative errno. */
+int file_encode(struct file_ops *ops, struct pic *p, const char *fname);
 
 //
 struct pic *file_dequeue_pic(void);

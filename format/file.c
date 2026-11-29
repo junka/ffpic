@@ -1,9 +1,14 @@
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 #include "accl.h"
+#include "colorspace.h"
 #include "file.h"
+#include "vlog.h"
 #include "mfile.h"
 #include "bmp.h"
 #include "gif.h"
@@ -28,6 +33,8 @@ TAILQ_HEAD(file_ops_list, file_ops);
 static struct file_ops_list ops_list = TAILQ_HEAD_INITIALIZER(ops_list);
 
 static struct ring_queue *rq = NULL;
+
+VLOG_REGISTER(file, INFO)
 
 struct file_ops* 
 file_probe(const char *filename)
@@ -110,16 +117,73 @@ file_find_codec(const char *name)
     return NULL;
 }
 
-int
-file_encode_finish(FILE *f, const char *fname, int ok)
+/* Copy the finished stream to fname; a short write deletes the partial
+ * file. */
+static int
+file_copy_out(FILE *src, const char *fname)
 {
-    if (f && fclose(f) != 0) {
+    uint8_t buf[65536];
+    size_t n;
+    FILE *dst = fopen(fname, "wb");
+    int ok = dst != NULL;
+
+    if (!ok || fseek(src, 0, SEEK_SET) != 0) {
         ok = 0;
     }
-    if (!ok && f) {
+    while (ok && (n = fread(buf, 1, sizeof(buf), src)) > 0) {
+        ok = fwrite(buf, 1, n, dst) == n;
+    }
+    ok = ok && !ferror(src);
+    if (dst && fclose(dst) != 0) {
+        ok = 0;
+    }
+    if (!ok && dst) {
         remove(fname);
     }
-    return ok;
+    return ok ? 0 : -EIO;
+}
+
+int
+file_encode(struct file_ops *ops, struct pic *p, const char *fname)
+{
+    if (!ops || !ops->encode || !p || !fname) {
+        return -EINVAL;
+    }
+    if (p->width <= 0 || p->height <= 0 || !p->pixels) {
+        VERR(file, "%s: nothing to encode (%dx%d)", ops->name, p->width,
+             p->height);
+        return -EINVAL;
+    }
+    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
+                                 p->format);
+    if (!bgra) {
+        VERR(file, "%s: cannot encode pixel format 0x%x", ops->name,
+             (unsigned)p->format);
+        return -ENOTSUP;
+    }
+    struct enc_image im = {
+        .bgra = bgra,
+        .width = p->width,
+        .height = p->height,
+    };
+    FILE *tmp = tmpfile();
+    int rc = tmp ? ops->encode(&im, tmp) : -errno;
+
+    if (rc == 0 && (fflush(tmp) != 0 || ferror(tmp))) {
+        rc = -EIO;
+    }
+    if (rc == 0) {
+        rc = file_copy_out(tmp, fname);
+    }
+    if (rc < 0) {
+        VERR(file, "%s: cannot encode %s: %s", ops->name, fname,
+             strerror(-rc));
+    }
+    if (tmp) {
+        fclose(tmp);
+    }
+    free(bgra);
+    return rc;
 }
 
 void

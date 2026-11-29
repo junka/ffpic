@@ -46,36 +46,32 @@ static void write_u32_be(FILE *f, uint32_t v){
     uint8_t b[4]={(uint8_t)(v>>24),(uint8_t)(v>>16),(uint8_t)(v>>8),(uint8_t)v};
     fwrite(b,1,4,f);
 }
-/* write p as a whole PNG stream at f's position; 0 on success */
-int PNG_encode_stream(struct pic *p, FILE *f){
-    if(!p||!f)return -1;
-    /* whatever layout the decoder produced, start from tight B,G,R,A and
-     * write PNG's R,G,B(,A); alpha only when some pixel actually uses it */
-    uint8_t *bgra=cs_to_bgra32(p->pixels,p->width,p->height,p->pitch,p->format);
-    if(!bgra){VERR(png,"cannot encode pixel format 0x%x",(unsigned)p->format);return -1;}
-    size_t npx=(size_t)p->width*p->height;
+/* write im as a whole PNG stream at f's position; 0 on success.  PNG's
+ * R,G,B(,A) carries alpha only when some pixel actually uses it */
+int PNG_encode(const struct enc_image *im, FILE *f){
+    const uint8_t *bgra=im->bgra;
+    size_t npx=(size_t)im->width*im->height;
     int has_alpha=0;
     for(size_t i=0;i<npx&&!has_alpha;i++)has_alpha=bgra[i*4+3]!=0xFF;
     int channels=has_alpha?4:3;
     int color_type=has_alpha?TRUECOLOR_ALPHA:TRUECOLOR;
     /* deflate_encode_zlib works on int lengths: the filtered rows plus the
      * worst case growth of stored blocks must fit */
-    int64_t raw64=((int64_t)p->width*channels+1)*p->height;
-    if(p->width<=0||p->height<=0||raw64>INT_MAX-(raw64/65535+1)*6-64){
-        VERR(png,"%dx%d is too large to encode",p->width,p->height);
-        free(bgra);return -1;
+    int64_t raw64=((int64_t)im->width*channels+1)*im->height;
+    if(im->width<=0||im->height<=0||raw64>INT_MAX-(raw64/65535+1)*6-64){
+        VERR(png,"%dx%d is too large to encode",im->width,im->height);
+        return -EINVAL;
     }
-    int bpr=p->width*channels; int raw_len=(int)raw64;
-    uint8_t *raw=malloc((size_t)raw_len); if(!raw){free(bgra);return -1;}
-    for(int y=0;y<p->height;y++){
+    int bpr=im->width*channels; int raw_len=(int)raw64;
+    uint8_t *raw=malloc((size_t)raw_len); if(!raw)return -ENOMEM;
+    for(int y=0;y<im->height;y++){
         uint8_t *dst=raw+(int64_t)(bpr+1)*y+1;
-        const uint8_t *sp=bgra+(size_t)y*p->width*4;
-        for(int x=0;x<p->width;x++,sp+=4,dst+=channels){
+        const uint8_t *sp=bgra+(size_t)y*im->width*4;
+        for(int x=0;x<im->width;x++,sp+=4,dst+=channels){
             dst[0]=sp[2]; dst[1]=sp[1]; dst[2]=sp[0];
             if(channels==4) dst[3]=sp[3];
         }
     }
-    free(bgra);
     /* Apply PNG row filters with adaptive heuristic.
      * For each row, generate filters 0..4, pick the one with smallest
      * absolute-sum-of-bytes (over signed interpretation).
@@ -84,7 +80,7 @@ int PNG_encode_stream(struct pic *p, FILE *f){
      * which equals the original (since we roundtrip). */
     {
         /* GCC ≥13 -O3 false-positive: it can't prove malloc(bpr) covers sr_p[i]
-         * accesses when bpr depends on runtime p->width. Silence the spurious
+         * accesses when bpr depends on runtime im->width. Silence the spurious
          * stringop-overflow warning; bounds are correct by construction. */
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
@@ -101,7 +97,7 @@ int PNG_encode_stream(struct pic *p, FILE *f){
         for(int b=0;b<4&&ok;b++){bufs[b]=malloc((size_t)bpr);if(!bufs[b])ok=0;}
         if(ok){
             memset(prev_orig,0,(size_t)bpr);  /* no previous row for y=0 */
-            for(int y=0;y<p->height;y++){
+            for(int y=0;y<im->height;y++){
                 uint8_t *cur=raw+(int64_t)(bpr+1)*y+1;
                 memcpy(cur_orig,cur,(size_t)bpr);
                 memset(sr_a,0,(size_t)bpr);
@@ -167,17 +163,17 @@ int PNG_encode_stream(struct pic *p, FILE *f){
      * it, so the stream never exceeds the input plus 6 bytes per 65535 byte
      * block, the 2 byte zlib header and the 4 byte Adler-32 */
     int cap=raw_len+(raw_len/65535+1)*6+64;
-    uint8_t *zb=malloc((size_t)cap); if(!zb){free(raw);return -1;}
+    uint8_t *zb=malloc((size_t)cap); if(!zb){free(raw);return -ENOMEM;}
     int zl=deflate_encode_zlib(raw,raw_len,zb,cap); free(raw);
-    if(zl<=0){VERR(png,"deflate encode failed");free(zb);return -1;}
+    if(zl<=0){VERR(png,"deflate encode failed");free(zb);return -EINVAL;}
     const uint8_t sig[8]={0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a};
     fwrite(sig,1,8,f);
     uint32_t t=CHUNK_TYPE_IHDR;
     uint8_t ib[13];
-    ib[0]=(uint8_t)(p->width>>24);ib[1]=(uint8_t)(p->width>>16);
-    ib[2]=(uint8_t)(p->width>>8);ib[3]=(uint8_t)p->width;
-    ib[4]=(uint8_t)(p->height>>24);ib[5]=(uint8_t)(p->height>>16);
-    ib[6]=(uint8_t)(p->height>>8);ib[7]=(uint8_t)p->height;
+    ib[0]=(uint8_t)(im->width>>24);ib[1]=(uint8_t)(im->width>>16);
+    ib[2]=(uint8_t)(im->width>>8);ib[3]=(uint8_t)im->width;
+    ib[4]=(uint8_t)(im->height>>24);ib[5]=(uint8_t)(im->height>>16);
+    ib[6]=(uint8_t)(im->height>>8);ib[7]=(uint8_t)im->height;
     ib[8]=8;ib[9]=(uint8_t)color_type;ib[10]=0;ib[11]=0;ib[12]=0;
     write_u32_be(f,13);fwrite(&t,4,1,f);fwrite(ib,1,13,f);
     write_u32_be(f,chunk_crc(t,ib,13));
@@ -197,15 +193,7 @@ int PNG_encode_stream(struct pic *p, FILE *f){
     t=CHUNK_TYPE_IEND;
     write_u32_be(f,0);fwrite(&t,4,1,f);
     write_u32_be(f,chunk_crc(t,NULL,0));
-    return ferror(f)?-1:0;
-}
-
-void PNG_encode(struct pic *p, const char *filename){
-    if(!p||!filename)return;
-    FILE *f=fopen(filename,"wb");
-    if(!f){VERR(png,"cannot open %s",filename);return;}
-    int ok=PNG_encode_stream(p,f)==0;
-    if(!file_encode_finish(f,filename,ok))VERR(png,"cannot encode %s",filename);
+    return ferror(f)?-EIO:0;
 }
 
 

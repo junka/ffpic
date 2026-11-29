@@ -585,19 +585,11 @@ tw_entry(uint8_t *e, uint16_t tag, uint16_t type, uint32_t num, uint32_t val)
 /* Write a little-endian baseline TIFF: 8 bit RGB (RGBA with unassociated
  * alpha when some pixel is translucent), chunky, LZW compressed with the
  * horizontal predictor, in strips of about 8 KiB as libtiff writes them. */
-static void
-TIFF_encode(struct pic *p, const char *fname)
+static int
+TIFF_encode(const struct enc_image *im, FILE *f)
 {
-    if (p->width <= 0 || p->height <= 0) {
-        return;
-    }
-    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
-                                 p->format);
-    if (!bgra) {
-        VERR(tiff, "cannot encode pixel format 0x%x", (unsigned)p->format);
-        return;
-    }
-    const uint32_t w = (uint32_t)p->width, h = (uint32_t)p->height;
+    const uint8_t *bgra = im->bgra;
+    const uint32_t w = (uint32_t)im->width, h = (uint32_t)im->height;
     uint32_t spp = 3;
     for (size_t i = 0; i < (size_t)w * h; i++) {
         if (bgra[4 * i + 3] != 0xFF) {
@@ -612,8 +604,7 @@ TIFF_encode(struct pic *p, const char *fname)
     size_t strip_raw = row_len * rps;
     if (strip_raw > (1u << 30)) {
         VERR(tiff, "rows of %u pixels are too wide", w);
-        free(bgra);
-        return;
+        return -EINVAL;
     }
     uint32_t *offs = calloc(nstrips, sizeof(uint32_t));
     uint32_t *cnts = calloc(nstrips, sizeof(uint32_t));
@@ -721,16 +712,12 @@ TIFF_encode(struct pic *p, const char *fname)
         out.n = (size_t)(e + 4 - out.p);
     }
 
-    FILE *f = ok ? fopen(fname, "wb") : NULL;
-    ok = f && fwrite(out.p, out.n, 1, f) == 1;
-    if (!file_encode_finish(f, fname, ok)) {
-        VERR(tiff, "cannot write %s", fname);
-    }
+    ok = ok && fwrite(out.p, out.n, 1, f) == 1;
     free(out.p);
     free(raw);
     free(offs);
     free(cnts);
-    free(bgra);
+    return ok ? 0 : -EIO;
 }
 
 static struct file_ops tiff_ops = {

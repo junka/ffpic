@@ -97,7 +97,7 @@ round_trip(const char *codec, uint32_t format, const char *fmt_name,
     }
     snprintf(path, sizeof(path), "encode_rt_%s_%s_%dx%d%s", fmt_name, codec,
              W, H, blocky ? "_blocky" : alpha ? "_alpha" : "");
-    enc->encode(&src, path);
+    file_encode(enc, &src, path);
     free(src.pixels);
 
     struct file_ops *dec = file_probe(path);
@@ -172,7 +172,7 @@ encode_bgra(const char *codec, uint8_t *pixels, int w, int h, int format,
     src.depth = 32;
     src.pitch = w * 4;
     src.pixels = pixels;
-    file_find_codec(codec)->encode(&src, path);
+    file_encode(file_find_codec(codec), &src, path);
 }
 
 /* decode path and return tight B,G,R,A, or NULL */
@@ -196,9 +196,33 @@ le32(const uint8_t *b)
     return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24;
 }
 
+/* Write "old" to path; return whether path still holds exactly that. */
+static void
+put_old(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs("old", f);
+        fclose(f);
+    }
+}
+
+static int
+still_old(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    char old[8] = {0};
+    int kept = f && fread(old, 1, sizeof(old), f) == 3 && !strcmp(old, "old");
+    if (f) {
+        fclose(f);
+    }
+    return kept;
+}
+
 /* Sizes a format cannot hold, and a pixel format no encoder can read, are
- * refused without leaving a file behind; an existing file of that name is
- * not left half overwritten either. */
+ * refused without leaving a file behind, and an existing file of that name
+ * keeps its contents: file_encode() only replaces it once the encoder has
+ * succeeded. */
 static int
 encoder_refusals(void)
 {
@@ -222,37 +246,34 @@ encoder_refusals(void)
             calloc((size_t)big[i].w * big[i].h, 4) : NULL;
         encode_bgra(big[i].codec, px, big[i].w, big[i].h,
                     CS_PIXELFORMAT_BGRA_BYTES, path);
+        int wrote = file_exists(path);
+        remove(path);
+        put_old(path);
+        encode_bgra(big[i].codec, px, big[i].w, big[i].h,
+                    CS_PIXELFORMAT_BGRA_BYTES, path);
         free(px);
-        if (file_exists(path)) {
+        if (wrote) {
             printf("%s %dx%d: wrote a file instead of refusing\n",
                    big[i].codec, big[i].w, big[i].h);
             failed++;
-            remove(path);
+        } else if (!still_old(path)) {
+            printf("%s %dx%d: refused but clobbered the existing file\n",
+                   big[i].codec, big[i].w, big[i].h);
+            failed++;
         } else {
             printf("%s %dx%d: refused\n", big[i].codec, big[i].w, big[i].h);
         }
+        remove(path);
     }
     static const char *codecs[] = {"BMP", "PNG", "PNM", "TGA", "TIFF", "ICO",
                                    "PSD", "GIF", "JPG"};
     uint8_t px[4 * 4] = {0};
     for (size_t i = 0; i < sizeof(codecs) / sizeof(codecs[0]); i++) {
-        FILE *f = fopen(path, "wb");
-        if (f) {
-            fputs("old", f);
-            fclose(f);
-        }
+        put_old(path);
         encode_bgra(codecs[i], px, 2, 2, 0x7FFFFFFF, path);
-        f = fopen(path, "rb");
-        char old[4] = {0};
-        int kept = f && fread(old, 1, 3, f) == 3 && !strcmp(old, "old");
-        int gone = !f;
-        if (f) {
-            fclose(f);
-        }
-        /* refused before opening, or opened and removed: either is fine,
-         * a truncated or partial file is not */
-        if (!kept && !gone) {
-            printf("%s, unknown pixel format: left a partial file\n", codecs[i]);
+        if (!still_old(path)) {
+            printf("%s, unknown pixel format: clobbered the existing file\n",
+                   codecs[i]);
             failed++;
         } else {
             printf("%s, unknown pixel format: refused\n", codecs[i]);

@@ -1069,26 +1069,21 @@ gif_clamp8(int v)
  * reduced by median cut and Floyd-Steinberg dithered.  Pixels with alpha
  * below GIF_ALPHA_CUT become the transparent index, which a Graphic
  * Control Extension declares. */
-static void
-GIF_encode(struct pic *p, const char *fname)
+static int
+GIF_encode(const struct enc_image *im, FILE *f)
 {
-    if (p->width <= 0 || p->height <= 0 || p->width > 0xFFFF || p->height > 0xFFFF) {
-        VERR(gif, "%dx%d does not fit a GIF", p->width, p->height);
-        return;
+    if (im->width > 0xFFFF || im->height > 0xFFFF) {
+        VERR(gif, "%dx%d does not fit a GIF", im->width, im->height);
+        return -EINVAL;
     }
     /* lzw_encode_gif takes int lengths, and its output buffer is sized
      * for the worst case of 1.5 bytes per pixel */
-    if ((size_t)p->width * p->height > ((size_t)INT_MAX - 16) / 3 * 2) {
-        VERR(gif, "%dx%d is too large to encode", p->width, p->height);
-        return;
+    if ((size_t)im->width * im->height > ((size_t)INT_MAX - 16) / 3 * 2) {
+        VERR(gif, "%dx%d is too large to encode", im->width, im->height);
+        return -EINVAL;
     }
-    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
-                                 p->format);
-    if (!bgra) {
-        VERR(gif, "cannot encode pixel format 0x%x", (unsigned)p->format);
-        return;
-    }
-    const int w = p->width, h = p->height;
+    const uint8_t *bgra = im->bgra;
+    const int w = im->width, h = im->height;
     const size_t npx = (size_t)w * h;
     int transparent = 0;
     for (size_t i = 0; i < npx && !transparent; i++) {
@@ -1107,9 +1102,8 @@ GIF_encode(struct pic *p, const char *fname)
     uint8_t *z = malloc(zcap);
     int *err = calloc((size_t)(w + 2) * 2 * 3, sizeof(int));
     int16_t *cache = malloc(sizeof(int16_t) * 32768);
-    FILE *f = NULL;
+    int rc = -ENOMEM;
     if (n < 0 || !idx || !z || !err || !cache) {
-        VERR(gif, "out of memory for %dx%d", w, h);
         goto out;
     }
     if (n == 0) {
@@ -1174,14 +1168,10 @@ GIF_encode(struct pic *p, const char *fname)
     int zl = lzw_encode_gif(codesize, idx, (int)npx, z, (int)zcap);
     if (zl < 0) {
         VERR(gif, "lzw encode failed");
+        rc = -EINVAL;
         goto out;
     }
 
-    f = fopen(fname, "wb");
-    if (!f) {
-        VERR(gif, "cannot write %s", fname);
-        goto out;
-    }
     uint8_t hdr[13] = {'G', 'I', 'F', '8', '9', 'a'};
     hdr[6] = (uint8_t)w;
     hdr[7] = (uint8_t)(w >> 8);
@@ -1209,15 +1199,13 @@ GIF_encode(struct pic *p, const char *fname)
     }
     uint8_t tail[2] = {0, 0x3B};
     ok = ok && fwrite(tail, sizeof(tail), 1, f) == 1;
-    if (!file_encode_finish(f, fname, ok)) {
-        VERR(gif, "short write to %s", fname);
-    }
+    rc = ok ? 0 : -EIO;
 out:
     free(idx);
     free(z);
     free(err);
     free(cache);
-    free(bgra);
+    return rc;
 }
 
 static struct file_ops gif_ops = {

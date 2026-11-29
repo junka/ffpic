@@ -283,21 +283,15 @@ tga_rle_row(const uint8_t *row, int n, int bpp, uint8_t *out)
  * compressed (type 10) when that comes out smaller, uncompressed (type 2)
  * otherwise.  The TGA 2.0 footer is appended so the file probes as TGA
  * unambiguously. */
-static void
-TGA_encode(struct pic *p, const char *fname)
+static int
+TGA_encode(const struct enc_image *im, FILE *f)
 {
-    if (p->width <= 0 || p->height <= 0 ||
-        p->width > 0xFFFF || p->height > 0xFFFF) {
-        VERR(tga, "%dx%d does not fit a TGA header", p->width, p->height);
-        return;
+    if (im->width > 0xFFFF || im->height > 0xFFFF) {
+        VERR(tga, "%dx%d does not fit a TGA header", im->width, im->height);
+        return -EINVAL;
     }
-    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
-                                 p->format);
-    if (!bgra) {
-        VERR(tga, "cannot encode pixel format 0x%x", (unsigned)p->format);
-        return;
-    }
-    size_t npix = (size_t)p->width * p->height;
+    const uint8_t *bgra = im->bgra;
+    size_t npix = (size_t)im->width * im->height;
     int bpp = 3;
     for (size_t i = 0; i < npix; i++) {
         if (bgra[4 * i + 3] != 0xFF) {
@@ -305,28 +299,26 @@ TGA_encode(struct pic *p, const char *fname)
             break;
         }
     }
-    size_t row_len = (size_t)p->width * bpp;
-    size_t raw_len = row_len * p->height;
-    size_t rle_cap = raw_len + (size_t)p->height * ((p->width + 127) / 128);
+    size_t row_len = (size_t)im->width * bpp;
+    size_t raw_len = row_len * im->height;
+    size_t rle_cap = raw_len + (size_t)im->height * ((im->width + 127) / 128);
     uint8_t *raw = malloc(raw_len);
     uint8_t *rle = malloc(rle_cap);
     if (!raw || !rle) {
-        VERR(tga, "out of memory for %dx%d", p->width, p->height);
         free(raw);
         free(rle);
-        free(bgra);
-        return;
+        return -ENOMEM;
     }
-    for (int y = 0; y < p->height; y++) {
-        const uint8_t *s = bgra + (size_t)(p->height - 1 - y) * p->width * 4;
+    for (int y = 0; y < im->height; y++) {
+        const uint8_t *s = bgra + (size_t)(im->height - 1 - y) * im->width * 4;
         uint8_t *d = raw + (size_t)y * row_len;
-        for (int x = 0; x < p->width; x++, s += 4, d += bpp) {
+        for (int x = 0; x < im->width; x++, s += 4, d += bpp) {
             memcpy(d, s, (size_t)bpp);
         }
     }
     size_t rle_len = 0;
-    for (int y = 0; y < p->height; y++) {
-        rle_len += tga_rle_row(raw + (size_t)y * row_len, p->width, bpp,
+    for (int y = 0; y < im->height; y++) {
+        rle_len += tga_rle_row(raw + (size_t)y * row_len, im->width, bpp,
                                rle + rle_len);
     }
     int use_rle = rle_len < raw_len;
@@ -334,8 +326,8 @@ TGA_encode(struct pic *p, const char *fname)
     struct tga_header h;
     memset(&h, 0, sizeof(h));
     h.image_type = use_rle ? IMAGE_RLE_RGB : IMAGE_UNCONPRESS_RGB;
-    h.width = (uint16_t)p->width;
-    h.height = (uint16_t)p->height;
+    h.width = (uint16_t)im->width;
+    h.height = (uint16_t)im->height;
     h.bits_depth = (uint8_t)(bpp * 8);
     h.descriptor = bpp == 4 ? 8 : 0;    /* alpha bits; origin bottom left */
     struct tga_footer foot;
@@ -343,16 +335,12 @@ TGA_encode(struct pic *p, const char *fname)
     memcpy(foot.signature, "TRUEVISION-XFILE", 16);
     foot.end = '.';
 
-    FILE *f = fopen(fname, "wb");
-    int ok = f && fwrite(&h, sizeof(h), 1, f) == 1 &&
+    int ok = fwrite(&h, sizeof(h), 1, f) == 1 &&
              fwrite(use_rle ? rle : raw, use_rle ? rle_len : raw_len, 1, f) == 1 &&
              fwrite(&foot, sizeof(foot), 1, f) == 1;
-    if (!file_encode_finish(f, fname, ok)) {
-        VERR(tga, "cannot write %s", fname);
-    }
     free(raw);
     free(rle);
-    free(bgra);
+    return ok ? 0 : -EIO;
 }
 
 static struct file_ops tga_ops = {

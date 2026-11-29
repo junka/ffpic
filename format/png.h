@@ -8,6 +8,8 @@ extern "C" {
 #include <stdint.h>
 #include <stdio.h>
 
+#include "file.h"
+
 struct pic;
 
 /* according to https://www.w3.org/TR/2003/REC-PNG-20031110/#7Integers-and-byte-order
@@ -202,7 +204,8 @@ struct pic *PNG_load_stream(FILE *f, int skip_flag);
 void PNG_free_pic(struct pic *p);
 /* write p as a complete PNG stream at f's current position (ICO entries
  * embed one); returns 0 on success, -1 on failure */
-int PNG_encode_stream(struct pic *p, FILE *f);
+/* Write a whole PNG stream at f's position; 0 or a negative errno. */
+int PNG_encode(const struct enc_image *im, FILE *f);
 
 #ifdef __cplusplus
 }

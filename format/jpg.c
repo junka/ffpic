@@ -1466,25 +1466,14 @@ jpg_mcu_420(const uint8_t *bgra, int width, int height, int x0, int y0,
     }
 }
 
-void JPG_encode(struct pic *p, const char *fname)
+static int
+JPG_encode(const struct enc_image *im, FILE *f)
 {
     /* SOF stores each dimension in 16 bits */
-    if (p->width <= 0 || p->height <= 0 || p->width > 0xFFFF ||
-        p->height > 0xFFFF) {
-        VERR(jpg, "%dx%d does not fit a JPEG", p->width, p->height);
-        return;
+    if (im->width > 0xFFFF || im->height > 0xFFFF) {
+        VERR(jpg, "%dx%d does not fit a JPEG", im->width, im->height);
+        return -EINVAL;
     }
-    /* whatever the decoder produced, encode from tight B,G,R,A */
-    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
-                                 p->format);
-    if (!bgra) {
-        VERR(jpg, "cannot encode pixel format 0x%x", (unsigned)p->format);
-        return;
-    }
-    // int16_t *Y = malloc(p->height * p->pitch * 2);
-    // int16_t *U = malloc(p->height * p->pitch / 2);
-    // int16_t *V = malloc(p->height * p->pitch / 2);
-    // int16_t coeff[64];
     int virt = 2;
     int horiz = 2;
     int y_stride = 8 * virt;
@@ -1507,19 +1496,15 @@ void JPG_encode(struct pic *p, const char *fname)
     }
 
     int16_t Y[64 * 4], U[64], V[64];
-    // prepare huffman code table, planar yuv
-    // uint8_t *yuv = malloc(p->height * p->width * 3 / 2);
-    // uint8_t *u = yuv + p->height * p->width;
-    // uint8_t *v = u + p->height * p->width/4;
 
     /* 4:2:0 MCUs of 16x16: four 8x8 luma blocks, then one Cb and one Cr
      * block averaged over 2x2.  An interleaved scan always carries all
      * four luma blocks, so the image is extended to whole MCUs by repeating
      * its last column and row (the decoder crops them off again). */
     const struct dct_ops *dct = get_dct_ops(8);
-    for (int y = 0; y < p->height; y += y_stride) {
-        for (int x = 0; x < p->width; x += x_stride) {
-            jpg_mcu_420(bgra, p->width, p->height, x, y, Y, U, V);
+    for (int y = 0; y < im->height; y += y_stride) {
+        for (int x = 0; x < im->width; x += x_stride) {
+            jpg_mcu_420(im->bgra, im->width, im->height, x, y, Y, U, V);
             for (int b = 0; b < 4; b++) {
                 dct->fdct_8x8(Y + 64 * b);
                 push_and_quant(hdec, d[0], Y + 64 * b);
@@ -1530,7 +1515,6 @@ void JPG_encode(struct pic *p, const char *fname)
             push_and_quant(hdec, d[2], V);
         }
     }
-    free(bgra);
     /* the last entropy coded byte is padded with 1 bits (T.81 F.1.2.3) */
     if (hdec->v->offset > 0) {
         int pad = 8 - hdec->v->offset;
@@ -1547,25 +1531,20 @@ void JPG_encode(struct pic *p, const char *fname)
         free(syms[i]);
     }
 
-    FILE *f = fopen(fname, "wb");
-    if (f) {
-        write_soi(f);
-        write_app0(f);
-        write_dqt(0, y_quant, f);
-        write_dqt(1, uv_quant, f);
-        write_sof(p->height, p->width, f, virt, horiz);
-        write_dht(0, 0, y_dc_count, y_dc_sym, f);
-        write_dht(0, 1, y_ac_count, y_ac_sym, f);
-        write_dht(1, 0, uv_dc_count, uv_dc_sym, f);
-        write_dht(1, 1, uv_ac_count, uv_ac_sym, f);
-        write_sos(f);
-        write_compress_data(hdec->v->start, hdec->v->len, f);
-        write_eoi(f);
-    }
-    if (!file_encode_finish(f, fname, f && !ferror(f))) {
-        VERR(jpg, "cannot write %s", fname);
-    }
+    write_soi(f);
+    write_app0(f);
+    write_dqt(0, y_quant, f);
+    write_dqt(1, uv_quant, f);
+    write_sof(im->height, im->width, f, virt, horiz);
+    write_dht(0, 0, y_dc_count, y_dc_sym, f);
+    write_dht(0, 1, y_ac_count, y_ac_sym, f);
+    write_dht(1, 0, uv_dc_count, uv_dc_sym, f);
+    write_dht(1, 1, uv_ac_count, uv_ac_sym, f);
+    write_sos(f);
+    write_compress_data(hdec->v->start, hdec->v->len, f);
+    write_eoi(f);
     huffman_codec_free(hdec);
+    return ferror(f) ? -EIO : 0;
 }
 
 static struct file_ops jpg_ops = {

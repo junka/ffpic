@@ -576,43 +576,30 @@ static uint8_t *alloc_bmp_with_head(uint32_t w, uint32_t h)
     return d_ptr;
 }
 
-void
-BMP_encode(struct pic *p, const char * fname)
+static int
+BMP_encode(const struct enc_image *im, FILE *f)
 {
-    if (p->width <= 0 || p->height <= 0 ||
-        (uint64_t)p->width * p->height * 4 > UINT32_MAX - 54) {
-        VERR(bmp, "%dx%d does not fit a BMP", p->width, p->height);
-        return;
+    if ((uint64_t)im->width * im->height * 4 > UINT32_MAX - 54) {
+        VERR(bmp, "%dx%d does not fit a BMP", im->width, im->height);
+        return -EINVAL;
     }
     // the header written below is always 32bpp, whatever the decoder held
-    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
-                                 p->format);
-    if (!bgra) {
-        VERR(bmp, "cannot encode pixel format 0x%x", (unsigned)p->format);
-        return;
-    }
-    size_t pitch = (size_t)p->width * 4;
-    uint8_t *data = alloc_bmp_with_head(p->width, p->height);
+    size_t pitch = (size_t)im->width * 4;
+    uint8_t *data = alloc_bmp_with_head(im->width, im->height);
     if (!data) {
-        VERR(bmp, "out of memory for %dx%d", p->width, p->height);
-        free(bgra);
-        return;
+        return -ENOMEM;
     }
-    size_t file_length = 54 + pitch * p->height;
+    size_t file_length = 54 + pitch * im->height;
     uint8_t *out = data + 54;
 
-    for (int i = 0; i < p->height; i++) {
+    for (int i = 0; i < im->height; i++) {
         // a positive height means the rows are stored bottom up
-        memcpy(out + (size_t)(p->height - 1 - i) * pitch,
-               bgra + (size_t)i * pitch, pitch);
+        memcpy(out + (size_t)(im->height - 1 - i) * pitch,
+               im->bgra + (size_t)i * pitch, pitch);
     }
-    FILE *fd = fopen(fname, "wb");
-    int ok = fd && fwrite(data, file_length, 1, fd) == 1;
-    if (!file_encode_finish(fd, fname, ok)) {
-        VERR(bmp, "cannot write %s", fname);
-    }
+    int rc = fwrite(data, file_length, 1, f) == 1 ? 0 : -EIO;
     free(data);
-    free(bgra);
+    return rc;
 }
 
 static struct file_ops bmp_ops = {

@@ -87,13 +87,17 @@ int main(int argc, char *argv[])
     }
     printf("find codec for %s\n", codec);
     snprintf(newfile, 128, "%s_transcode.%s", filename, tops->name);
-    tops->encode(p, newfile);
-    printf("trancode to file %s\n", newfile);
+    int rc = file_encode(tops, p, newfile);
+    if (rc == 0) {
+        printf("trancode to file %s\n", newfile);
+    } else {
+        printf("cannot transcode to %s\n", newfile);
+    }
 
     file_free(ops, p);
     file_ops_deinit();
 #ifndef NDEBUG
     vlog_uninit();
 #endif
-    return 0;
+    return rc == 0 ? 0 : -1;
 }

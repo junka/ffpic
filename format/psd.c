@@ -367,21 +367,16 @@ psd_put_be(uint8_t *d, uint32_t v, int bytes)
  * straight alpha and one layer carrying the same pixels (see below).
  * Channels are stored as planes, PackBits compressed unless that comes
  * out larger than raw. */
-static void
-PSD_encode(struct pic *p, const char *fname)
+static int
+PSD_encode(const struct enc_image *im, FILE *f)
 {
-    if (p->width <= 0 || p->height <= 0 || p->width > 30000 || p->height > 30000) {
-        VERR(psd, "%dx%d: PSD pictures are at most 30000x30000", p->width,
-             p->height);
-        return;
+    if (im->width > 30000 || im->height > 30000) {
+        VERR(psd, "%dx%d: PSD pictures are at most 30000x30000", im->width,
+             im->height);
+        return -EINVAL;
     }
-    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
-                                 p->format);
-    if (!bgra) {
-        VERR(psd, "cannot encode pixel format 0x%x", (unsigned)p->format);
-        return;
-    }
-    size_t w = (size_t)p->width, h = (size_t)p->height, npx = w * h;
+    const uint8_t *bgra = im->bgra;
+    size_t w = (size_t)im->width, h = (size_t)im->height, npx = w * h;
     int nchan = 3;
     for (size_t i = 0; i < npx; i++) {
         if (bgra[4 * i + 3] != 0xFF) {
@@ -394,9 +389,8 @@ PSD_encode(struct pic *p, const char *fname)
     uint8_t *planes = malloc(npx * nchan);
     uint8_t *packed = malloc(nrows * row_cap);
     uint8_t *counts = malloc(nrows * 2);
-    FILE *f = NULL;
+    int rc = -ENOMEM;
     if (!planes || !packed || !counts) {
-        VERR(psd, "out of memory for %zux%zu", w, h);
         goto out;
     }
     /* R, G, B(, A) planes from B,G,R,A pixels */
@@ -445,6 +439,7 @@ PSD_encode(struct pic *p, const char *fname)
             chan_len[i] = 2 + (rle ? h * 2 + chan_packed[c] : npx);
             if (chan_len[i] > UINT32_MAX || info_len > UINT32_MAX - chan_len[i]) {
                 VERR(psd, "%zux%zu is too large for a layer", w, h);
+                rc = -EINVAL;
                 goto out;
             }
             psd_put_be(rec + 18 + i * 6, (uint32_t)(c == 3 ? 0xFFFF : c), 2);
@@ -461,15 +456,11 @@ PSD_encode(struct pic *p, const char *fname)
         info_len += info_len & 1;       /* padded to an even length */
         if (info_len > UINT32_MAX - 8) {
             VERR(psd, "%zux%zu is too large for a layer", w, h);
+            rc = -EINVAL;
             goto out;
         }
     }
 
-    f = fopen(fname, "wb");
-    if (!f) {
-        VERR(psd, "cannot write %s", fname);
-        goto out;
-    }
     int ok = fwrite(hdr, sizeof(hdr), 1, f) == 1;
     uint8_t word[4];
     if (nchan == 4) {
@@ -515,14 +506,12 @@ PSD_encode(struct pic *p, const char *fname)
     } else if (ok) {
         ok = fwrite(planes, npx * nchan, 1, f) == 1;
     }
-    if (!file_encode_finish(f, fname, ok)) {
-        VERR(psd, "short write to %s", fname);
-    }
+    rc = ok ? 0 : -EIO;
 out:
     free(planes);
     free(packed);
     free(counts);
-    free(bgra);
+    return rc;
 }
 
 static struct file_ops psd_ops = {

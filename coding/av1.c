@@ -318,6 +318,11 @@ static int
 parse_sequence_header(struct av1_bits *b, struct av1_frame *f)
 {
     f->profile = av1_bits_get(b, 3);
+    /* seq_profile 3..7 are reserved (spec 6.4.1); color_config would leave
+     * BitDepth unset for them */
+    if (f->profile > 2) {
+        return -EINVAL;
+    }
     f->still_picture = av1_bits_bit(b);
     f->reduced_still_picture_header = av1_bits_bit(b);
 

@@ -348,9 +348,8 @@ read_image_data(TIFF *t, FILE *f)
                  t->ifd[n].width, t->ifd[n].height);
             continue;
         }
-        int width = ((t->ifd[n].width + 3) >> 2) << 2;
         int height = t->ifd[n].height;
-        int pitch = ((width * 32 + 32 - 1) >> 5) << 2;
+        int pitch = pic_pitch(t->ifd[n].width, 32, 4);
         if(t->ifd[n].data == NULL) {
             // strips may leave gaps in the pixel buffer
             t->ifd[n].data = calloc(1, (size_t)pitch * height);
@@ -472,7 +471,7 @@ TIFF_load(const char *filename, int skip_flag UNUSED)
      * pitch; the picture is as wide as the IFD says */
     p->width = t->ifd[0].width;
     p->height = t->ifd[0].height;
-    p->pitch = ((((t->ifd[0].width + 3) >> 2) << 2) * p->depth + 31) >> 5 << 2;
+    p->pitch = pic_pitch(t->ifd[0].width, p->depth, 4);
     p->pixels = t->ifd[0].data;
     p->format = CS_PIXELFORMAT_RGB888;
     return p;

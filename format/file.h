@@ -61,6 +61,16 @@ void pic_free(struct pic *p);
 
 struct pic *pic_ref(struct pic *p);
 
+/* Bytes per row of width pixels at depth bits: the width rounded up to a
+ * multiple of align_px pixels, the row to whole 32 bit words.  A negative
+ * errno when the row does not fit an int. */
+int pic_pitch(int width, int depth, int align_px);
+
+/* Set p->pitch for p->width x p->height at p->depth with pic_pitch() and
+ * return a zeroed buffer of p->height rows, or NULL.  The caller decides
+ * who owns it; p->pixels is not touched. */
+void *pic_alloc_pixels(struct pic *p, int align_px);
+
 void file_ops_register(struct file_ops *ops);
 
 struct file_ops* file_probe(const char *filename);

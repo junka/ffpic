@@ -106,7 +106,7 @@ read_pgm_bin_data(PNM* m, FILE *f)
         return;
     }
     int i =0 , j =0;
-    int pitch = ((m->width * 32 + 31) >> 5) << 2;
+    int pitch = pic_pitch(m->width, 32, 1);
     while(!feof(f)) {
         uint8_t c = fgetc(f);
         m->data[j * pitch + 4 * i + 2] = c;
@@ -130,7 +130,7 @@ read_pbm_bin_data(PNM* m, FILE *f)
     fseek(f, 0, SEEK_END);
     int last = ftell(f);
     fseek(f, off, SEEK_SET);
-    int pitch = ((m->width * 32 + 31) >> 5) << 2;
+    int pitch = pic_pitch(m->width, 32, 1);
     int bytesperrow = (m->width + 7) / 8;
     if (last - off < bytesperrow * m->height) {
         printf("corrupt file size \n");
@@ -177,7 +177,7 @@ static void
 read_pbm_ascii_data(PNM *m, FILE *f)
 {
     int i = 0, j = 0;
-    int pitch = ((m->width * 32 + 31) >> 5) << 2;
+    int pitch = pic_pitch(m->width, 32, 1);
     while(!feof(f)) {
         int c = read_ascii_one(f);
         if (c == 0) {
@@ -200,7 +200,7 @@ static void
 read_pgm_ascii_data(PNM *m, FILE *f)
 {
     int i = 0, j = 0;
-    int pitch = ((m->width * 32 + 31) >> 5) << 2;
+    int pitch = pic_pitch(m->width, 32, 1);
     while(!feof(f)) {
         int grey = read_int_till_delimeter(f);
         m->data[j * pitch + i * 4 + 2] = grey;
@@ -221,7 +221,7 @@ static void
 read_ppm_ascii_data(PNM *m, FILE *f)
 {
     int i = 0, j = 0;
-    int pitch = ((m->width * 32 + 31) >> 5) << 2;
+    int pitch = pic_pitch(m->width, 32, 1);
     while (!feof(f)) {
         read_skip_comments_line(f);
         fseek(f, -1, SEEK_CUR);
@@ -332,7 +332,7 @@ read_pam_data(PNM *m, FILE *f)
     }
     int bps = maxval > 255 ? 2 : 1;
     size_t row_len = (size_t)m->width * depth * bps;
-    int pitch = m->width * 4;
+    int pitch = pic_pitch(m->width, 32, 1);
     uint8_t *row = malloc(row_len);
     for (int y = 0; row && y < m->height; y++) {
         if (fread(row, row_len, 1, f) != 1) {
@@ -411,9 +411,8 @@ PNM_load(const char *filename, int skip_flag UNUSED)
     p->width = m->width;
     p->height = m->height;
     p->depth = 32;
-    p->pitch = ((p->width * p->depth + p->depth - 1) >> 5) << 2;
     // the readers below fill only the 3 color bytes of each pixel
-    m->data = calloc(1, (size_t)p->pitch * p->height);
+    m->data = pic_alloc_pixels(p, 1);
     if (!m->data) {
         fclose(f);
         pic_free(p);

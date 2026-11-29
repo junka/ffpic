@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,6 +224,30 @@ struct pic *pic_alloc(size_t size)
     p->pic = calloc(1, size);
     p->refcnt = 0;
     return p;
+}
+
+int
+pic_pitch(int width, int depth, int align_px)
+{
+    if (width <= 0 || depth <= 0 || align_px <= 0) {
+        return -EINVAL;
+    }
+    uint64_t w = ((uint64_t)width + align_px - 1) / align_px * align_px;
+    uint64_t pitch = (w * depth + 31) / 32 * 4;
+    return pitch > INT_MAX ? -EOVERFLOW : (int)pitch;
+}
+
+void *
+pic_alloc_pixels(struct pic *p, int align_px)
+{
+    int pitch = pic_pitch(p->width, p->depth, align_px);
+
+    if (pitch < 0 || p->height <= 0 ||
+        (uint64_t)pitch * (uint64_t)p->height > SIZE_MAX) {
+        return NULL;
+    }
+    p->pitch = pitch;
+    return calloc((size_t)p->height, (size_t)pitch);
 }
 
 struct pic *pic_ref(struct pic * p)

@@ -304,8 +304,7 @@ EXR_load(const char* filename, int skip_flag UNUSED)
     p->width = (int)width;
     p->height = (int)height;
     p->depth = 32;
-    p->pitch = p->width * 4;
-    e->data = malloc((size_t)p->pitch * p->height);
+    e->data = pic_alloc_pixels(p, 1);
     uint32_t nblocks = (uint32_t)((height + lines - 1) / lines);
     offset = malloc(sizeof(uint64_t) * nblocks);
     block = malloc(line_bytes * lines);

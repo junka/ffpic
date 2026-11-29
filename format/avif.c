@@ -763,9 +763,8 @@ avif_decode_moov_track(FILE *f, struct moov_box *moov, struct pic **first_pic_ou
         p->width = img.width;
         p->height = img.height;
         p->depth = wide ? 64 : 32;
-        p->pitch = ((p->width + 15) >> 4) * 16 * (p->depth >> 3);
         p->format = wide ? CS_PIXELFORMAT_BGRA64 : CS_PIXELFORMAT_BGRA_BYTES;
-        p->pixels = malloc((size_t)p->pitch * p->height);
+        p->pixels = pic_alloc_pixels(p, 16);
         if (!p->pixels) {
             pic_free(p);
             av1_image_free(&img);
@@ -1058,9 +1057,8 @@ avif_pack_image(AVIF *h, struct pic *p, uint32_t color_id,
     p->width = img->width;
     p->height = img->height;
     p->depth = wide ? 64 : 32;
-    p->pitch = ((p->width + 15) >> 4) * 16 * (p->depth >> 3);
     p->format = wide ? CS_PIXELFORMAT_BGRA64 : CS_PIXELFORMAT_BGRA_BYTES;
-    p->pixels = malloc((size_t)p->pitch * p->height);
+    p->pixels = pic_alloc_pixels(p, 16);
     if (p->pixels) {
         struct cs_profile *cp;
 
@@ -1410,11 +1408,9 @@ avif_decode_overlay_item(AVIF *h, FILE *f, uint64_t file_size, uint32_t id,
             out->width = (int)ov.width;
             out->height = (int)ov.height;
             out->depth = cp->depth;
-            out->pitch = ((out->width + 15) >> 4) * 16 *
-                         (out->depth >> 3);
             out->format = out->depth > 32 ? CS_PIXELFORMAT_BGRA64
                                           : CS_PIXELFORMAT_BGRA_BYTES;
-            out->pixels = calloc(1, (size_t)out->pitch * out->height);
+            out->pixels = pic_alloc_pixels(out, 16);
             if (!out->pixels) {
                 AVIF_free(cp);
                 goto fail;
@@ -1736,7 +1732,8 @@ AVIF_load(const char *filename, int skip_flag UNUSED)
         p->width = p->height = 0;
     }
     p->depth = 32;
-    p->pitch = ((((p->width + 15) >> 4) * 16 * p->depth + p->depth - 1) >> 5) << 2;
+    /* a container without a usable ispe still yields a 0x0 picture */
+    p->pitch = p->width > 0 ? pic_pitch(p->width, p->depth, 16) : 0;
     p->pixels = calloc(1, (size_t)p->pitch * p->height);
     p->format = CS_PIXELFORMAT_BGRA_BYTES;
     if (h->items) {

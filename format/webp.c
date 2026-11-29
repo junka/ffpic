@@ -2285,9 +2285,9 @@ WEBP_load(const char *filename, int skip_flag UNUSED)
          * macroblock pitch below describes the lossy layout and would make
          * every consumer that walks the rows read past the end of that
          * buffer as soon as the width is not a multiple of 16. */
-        p->pitch = p->width * 4;
+        p->pitch = pic_pitch(p->width, 32, 1);
     } else {
-        p->pitch = ((((p->width + 15) >> 4) * 16 * p->depth + p->depth - 1) >> 5) << 2;
+        p->pitch = pic_pitch(p->width, p->depth, 16);
     }
     VDBG(webp, "decoded with width %d, pitch %d\n", p->width, p->pitch);
     /* The container may carry a canvas (VP8X) that disagrees with the frame

@@ -272,13 +272,11 @@ heif_pic_alloc(int width, int height, int bits)
         return NULL;
     }
     struct pic *p = pic_alloc(sizeof(HEIF));
-    int alloc_w = ((width + 3) >> 2) << 2;
     p->width = width;
     p->height = height;
     p->depth = bits;
-    p->pitch = ((alloc_w + 15) >> 4) * 16 * (p->depth >> 3);
-    /* the width is padded to a multiple of four, so zero the padding too */
-    p->pixels = calloc(1, (size_t)p->pitch * p->height);
+    /* the padding is zeroed too */
+    p->pixels = pic_alloc_pixels(p, 16);
     p->format = bits > 32 ? CS_PIXELFORMAT_BGRA64
                             : CS_PIXELFORMAT_BGRA_BYTES;
     if (!p->pixels) {
@@ -1389,7 +1387,6 @@ HEIF_load(const char *filename, int skip_flag)
         return NULL;
     }
 
-    int alloc_w = ((p->width + 3) >> 2) << 2;
     p->depth = 32;
     if (media_image_has_primary(h)) {
         uint32_t pid = media_image_primary_id(h);
@@ -1399,8 +1396,7 @@ HEIF_load(const char *filename, int skip_flag)
                         : heif_grid_output_bits(h, pid);
     }
     /* width is the display width; only the pitch is aligned */
-    p->pitch = ((alloc_w + 15) >> 4) * 16 * (p->depth >> 3);
-    p->pixels = calloc(1, (size_t)p->pitch * p->height);
+    p->pixels = pic_alloc_pixels(p, 16);
     p->format = p->depth > 32 ? CS_PIXELFORMAT_BGRA64
                               : CS_PIXELFORMAT_BGRA_BYTES;
     media_image_collect_metadata(

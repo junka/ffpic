@@ -89,7 +89,7 @@ read_color_map(TGA *t, FILE *f)
 static void 
 read_uncompress_data(TGA *t, FILE *f)
 {
-    int pitch = (((((t->head.width + 3) >> 2) << 2) * 32 + 32 - 1) >> 5) << 2;
+    int pitch = pic_pitch(t->head.width, 32, 4);
     if (t->head.image_type == IMAGE_UNCONPRESS_RGB) {
         for (int i = t->head.height-1; i >= 0; i --) {
             if (t->head.bits_depth >16) { //24, 32
@@ -129,7 +129,7 @@ read_compress_data(TGA *t, FILE *f)
     uint32_t vl;
     int rl = 0;
     int raw = 0;
-    int pitch = (((((t->head.width + 3) >> 2) << 2) * 32 + 32 - 1) >> 5) << 2;
+    int pitch = pic_pitch(t->head.width, 32, 4);
     if (t->head.image_type == IMAGE_RLE_RGB) {
         for (int i = t->head.height - 1; i >= 0; i --) {
             for (int j = 0; j < t->head.width; j ++) {
@@ -182,11 +182,10 @@ TGA_load(const char *filename, int skip_flag UNUSED)
      * picture is as wide as the header says */
     p->width = t->head.width;
     p->height = t->head.height;
-    p->pitch = ((((t->head.width + 3) >> 2) << 2) * p->depth + 31) >> 5 << 2;
     p->left = t->head.xstart;
     p->top = t->head.ystart;
     // the readers below fill only the 3 color bytes of each pixel
-    t->data = calloc(1, (size_t)p->height * p->pitch);
+    t->data = pic_alloc_pixels(p, 4);
     if (!t->data) {
         fclose(f);
         pic_free(p);

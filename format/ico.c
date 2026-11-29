@@ -216,7 +216,7 @@ ICO_load(const char *filename, int skip_flag UNUSED)
             p->width = w;
             p->height = h;
             p->depth = 32;
-            p->pitch = w * 4;
+            p->pitch = pic_pitch(w, 32, 1);
             p->pixels = img->data;
             p->format = CS_PIXELFORMAT_BGRA_BYTES;
         }

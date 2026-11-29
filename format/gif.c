@@ -538,8 +538,7 @@ pic_new_fullcanvas(int w, int h)
     struct pic *p = pic_alloc(sizeof(void*));
     free(p->pic); p->pic = NULL;
     p->width = w; p->height = h; p->depth = 32;
-    p->pitch = ((w * 32 + 31) >> 5) << 2;   /* 32-byte aligned */
-    p->pixels = calloc((size_t)p->pitch * h, 1);
+    p->pixels = pic_alloc_pixels(p, 1);
     /* the canvas holds B,G,R,A bytes; BGRA8888 names a packed word from
      * its high bits down, which is those bytes reversed on little endian */
     p->format = CS_PIXELFORMAT_BGRA_BYTES;

@@ -277,7 +277,7 @@ PSD_load(const char* filename, int skip_flag UNUSED)
     p->width = (int)s->h.width;
     p->height = (int)s->h.height;
     p->depth = 32;
-    p->pitch = p->width * 4;
+    p->pitch = pic_pitch(p->width, 32, 1);
     p->format = CS_PIXELFORMAT_BGRA_BYTES;
     p->pixels = s->data;
     return p;

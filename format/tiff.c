@@ -315,9 +315,13 @@ read_strip(struct tiff_file_directory *ifd, int id, FILE *f)
         for (uint32_t j = 0; j < ifd->width; j ++) {
             const uint8_t *s = src + (size_t)j * spp;
             uint8_t *d = dst + (size_t)j * 4;
-            if (ifd->metric == METRIC_RGB) {
-                for (uint32_t k = 0; k < spp; k ++) {
-                    d[spp - k - 1] = s[k];
+            if (ifd->metric == METRIC_RGB && spp >= 3) {
+                /* stored R,G,B(,A); the buffer is B,G,R,X */
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                if (spp == 4) {
+                    d[3] = s[3];
                 }
             } else if (ifd->metric == METRIC_BlackIsZero && spp == 1) {
                 d[0] = d[1] = d[2] = s[0];
@@ -523,12 +527,222 @@ TIFF_info(FILE *f, struct pic* p)
     fprintf(f, "\n");
 }
 
+/* ------------------------------------------------------------ encoder */
+
+struct tiff_wbuf {
+    uint8_t *p;
+    size_t n, cap;
+};
+
+static int
+tw_reserve(struct tiff_wbuf *w, size_t more)
+{
+    if (w->n + more <= w->cap) {
+        return 0;
+    }
+    size_t cap = w->cap ? w->cap : 4096;
+    while (cap < w->n + more) {
+        cap *= 2;
+    }
+    uint8_t *p = realloc(w->p, cap);
+    if (!p) {
+        return -1;
+    }
+    w->p = p;
+    w->cap = cap;
+    return 0;
+}
+
+static void
+tw_put16(uint8_t *d, uint32_t v)
+{
+    d[0] = (uint8_t)v;
+    d[1] = (uint8_t)(v >> 8);
+}
+
+static void
+tw_put32(uint8_t *d, uint32_t v)
+{
+    tw_put16(d, v & 0xFFFF);
+    tw_put16(d + 2, v >> 16);
+}
+
+/* one IFD entry; a value of at most 4 bytes is stored in the entry, a
+ * longer one at ext, which the caller has already written */
+static void
+tw_entry(uint8_t *e, uint16_t tag, uint16_t type, uint32_t num, uint32_t val)
+{
+    tw_put16(e, tag);
+    tw_put16(e + 2, type);
+    tw_put32(e + 4, num);
+    if (type == TAG_SHORT && num == 1) {
+        tw_put32(e + 8, val & 0xFFFF);
+    } else {
+        tw_put32(e + 8, val);
+    }
+}
+
+/* Write a little-endian baseline TIFF: 8 bit RGB (RGBA with unassociated
+ * alpha when some pixel is translucent), chunky, LZW compressed with the
+ * horizontal predictor, in strips of about 8 KiB as libtiff writes them. */
+static void
+TIFF_encode(struct pic *p, const char *fname)
+{
+    if (p->width <= 0 || p->height <= 0) {
+        return;
+    }
+    uint8_t *bgra = cs_to_bgra32(p->pixels, p->width, p->height, p->pitch,
+                                 p->format);
+    if (!bgra) {
+        VERR(tiff, "cannot encode pixel format 0x%x", (unsigned)p->format);
+        return;
+    }
+    const uint32_t w = (uint32_t)p->width, h = (uint32_t)p->height;
+    uint32_t spp = 3;
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+        if (bgra[4 * i + 3] != 0xFF) {
+            spp = 4;
+            break;
+        }
+    }
+    size_t row_len = (size_t)w * spp;
+    uint32_t rps = (uint32_t)(8192 / row_len);
+    rps = rps < 1 ? 1 : rps > h ? h : rps;
+    uint32_t nstrips = (h + rps - 1) / rps;
+    size_t strip_raw = row_len * rps;
+    if (strip_raw > (1u << 30)) {
+        VERR(tiff, "rows of %u pixels are too wide", w);
+        free(bgra);
+        return;
+    }
+    uint32_t *offs = calloc(nstrips, sizeof(uint32_t));
+    uint32_t *cnts = calloc(nstrips, sizeof(uint32_t));
+    uint8_t *raw = malloc(strip_raw);
+    size_t zcap = strip_raw * 3 / 2 + 16;
+    struct tiff_wbuf out = {NULL, 0, 0};
+    int ok = offs && cnts && raw && tw_reserve(&out, 8) == 0;
+    if (ok) {
+        memcpy(out.p, "II*\0\0\0\0\0", 8);    /* IFD offset patched below */
+        out.n = 8;
+    }
+
+    for (uint32_t s = 0; ok && s < nstrips; s++) {
+        uint32_t y0 = s * rps, rows = h - y0 < rps ? h - y0 : rps;
+        for (uint32_t y = 0; y < rows; y++) {
+            const uint8_t *src = bgra + (size_t)(y0 + y) * w * 4;
+            uint8_t *d = raw + (size_t)y * row_len;
+            for (uint32_t x = 0; x < w; x++, src += 4, d += spp) {
+                d[0] = src[2];
+                d[1] = src[1];
+                d[2] = src[0];
+                if (spp == 4) {
+                    d[3] = src[3];
+                }
+            }
+            /* predictor 2: each sample minus the same sample to its left,
+             * from the right so the left values are still the originals */
+            d = raw + (size_t)y * row_len;
+            for (size_t i = row_len - 1; i >= spp; i--) {
+                d[i] = (uint8_t)(d[i] - d[i - spp]);
+            }
+        }
+        if (out.n > UINT32_MAX - zcap || tw_reserve(&out, zcap) != 0) {
+            ok = 0;
+            break;
+        }
+        int z = lzw_encode_tiff(raw, (int)(row_len * rows), out.p + out.n,
+                                (int)zcap);
+        if (z < 0) {
+            ok = 0;
+            break;
+        }
+        offs[s] = (uint32_t)out.n;
+        cnts[s] = (uint32_t)z;
+        out.n += (size_t)z;
+        out.n += out.n & 1;    /* keep the next value word aligned */
+    }
+
+    /* the out-of-line values: BitsPerSample, the resolutions and, for more
+     * than one strip, the offsets and byte counts */
+    enum { NTAGS_MAX = 15 };
+    size_t ext = (size_t)spp * 2 + 8 + (nstrips > 1 ? (size_t)nstrips * 8 : 0);
+    if (ok && (tw_reserve(&out, ext + 2 + NTAGS_MAX * 12 + 4) != 0 ||
+               out.n + ext + 2 + NTAGS_MAX * 12 + 4 > UINT32_MAX)) {
+        ok = 0;
+    }
+    if (ok) {
+        uint32_t bps_at = (uint32_t)out.n;
+        for (uint32_t i = 0; i < spp; i++) {
+            tw_put16(out.p + out.n, 8);
+            out.n += 2;
+        }
+        uint32_t res_at = (uint32_t)out.n;
+        tw_put32(out.p + out.n, 72);
+        tw_put32(out.p + out.n + 4, 1);
+        out.n += 8;    /* X and Y resolution share the one 72/1 */
+        uint32_t offs_at = offs[0], cnts_at = cnts[0];
+        if (nstrips > 1) {
+            offs_at = (uint32_t)out.n;
+            for (uint32_t i = 0; i < nstrips; i++, out.n += 4) {
+                tw_put32(out.p + out.n, offs[i]);
+            }
+            cnts_at = (uint32_t)out.n;
+            for (uint32_t i = 0; i < nstrips; i++, out.n += 4) {
+                tw_put32(out.p + out.n, cnts[i]);
+            }
+        }
+
+        tw_put32(out.p + 4, (uint32_t)out.n);
+        uint8_t *ifd = out.p + out.n;
+        uint8_t *e = ifd + 2;
+        /* entries in ascending tag order, as TIFF requires */
+        tw_entry(e, TID_IMAGEWIDTH, TAG_LONG, 1, w), e += 12;
+        tw_entry(e, TID_IMAGEHEIGHT, TAG_LONG, 1, h), e += 12;
+        tw_entry(e, TID_BITSPERSAMPLE, TAG_SHORT, spp, bps_at), e += 12;
+        tw_entry(e, TID_COMPRESSION, TAG_SHORT, 1, COMPRESSION_LZW), e += 12;
+        tw_entry(e, TID_PHOTOMETRICINTERPRETATION, TAG_SHORT, 1, METRIC_RGB), e += 12;
+        tw_entry(e, TID_STRIPOFFSETS, TAG_LONG, nstrips, offs_at), e += 12;
+        tw_entry(e, TID_SAMPLESPERPIXEL, TAG_SHORT, 1, spp), e += 12;
+        tw_entry(e, TID_ROWSPERSTRIP, TAG_LONG, 1, rps), e += 12;
+        tw_entry(e, TID_STRIPBYTECOUNTS, TAG_LONG, nstrips, cnts_at), e += 12;
+        tw_entry(e, TID_XRESOLUTION, TAG_RATIONAL, 1, res_at), e += 12;
+        tw_entry(e, TID_YRESOLUTION, TAG_RATIONAL, 1, res_at), e += 12;
+        tw_entry(e, TID_PLANARCONFIGURATION, TAG_SHORT, 1, 1), e += 12;
+        tw_entry(e, TID_RESOLUTION_UNIT, TAG_SHORT, 1, 2), e += 12;
+        tw_entry(e, TID_PREDICTOR, TAG_SHORT, 1, 2), e += 12;
+        if (spp == 4) {
+            /* 2: unassociated alpha */
+            tw_entry(e, TID_EXTRASAMPLES, TAG_SHORT, 1, 2), e += 12;
+        }
+        tw_put16(ifd, (uint32_t)((e - ifd - 2) / 12));
+        tw_put32(e, 0);    /* no next IFD */
+        out.n = (size_t)(e + 4 - out.p);
+    }
+
+    FILE *f = ok ? fopen(fname, "wb") : NULL;
+    if (!f) {
+        VERR(tiff, "cannot write %s", fname);
+    } else {
+        if (fwrite(out.p, out.n, 1, f) != 1) {
+            VERR(tiff, "short write to %s", fname);
+        }
+        fclose(f);
+    }
+    free(out.p);
+    free(raw);
+    free(offs);
+    free(cnts);
+    free(bgra);
+}
+
 static struct file_ops tiff_ops = {
     .name = "TIFF",
+    .alias = "TIF",
     .probe = TIFF_probe,
     .load = TIFF_load,
     .free = TIFF_free,
     .info = TIFF_info,
+    .encode = TIFF_encode,
 };
 
 void 

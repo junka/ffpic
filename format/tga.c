@@ -238,10 +238,51 @@ TGA_info(FILE *f, struct pic* p)
     }
 }
 
-/* Write an uncompressed true-colour TGA (image type 2), rows bottom up as
- * the decoder above expects.  Opaque pictures are stored as 24 bit B,G,R;
- * any translucent pixel switches to 32 bit B,G,R,A with 8 alpha bits.  The
- * TGA 2.0 footer is appended so the file probes as TGA unambiguously. */
+/* RLE one row of n pixels of bpp bytes into out, packets never crossing
+ * the row as TGA 2.0 asks.  A run of two or more equal pixels becomes a
+ * repeat packet, anything else a raw packet; both hold at most 128 pixels.
+ * Returns the bytes written; out needs n * bpp + (n + 127) / 128. */
+static size_t
+tga_rle_row(const uint8_t *row, int n, int bpp, uint8_t *out)
+{
+    size_t o = 0;
+    int x = 0;
+    while (x < n) {
+        int run = 1;
+        while (x + run < n && run < 128 &&
+               !memcmp(row + (size_t)(x + run) * bpp, row + (size_t)x * bpp,
+                       (size_t)bpp)) {
+            run++;
+        }
+        if (run >= 2) {
+            out[o++] = (uint8_t)(0x80 | (run - 1));
+            memcpy(out + o, row + (size_t)x * bpp, (size_t)bpp);
+            o += (size_t)bpp;
+            x += run;
+            continue;
+        }
+        /* raw: up to the next pair of equal pixels */
+        int len = 1;
+        while (x + len < n && len < 128 &&
+               !(x + len + 1 < n &&
+                 !memcmp(row + (size_t)(x + len) * bpp,
+                         row + (size_t)(x + len + 1) * bpp, (size_t)bpp))) {
+            len++;
+        }
+        out[o++] = (uint8_t)(len - 1);
+        memcpy(out + o, row + (size_t)x * bpp, (size_t)len * bpp);
+        o += (size_t)len * bpp;
+        x += len;
+    }
+    return o;
+}
+
+/* Write a true-colour TGA, rows bottom up as the decoder above expects.
+ * Opaque pictures are stored as 24 bit B,G,R; any translucent pixel
+ * switches to 32 bit B,G,R,A with 8 alpha bits.  The pixels are RLE
+ * compressed (type 10) when that comes out smaller, uncompressed (type 2)
+ * otherwise.  The TGA 2.0 footer is appended so the file probes as TGA
+ * unambiguously. */
 static void
 TGA_encode(struct pic *p, const char *fname)
 {
@@ -265,44 +306,55 @@ TGA_encode(struct pic *p, const char *fname)
         }
     }
     size_t row_len = (size_t)p->width * bpp;
-    uint8_t *row = malloc(row_len);
-    FILE *f = row ? fopen(fname, "wb") : NULL;
-    if (!f) {
-        VERR(tga, "cannot write %s", fname);
-        free(row);
+    size_t raw_len = row_len * p->height;
+    size_t rle_cap = raw_len + (size_t)p->height * ((p->width + 127) / 128);
+    uint8_t *raw = malloc(raw_len);
+    uint8_t *rle = malloc(rle_cap);
+    if (!raw || !rle) {
+        free(raw);
+        free(rle);
         free(bgra);
         return;
     }
+    for (int y = 0; y < p->height; y++) {
+        const uint8_t *s = bgra + (size_t)(p->height - 1 - y) * p->width * 4;
+        uint8_t *d = raw + (size_t)y * row_len;
+        for (int x = 0; x < p->width; x++, s += 4, d += bpp) {
+            memcpy(d, s, (size_t)bpp);
+        }
+    }
+    size_t rle_len = 0;
+    for (int y = 0; y < p->height; y++) {
+        rle_len += tga_rle_row(raw + (size_t)y * row_len, p->width, bpp,
+                               rle + rle_len);
+    }
+    int use_rle = rle_len < raw_len;
+
     struct tga_header h;
     memset(&h, 0, sizeof(h));
-    h.image_type = IMAGE_UNCONPRESS_RGB;
+    h.image_type = use_rle ? IMAGE_RLE_RGB : IMAGE_UNCONPRESS_RGB;
     h.width = (uint16_t)p->width;
     h.height = (uint16_t)p->height;
     h.bits_depth = (uint8_t)(bpp * 8);
     h.descriptor = bpp == 4 ? 8 : 0;    /* alpha bits; origin bottom left */
-    int ok = fwrite(&h, sizeof(h), 1, f) == 1;
-    for (int y = p->height - 1; ok && y >= 0; y--) {
-        const uint8_t *s = bgra + (size_t)y * p->width * 4;
-        if (bpp == 4) {
-            memcpy(row, s, row_len);
-        } else {
-            for (int x = 0; x < p->width; x++, s += 4) {
-                row[3 * x] = s[0];
-                row[3 * x + 1] = s[1];
-                row[3 * x + 2] = s[2];
-            }
-        }
-        ok = fwrite(row, row_len, 1, f) == 1;
-    }
     struct tga_footer foot;
     memset(&foot, 0, sizeof(foot));
     memcpy(foot.signature, "TRUEVISION-XFILE", 16);
     foot.end = '.';
-    if (!ok || fwrite(&foot, sizeof(foot), 1, f) != 1) {
-        VERR(tga, "short write to %s", fname);
+
+    FILE *f = fopen(fname, "wb");
+    if (!f) {
+        VERR(tga, "cannot write %s", fname);
+    } else {
+        if (fwrite(&h, sizeof(h), 1, f) != 1 ||
+            fwrite(use_rle ? rle : raw, use_rle ? rle_len : raw_len, 1, f) != 1 ||
+            fwrite(&foot, sizeof(foot), 1, f) != 1) {
+            VERR(tga, "short write to %s", fname);
+        }
+        fclose(f);
     }
-    fclose(f);
-    free(row);
+    free(raw);
+    free(rle);
     free(bgra);
 }
 

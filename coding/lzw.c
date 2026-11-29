@@ -332,3 +332,100 @@ done:
     free(table);
     return pos;
 }
+
+/* ------------------------------------------------------------ encoder */
+
+struct lzw_bits {
+    uint8_t *out;
+    int cap;
+    int pos;
+    uint32_t acc;
+    int nacc;
+};
+
+static int
+lzw_put(struct lzw_bits *b, int code, int nbits)
+{
+    b->acc = (b->acc << nbits) | (uint32_t)code;
+    b->nacc += nbits;
+    while (b->nacc >= 8) {
+        if (b->pos >= b->cap) {
+            return -1;
+        }
+        b->nacc -= 8;
+        b->out[b->pos++] = (uint8_t)(b->acc >> b->nacc);
+    }
+    b->acc &= (1u << b->nacc) - 1;
+    return 0;
+}
+
+/* the dictionary is an open addressed hash of (prefix code, byte) pairs;
+ * 8192 slots keep it under half full at 4094 codes */
+#define LZW_HASH_SIZE 8192
+
+int
+lzw_encode_tiff(const uint8_t *in, int in_len, uint8_t *out, int out_cap)
+{
+    enum { CLEAR = 256, EOI = 257, FIRST = 258, LAST = 4094 };
+    if (!in || !out || in_len < 0 || out_cap <= 0) {
+        return -1;
+    }
+    int32_t *keys = malloc(sizeof(int32_t) * LZW_HASH_SIZE);
+    int16_t *vals = malloc(sizeof(int16_t) * LZW_HASH_SIZE);
+    if (!keys || !vals) {
+        free(keys);
+        free(vals);
+        return -1;
+    }
+    for (int i = 0; i < LZW_HASH_SIZE; i++) {
+        keys[i] = -1;
+    }
+    struct lzw_bits b = {out, out_cap, 0, 0, 0};
+    int nbits = 9, next = FIRST, rc = 0;
+
+    /* a TIFF strip starts with a clear code; the decoder also uses it to
+     * tell this MSB-first, early-change variant from the old one */
+    rc |= lzw_put(&b, CLEAR, nbits);
+    if (in_len > 0) {
+        int w = in[0];
+        for (int i = 1; i < in_len && rc == 0; i++) {
+            int32_t key = (w << 8) | in[i];
+            unsigned h = ((unsigned)key * 2654435761u) >> 19;   /* 13 bits */
+            while (keys[h] != -1 && keys[h] != key) {
+                h = (h + 1) & (LZW_HASH_SIZE - 1);
+            }
+            if (keys[h] == key) {
+                w = vals[h];
+                continue;
+            }
+            rc |= lzw_put(&b, w, nbits);
+            keys[h] = key;
+            vals[h] = (int16_t)next++;
+            /* early change: the decoder adds this entry one code later,
+             * and widens when its table is one short of full */
+            if (next == LAST) {
+                rc |= lzw_put(&b, CLEAR, nbits);
+                for (int k = 0; k < LZW_HASH_SIZE; k++) {
+                    keys[k] = -1;
+                }
+                next = FIRST;
+                nbits = 9;
+            } else if (next == (1 << nbits)) {
+                nbits++;
+            }
+            w = in[i];
+        }
+        rc |= lzw_put(&b, w, nbits);
+        /* account for the entry the decoder adds on this last code */
+        if (++next == (1 << nbits) && nbits < 12) {
+            nbits++;
+        }
+    }
+    rc |= lzw_put(&b, EOI, nbits);
+    if (rc == 0 && b.nacc > 0) {
+        rc |= lzw_put(&b, 0, 8 - b.nacc);
+    }
+    free(keys);
+    free(vals);
+    return rc ? -1 : b.pos;
+}

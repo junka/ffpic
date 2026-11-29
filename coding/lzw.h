@@ -18,6 +18,12 @@ int lzw_decode_gif(int legacy, int code_size, const uint8_t* compressed,
 int lzw_decode_tiff(int legacy, int codesize, const uint8_t *compressed, 
         int compressed_length, uint8_t *out, int out_len);
 
+/* Encode in as one TIFF LZW strip (MSB first, 9..12 bit codes with early
+ * change, starting with a clear code and ending with EOI).  Returns the
+ * number of bytes written, or -1 if out_cap is too small; in_len * 3 / 2 +
+ * 16 is always enough. */
+int lzw_encode_tiff(const uint8_t *in, int in_len, uint8_t *out, int out_cap);
+
 #ifdef __cplusplus
 }
 #endif

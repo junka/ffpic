@@ -14,7 +14,7 @@ void usage(void)
 {
     printf("\tUsage:\n");
     printf("\t transcode [options] original_file\n");
-    printf("\t options = help | codec <bmp|jpg|png|ppm|tga>\n");
+    printf("\t options = help | codec <bmp|jpg|png|ppm|tga|tiff>\n");
 }
 
 int main(int argc, char *argv[])

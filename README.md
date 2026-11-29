@@ -106,6 +106,11 @@ through the `transcode` helper:
 ./transcode --codec gif   some_input.png     # -> some_input.png_transcode.GIF
 ```
 
+HEIF has a container writer but no HEVC encoder yet: `heif_write_still` in `format/heif_write.c`
+wraps an Annex B HEVC intra picture into a HEIF file (`ftyp` `heic`/`heix`, `hvcC` built from the
+VPS/SPS/PPS, `ispe` and `pixi` from the SPS after the conformance crop, an optional `nclx` `colr`,
+the item in `mdat` with 4 byte NAL lengths).
+
 There is no encoder for HEIF, AVIF, WEBP, EXR, JP2, or SVG — those are
 decode-only in this tree.
 

@@ -11,6 +11,7 @@
 
 #include "colorspace.h"
 #include "file.h"
+#include "heif_write.h"
 #include "hevc.h"
 #include "idct.h"
 #include "vlog.h"
@@ -1088,6 +1089,186 @@ test_no_primary_iden(void)
     return rc;
 }
 
+static uint8_t *
+read_whole(const char *path, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return NULL;
+    }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    rewind(f);
+    uint8_t *d = n > 0 ? malloc((size_t)n) : NULL;
+    if (d && fread(d, 1, (size_t)n, f) != (size_t)n) {
+        free(d);
+        d = NULL;
+    }
+    fclose(f);
+    *len = d ? (size_t)n : 0;
+    return d;
+}
+
+static struct pic *
+load_heif(const char *path, struct file_ops **ops)
+{
+    *ops = file_probe(path);
+    if (!*ops || strcmp((*ops)->name, "HEIF")) {
+        printf("%s: not detected as HEIF\n", path);
+        return NULL;
+    }
+    return file_load(*ops, path, 0);
+}
+
+/* heif_write_still wraps an Annex B stream; the .265 files hold the very
+ * NAL units of the matching .heic sample (taken out of its hvcC and item),
+ * so the rewrapped file has to decode to exactly the same pixels. */
+static int
+test_heif_write(void)
+{
+    static const struct {
+        const char *name;
+        int w, h, chroma, depth;
+        const char *brand;
+    } cases[] = {
+        /* x265 with keyint=1 signals Main Intra, a format range
+         * extensions profile, so even the 8 bit 4:2:0 sample is 'heix' */
+        {"hevc_odd", 100, 62, 1, 8, "heix"},           /* conformance crop */
+        {"hevc_tenbit_mono", 96, 96, 0, 10, "heix"},
+    };
+    int rc = 0;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char src[512], orig[512], out[512];
+        snprintf(src, sizeof(src), "%s/%s.265", TEST_DATA_DIR, cases[i].name);
+        snprintf(orig, sizeof(orig), "%s/%s.heic", TEST_DATA_DIR,
+                 cases[i].name);
+        snprintf(out, sizeof(out), "heif_write_%s.heic", cases[i].name);
+
+        size_t len;
+        uint8_t *annexb = read_whole(src, &len);
+        if (!annexb) {
+            printf("%s: cannot read\n", src);
+            return -1;
+        }
+        struct heif_still s = {.annexb = annexb, .annexb_len = len};
+        FILE *f = fopen(out, "wb");
+        int wr = f ? heif_write_still(f, &s) : -errno;
+        if (f) {
+            fclose(f);
+        }
+        free(annexb);
+        if (wr) {
+            printf("%s: heif_write_still failed: %d\n", src, wr);
+            return -1;
+        }
+
+        size_t flen;
+        uint8_t *file = read_whole(out, &flen);
+        if (!file || flen < 24 || memcmp(file + 4, "ftyp", 4) ||
+            memcmp(file + 8, cases[i].brand, 4) ||
+            memcmp(file + 16, "mif1", 4)) {
+            printf("%s: wrong ftyp\n", out);
+            free(file);
+            return -1;
+        }
+        free(file);
+
+        struct file_ops *ops_a, *ops_b;
+        struct pic *a = load_heif(orig, &ops_a);
+        struct pic *b = load_heif(out, &ops_b);
+        if (!a || !b) {
+            printf("%s: did not decode\n", a ? out : orig);
+            rc = -1;
+        } else if (b->width != cases[i].w || b->height != cases[i].h ||
+                   a->width != b->width || a->height != b->height ||
+                   a->pitch != b->pitch || a->format != b->format ||
+                   a->depth != b->depth) {
+            printf("%s: decoded as %dx%d pitch %d, the original %dx%d "
+                   "pitch %d\n", out, b->width, b->height, b->pitch,
+                   a->width, a->height, a->pitch);
+            rc = -1;
+        } else if (memcmp(a->pixels, b->pixels,
+                          (size_t)a->pitch * a->height)) {
+            printf("%s: pixels differ from %s\n", out, orig);
+            rc = -1;
+        }
+        if (a) {
+            file_free(ops_a, a);
+        }
+        if (b) {
+            file_free(ops_b, b);
+        }
+        remove(out);
+        if (rc) {
+            return rc;
+        }
+
+        /* the SPS fields hvcC, ispe and pixi are built from */
+        annexb = read_whole(src, &len);
+        const uint8_t *sps = NULL;
+        size_t sps_len = 0;
+        for (size_t k = 0; annexb && k + 4 < len; k++) {
+            if (annexb[k] == 0 && annexb[k + 1] == 0 && annexb[k + 2] == 1 &&
+                ((annexb[k + 3] >> 1) & 0x3F) == 33) {
+                size_t e = k + 3;
+                while (e + 3 <= len && !(annexb[e] == 0 &&
+                       annexb[e + 1] == 0 && annexb[e + 2] == 1)) {
+                    e++;
+                }
+                sps = annexb + k + 3;
+                sps_len = (e + 3 <= len ? e : len) - (k + 3);
+                break;
+            }
+        }
+        struct heif_sps_info info;
+        if (!sps || heif_parse_sps(sps, sps_len, &info) ||
+            info.width != cases[i].w || info.height != cases[i].h ||
+            info.chroma_format_idc != cases[i].chroma ||
+            info.bit_depth_luma != cases[i].depth ||
+            info.max_sub_layers != 1) {
+            printf("%s: SPS parsed wrong\n", src);
+            free(annexb);
+            return -1;
+        }
+
+        /* no SPS, or a slice that is not IRAP, is not an image item */
+        FILE *nul = tmpfile();
+        uint8_t *bad = malloc(len);
+        if (!nul || !bad) {
+            free(annexb);
+            free(bad);
+            if (nul) {
+                fclose(nul);
+            }
+            return -1;
+        }
+        memcpy(bad, annexb, len);
+        bad[sps - annexb] = (uint8_t)((bad[sps - annexb] & 0x81) | (63 << 1));
+        struct heif_still bs = {.annexb = bad, .annexb_len = len};
+        int no_sps = heif_write_still(nul, &bs);
+        memcpy(bad, annexb, len);
+        for (size_t k = 0; k + 4 < len; k++) {
+            if (bad[k] == 0 && bad[k + 1] == 0 && bad[k + 2] == 1 &&
+                ((bad[k + 3] >> 1) & 0x3F) < 32) {
+                bad[k + 3] = (uint8_t)((bad[k + 3] & 0x81) | (1 << 1));
+                break;
+            }
+        }
+        int trail = heif_write_still(nul, &bs);
+        long wrote = ftell(nul);
+        fclose(nul);
+        free(bad);
+        free(annexb);
+        if (no_sps != -EINVAL || trail != -EINVAL || wrote != 0) {
+            printf("%s: bad streams gave %d, %d, wrote %ld bytes\n", src,
+                   no_sps, trail, wrote);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     vlog_init();
@@ -1112,6 +1293,9 @@ int main(void)
         return -1;
     }
     if (test_real_samples()) {
+        return -1;
+    }
+    if (test_heif_write()) {
         return -1;
     }
     if (test_no_primary_thumbnail()) {

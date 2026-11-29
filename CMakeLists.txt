@@ -118,6 +118,7 @@ list(APPEND FFPIC_FORMART
   "${FFPIC_ROOT}/format/jp2.c"
   "${FFPIC_ROOT}/format/jp2_dec.c"
   "${FFPIC_ROOT}/format/heif.c"
+  "${FFPIC_ROOT}/format/heif_write.c"
   "${FFPIC_ROOT}/format/avif.c"
   "${FFPIC_ROOT}/format/bpg.c")
 

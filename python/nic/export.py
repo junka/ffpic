@@ -10,9 +10,14 @@ dtype: 0 = f32, 1 = i32.  The model id carried in each .nic bitstream is the
 first 8 bytes of SHA-256 over the whole file.
 
 Tensors:
-  meta                 i32 [3]   arch id, N, M
-  <conv>.weight/.bias  f32       OIHW, from g_a, g_s, h_a, h_s
-  <gdn>.beta/.gamma    f32       effective (bounded) values
+  meta                 i32       arch 1: [1, N, M]
+                                 arch 2: [2, N, M, heads, window, ctx, hidden,
+                                          res_blocks, group count, groups...]
+  arch 1: <conv>.weight/.bias f32 OIHW from g_a, g_s, h_a, h_s;
+          <gdn>.beta/.gamma f32, effective (bounded) values
+  arch 2: every parameter outside the entropy models by its PyTorch
+          state_dict name (Conv2d OIHW, Linear out x in, LayerNorm), the
+          window attention bias as <attn>.rel_bias f32 (heads, n, n)
   eb.medians           f32 [N]
   eb.offsets           i32 [N]   first symbol of each channel's table
   eb.cdf_len           i32 [N]   entries per CDF (n + 2)
@@ -30,9 +35,7 @@ import struct
 
 import numpy as np
 import torch
-import torch.nn as nn
 
-from .layers import GDN
 from .model import load_checkpoint
 
 MAGIC = b"NICW"
@@ -59,17 +62,8 @@ def _flat(cdfs):
 def collect(model, tables=None):
     model = copy.deepcopy(model).cpu().eval()
     tables = tables or build_tables(model)
-    out = [("meta", np.array([model.arch_id, model.N, model.M], dtype=np.int32))]
-    for part in ("g_a", "g_s", "h_a", "h_s"):
-        for name, mod in getattr(model, part).named_modules():
-            full = "%s.%s" % (part, name)
-            if isinstance(mod, nn.Conv2d):
-                out.append((full + ".weight", mod.weight.numpy()))
-                out.append((full + ".bias", mod.bias.numpy()))
-            elif isinstance(mod, GDN):
-                beta, gamma = mod.effective()
-                out.append((full + ".beta", beta.numpy()))
-                out.append((full + ".gamma", gamma.numpy()))
+    out = [("meta", np.array(model.meta(), dtype=np.int32))]
+    out += [(n, t.detach().float().numpy()) for n, t in model.export_tensors()]
     eb_len, eb_cdfs = _flat(tables["eb_cdfs"])
     gc_len, gc_cdfs = _flat(tables["gc_cdfs"])
     out += [

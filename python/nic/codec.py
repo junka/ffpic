@@ -6,12 +6,14 @@ Container (big-endian):
   u32 z_len  z rANS stream (z_len bytes)  y rANS stream (rest of the file)
 
 z symbols are coded channel, row, column with the channel's table; y symbols
-in the same order with the table chosen by scale_index().  The picture is
+in the order the model's code_y() visits them, each with the table chosen by
+scale_index() of its predicted scale.  The picture is
 replicate-padded to a multiple of 64 before analysis; the decoder crops.
 
-The decoder recomputes mean and scale from z_hat in floating point.  That is
-only safe on one machine; h_s becomes an integer network before the C
-decoder is expected to interoperate (see README).
+The decoder recomputes mean and scale (from z_hat, and in arch 2 from the
+already decoded y) in floating point.  That is only safe on one machine; the
+networks that feed the scales become integer networks before the C decoder
+is expected to interoperate (see README).
 """
 
 from __future__ import annotations
@@ -31,6 +33,31 @@ from .rans import RansDecoder, RansEncoder
 MAGIC = b"NIC0"
 VERSION = 1
 _HEADER = struct.Struct(">4sB8sIIBI")
+
+
+class _Encoder:
+    """code(): writes q with the tables idx selects, returns q."""
+
+    def __init__(self, tables):
+        self.rans = RansEncoder()
+        self.cdfs, self.offs = tables["gc_cdfs"], tables["gc_offsets"]
+
+    def code(self, q, idx):
+        for s, i in zip(q.long().flatten().tolist(), idx.flatten().tolist()):
+            self.rans.encode(s - int(self.offs[i]), self.cdfs[i])
+        return q
+
+
+class _Decoder:
+    """code(): reads as many symbols as idx has, in the same order."""
+
+    def __init__(self, tables, data):
+        self.rans = RansDecoder(data)
+        self.cdfs, self.offs = tables["gc_cdfs"], tables["gc_offsets"]
+
+    def code(self, q, idx):
+        vals = [self.rans.decode(self.cdfs[i]) + int(self.offs[i]) for i in idx.flatten().tolist()]
+        return torch.tensor(vals, dtype=torch.float32).view(idx.shape)
 
 
 class Codec:
@@ -60,17 +87,12 @@ class Codec:
                     enc.encode(s - off, cdf)
         z_stream = enc.finish()
 
-        mean, scale = m.h_s(z_hat).chunk(2, dim=1)
-        idx = m.gaussian.scale_index(scale)
-        q = torch.round(y - mean)
-        enc = RansEncoder()
-        cdfs, offs = t["gc_cdfs"], t["gc_offsets"]
-        for s, i in zip(q.long().flatten().tolist(), idx.flatten().tolist()):
-            enc.encode(s - int(offs[i]), cdfs[i])
-        y_stream = enc.finish()
+        coder = _Encoder(t)
+        y_hat = m.code_y(y, m.h_s(z_hat), coder)
+        y_stream = coder.rans.finish()
 
         header = _HEADER.pack(MAGIC, VERSION, self.id, w, h, rate_idx, len(z_stream))
-        return header + z_stream + y_stream, self._synthesize(q + mean, h, w)
+        return header + z_stream + y_stream, self._synthesize(y_hat, h, w)
 
     @torch.no_grad()
     def decode(self, data):
@@ -94,13 +116,8 @@ class Codec:
         med = torch.from_numpy(t["eb_medians"]).view(1, -1, 1, 1)
         z_hat = torch.tensor(zs, dtype=torch.float32).view(1, m.N, zh, zw) + med
 
-        mean, scale = m.h_s(z_hat).chunk(2, dim=1)
-        idx = m.gaussian.scale_index(scale).flatten().tolist()
-        dec = RansDecoder(body[z_len:])
-        cdfs, offs = t["gc_cdfs"], t["gc_offsets"]
-        q = [dec.decode(cdfs[i]) + int(offs[i]) for i in idx]
-        q = torch.tensor(q, dtype=torch.float32).view_as(mean)
-        return self._synthesize(q + mean, h, w)
+        y_hat = m.code_y(None, m.h_s(z_hat), _Decoder(t, body[z_len:]))
+        return self._synthesize(y_hat, h, w)
 
     def _synthesize(self, y_hat, h, w):
         x_hat = self.model.g_s(y_hat)[0, :, :h, :w].clamp(0, 1)

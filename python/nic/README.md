@@ -4,24 +4,26 @@ PyTorch training and the reference coder for ffpic's learned image codec.
 No CompressAI: the entropy models, CDF quantisation and rANS coder are written
 here so the C decoder can match them bit for bit.
 
-Stage 0 model: mean-scale hyperprior (Ballé 2018 / Minnen 2018 without the
-autoregressive context), simplified GDN, sub-pixel upsampling.  See `model.py`.
+Two architectures, see `model.py` and "Architectures" below: arch 1 is the
+stage 0 mean-scale hyperprior, arch 2 adds ResNet + Swin transforms and a
+grouped checkerboard ("MTP style") entropy model.  The C decoder in
+`coding/nic.c` reads arch 1 only so far.
 
 ## Files
 
 | File | What it does |
 |:-----|:-------------|
-| `layers.py`   | simplified GDN / IGDN, sub-pixel conv, gradient-preserving lower bound |
+| `layers.py`   | simplified GDN / IGDN, sub-pixel conv, residual bottleneck, Swin window attention block, gradient-preserving lower bound |
 | `entropy.py`  | factorised entropy bottleneck for z, Gaussian conditional for y, integer CDF tables |
 | `rans.py`     | reference rANS (32-bit state, 16-bit frequencies, escape + 4-bit bypass) |
-| `model.py`    | `MeanScaleHyperprior`, checkpoint save / load |
+| `model.py`    | `MeanScaleHyperprior` (arch 1), `GroupedHyperprior` (arch 2), the shared `code_y()` coding path, checkpoints |
 | `data.py`     | random-patch training set, whole-picture evaluation set |
 | `prepare.py`  | builds a training set: JPEG-quality filter, evaluation-set exclusion, near-duplicate removal, random antialiased downscale, covering tiles, flat-tile filter, `manifest.tsv` |
 | `unparquet.py` | extracts the pictures of a parquet file (how ModelScope mirrors Kodak) as PNG, refusing lossy entries |
 | `train.py`    | one rate point: `L = λ·255²·MSE + bpp`, Adam, separate aux optimiser for the z quantiles |
 | `export.py`   | writes the `.bin` weight + table file for the C decoder |
 | `codec.py`    | reference `.nic` encoder / decoder |
-| `selftest.py` | prepare filters, rANS round trip, one training step, encode/decode agreement — no data needed |
+| `selftest.py` | prepare filters, rANS round trip, Swin masks, a training step and encode/decode agreement for both architectures — no data needed |
 
 ## Usage
 
@@ -36,6 +38,7 @@ python3 -m nic.prepare data/train /data/clic /data/div2k --exclude data/kodak --
 
 # 2. one rate point; repeat for each λ
 #    MSE: 0.0018 0.0035 0.0067 0.0130 0.0250 0.0483
+#    --arch grouped (default) or hyperprior
 python3 -m nic.train --train-dir data/train --val-dir data/kodak \
         --lambda 0.0130 --out runs/q4
 
@@ -47,9 +50,14 @@ python3 -m nic.codec decode runs/q4/best.pth kodim01.nic kodim01_dec.png
 
 ## From download to a first model
 
-The first model is DIV2K only, 100k steps at λ = 0.0130, validated on Kodak.
-Both sets come from ModelScope.  On an M5 Max (MPS, batch 16) training runs at
-about 3.1 h per 100k steps.  Peak disk use is about 11 GB.
+The first models are DIV2K only, 100k steps at λ = 0.0130, validated on
+Kodak; both sets come from ModelScope.  Peak disk use is about 11 GB.
+Training time per 100k steps on an M5 Max (MPS):
+
+| arch | parameters | batch 16 | batch 8 |
+|:-----|-----------:|---------:|--------:|
+| 1 hyperprior | 6.8M | 3.1 h | 1.7 h |
+| 2 grouped | 10.2M | 5.8 h | 3.2 h |
 
 | Set | ModelScope repo | Notes |
 |:----|:----------------|:------|
@@ -80,13 +88,49 @@ cd ~/wjj/ffpic/python
 
 # 4. train; caffeinate keeps the Mac awake
 mkdir -p runs
-caffeinate -i ~/venvs/nic/bin/python -m nic.train \
+#    arch 2, the one meant for use
+caffeinate -i ~/venvs/nic/bin/python -m nic.train --arch grouped \
   --train-dir ~/datasets/nic/train --val-dir ~/datasets/nic/kodak \
-  --lambda 0.0130 --steps 100000 --workers 8 --out runs/q4_100k 2>&1 | tee runs/q4_100k.log
+  --lambda 0.0130 --steps 100000 --workers 8 --out runs/grouped_q4 2>&1 | tee runs/grouped_q4.log
+#    arch 1, the baseline to compare against
+caffeinate -i ~/venvs/nic/bin/python -m nic.train --arch hyperprior \
+  --train-dir ~/datasets/nic/train --val-dir ~/datasets/nic/kodak \
+  --lambda 0.0130 --steps 100000 --workers 8 --out runs/hyper_q4 2>&1 | tee runs/hyper_q4.log
 ```
 
 Every 5000 steps the model is evaluated on Kodak; the best one is
-`runs/q4_100k/best.pth`, the latest `last.pth` (resume with `--resume`).
+`best.pth` in the run directory, the latest `last.pth` (resume with `--resume`).
+
+## Architectures
+
+Both code z with the factorised model and y with a Gaussian from the
+16-bit tables.  y is coded through one `code_y(y, hyper, coder)` per model,
+shared by encoder and decoder, so they cannot disagree on symbol order or
+table choice.
+
+**arch 1, `MeanScaleHyperprior`** (stage 0): GDN transforms, `h_s(z_hat)` gives
+the mean and scale of every latent directly; y is coded channel, row, column.
+
+**arch 2, `GroupedHyperprior`** (stage 1), aimed at compression and speed
+together:
+
+- *Transforms*: residual bottleneck blocks at every resolution (cheap in C
+  and on GPU), two Swin window attention blocks (window 8, the second
+  shifted) only on the 1/16 latent, where attention is affordable.
+- *Entropy model, "MTP style"*: y splits into channel groups (16, 16, 32, 64,
+  64 for M = 192), each into two checkerboard halves.  Like multi-token
+  prediction, one shared trunk is computed once (`h_s(z_hat)`) and a light
+  head per group predicts a whole group half at a time:
+  `head_k([trunk, cc_k(earlier groups), sc_k(anchors of group k)])`, anchors
+  with the spatial context zeroed.  Decoding takes 10 light steps instead of
+  one network pass per latent.  Speculative decoding does not carry over:
+  every symbol needs its exact distribution on both sides.
+- y is coded group by group, anchors ((row + col) even) then the rest, each
+  half channel, row, column.
+
+Everything that feeds a scale (`h_s`, `cc_k`, `sc_k`, the heads) must become
+an integer network before streams decode across platforms; the light heads
+keep that tractable.
 
 ## Preparing data
 

@@ -14,7 +14,8 @@ from PIL import Image
 from .codec import Codec
 from .entropy import TOTAL, pmf_to_cdf
 from .export import export_bytes, model_id
-from .model import MeanScaleHyperprior
+from .layers import SwinBlock, _window_mask
+from .model import GroupedHyperprior, MeanScaleHyperprior, pad_to_align
 from . import prepare
 from .rans import RansDecoder, RansEncoder
 
@@ -142,8 +143,70 @@ def test_prepare():
     print("prepare: tiling, hash index, eval exclusion, dedupe, filters ok")
 
 
+def _tiny_grouped():
+    return GroupedHyperprior(N=16, M=24, heads=2, window=4, ctx=8, hidden=16, res_blocks=1)
+
+
+def test_swin():
+    torch.manual_seed(0)
+    assert _window_mask(8, 8, 8, 8, 4, 0, None) is None
+    for hp, wp, h, w, shift in ((8, 8, 8, 8, 2), (8, 12, 6, 9, 0), (8, 12, 6, 9, 2)):
+        m = _window_mask(hp, wp, h, w, 4, shift, None)
+        assert m.shape == (hp * wp // 16, 16, 16)
+        valid = torch.zeros(hp, wp, dtype=torch.bool)
+        valid[:h, :w] = True
+        if shift:
+            valid = torch.roll(valid, (-shift, -shift), (0, 1))
+        valid = valid.reshape(hp // 4, 4, wp // 4, 4).permute(0, 2, 1, 3).reshape(-1, 16)
+        diag = torch.diagonal(m, dim1=1, dim2=2)
+        assert (diag[valid] == 0).all(), "a real query cannot see itself"
+        assert (m.transpose(1, 2)[~valid] != 0).all(), "a padded key is visible"
+    for shift in (False, True):
+        blk = SwinBlock(8, 2, 4, shift).eval()
+        x = torch.randn(2, 8, 6, 9)
+        y = blk(x)
+        assert y.shape == x.shape and torch.isfinite(y).all()
+        # the padded border must not leak in: the left 4 x 4 corner of a map
+        # that is cut down sees the same keys only without shift
+        if not shift:
+            assert torch.allclose(blk(x[..., :4, :4])[..., :4, :4], y[..., :4, :4], atol=1e-5)
+    print("swin: masks, padding, shift ok")
+
+
+def test_grouped():
+    torch.manual_seed(0)
+    model = _tiny_grouped()
+    opt = torch.optim.Adam(model.main_parameters(), lr=1e-4)
+    x = torch.rand(2, 3, 64, 64)
+    out = model(x)
+    assert out["x_hat"].shape == x.shape
+    assert out["likelihoods"]["y"].shape == (2, 24, 4, 4)
+    bpp = sum(-torch.log2(l).sum() for l in out["likelihoods"].values()) / (2 * 64 * 64)
+    loss = 0.013 * 255 ** 2 * torch.mean((out["x_hat"] - x) ** 2) + bpp
+    opt.zero_grad()
+    loss.backward()
+    assert all(p.grad is not None for p in model.head.parameters()), "a head got no gradient"
+    opt.step()
+
+    model.eval()
+    codec = Codec(model)
+    nrng = np.random.default_rng(1)
+    rgb = np.asarray(_photo(nrng, 90, 140))
+    data, recon = codec.encode(rgb)
+    assert np.array_equal(codec.decode(data), recon), "grouped decoder disagrees with encoder"
+    with torch.no_grad():
+        xp = pad_to_align(torch.from_numpy(rgb.copy()).permute(2, 0, 1)[None].float() / 255)
+        ev = model(xp)
+    est = float(sum(-torch.log2(l).sum() for l in ev["likelihoods"].values()))
+    print("grouped: %d coding steps, %.0f bits estimated, %d coded, %.1fk params ok" % (
+        model.coding_steps(), est, (len(data) - 26) * 8,
+        sum(p.numel() for p in model.parameters()) / 1e3))
+
+
 if __name__ == "__main__":
     test_prepare()
     test_rans()
     test_train_step()
     test_codec()
+    test_swin()
+    test_grouped()

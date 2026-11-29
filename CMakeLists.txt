@@ -49,6 +49,8 @@ endif(CMAKE_COMPILER_IS_GNUCXX)
 option(FFPIC_ENABLE_SANITIZERS "Instrument the build with address and undefined behaviour sanitizers" OFF)
 if (FFPIC_ENABLE_SANITIZERS AND NOT MSVC)
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=address,undefined -fno-sanitize-recover=all")
+  # the Metal backend is Objective-C, which does not read CMAKE_C_FLAGS
+  set(CMAKE_OBJC_FLAGS "${CMAKE_OBJC_FLAGS} -fsanitize=address,undefined -fno-sanitize-recover=all")
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=address,undefined")
 endif()
 
@@ -152,6 +154,14 @@ endif()
 find_package(OpenCL)
 find_library(MATH_LIBRARY m)
 find_package(Vulkan)
+if(APPLE)
+  find_library(METAL_FRAMEWORK Metal)
+  find_library(FOUNDATION_FRAMEWORK Foundation)
+  if(METAL_FRAMEWORK AND FOUNDATION_FRAMEWORK)
+    enable_language(OBJC)
+    set(Metal_FOUND TRUE)
+  endif()
+endif()
 
 list(APPEND FFPIC_ACCL
   "${FFPIC_ROOT}/arch/accl.c"
@@ -205,6 +215,24 @@ if (Vulkan_FOUND)
     "${FFPIC_ROOT}/arch/vulkan/vk_idct.c")
 endif()
 
+if(Metal_FOUND)
+  # the shader is compiled from source at run time, so it goes in as a byte
+  # array; xxd runs next to the file to keep the array name free of the path
+  set(METAL_SHADER "${FFPIC_ROOT}/arch/metal/mtl_idct.metal")
+  set(METAL_HEADER "${CMAKE_CURRENT_BINARY_DIR}/mtl_idct.metal.h")
+  add_custom_command(
+      OUTPUT ${METAL_HEADER}
+      COMMAND xxd -i mtl_idct.metal > ${METAL_HEADER}
+      WORKING_DIRECTORY "${FFPIC_ROOT}/arch/metal"
+      DEPENDS ${METAL_SHADER}
+      COMMENT "Embedding ${METAL_SHADER}")
+  set(METAL_SOURCE "${FFPIC_ROOT}/arch/metal/mtl_idct.m")
+  set_source_files_properties(${METAL_SOURCE} PROPERTIES
+      COMPILE_OPTIONS "-fobjc-arc;-Wall;-Wextra;-Werror"
+      OBJECT_DEPENDS ${METAL_HEADER})
+  list(APPEND FFPIC_ACCL ${METAL_SOURCE} ${METAL_HEADER})
+endif()
+
 add_library(ffpic ${FFPIC_DISPLAY} ${FFPIC_FORMART} ${FFPIC_ACCL} ${FFPIC_CODING})
 target_include_directories(ffpic PRIVATE ${FFPIC_DIRS})
 # the spirv blobs and opencl source arrays are generated into the build tree
@@ -219,6 +247,14 @@ endif ()
 
 if(OpenCL_FOUND)
   target_compile_options(ffpic PRIVATE -DENABLE_OPENCL)
+endif()
+
+if(Metal_FOUND)
+  target_include_directories(ffpic PRIVATE "${FFPIC_ROOT}/arch/metal")
+  target_compile_definitions(ffpic PRIVATE ENABLE_METAL)
+  # the plain signature, like the OpenCL one below; the frameworks still
+  # carry over to every executable that links the static library
+  target_link_libraries(ffpic ${METAL_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
 endif()
 
 add_executable(picinfo "${FFPIC_ROOT}/app/picinfo.c")

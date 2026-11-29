@@ -8,6 +8,9 @@
 #include "idct.h"
 #include "utils.h"
 #include "accl.h"
+#ifdef ENABLE_METAL
+#include "mtl_idct.h"
+#endif
 
 #define DCTSIZE (8)
 #define RIGHT_SHIFT(x, n) ((x) >> (n))
@@ -415,6 +418,69 @@ int test_idct4x4_accl(void) {
 }
 #endif
 
+#ifdef ENABLE_METAL
+/* The Metal kernel is the scalar idct_4x4_16 run on the GPU, so it has to
+ * agree with it to the bit - through the one block accl slot, and through a
+ * batch large enough to span many threadgroups and to grow the buffer.  The
+ * extreme coefficients overflow the int16 first pass on purpose: the shader
+ * has to wrap there exactly like the C temporaries do. */
+static int
+test_idct4x4_metal(void)
+{
+    const struct dct_ops *dct = get_dct_ops(16);
+    struct accl_ops *ops;
+    enum { NBLK = 5000 };
+    int16_t *got, *want;
+    uint32_t seed = 7;
+    int ret = -1;
+
+    accl_ops_init();
+    ops = accl_find(GPU_TYPE_METAL);
+    if (!ops) {
+        accl_ops_uninit();
+        return 0;               /* no Metal device on this machine */
+    }
+    got = malloc(NBLK * 16 * sizeof(int16_t));
+    want = malloc(NBLK * 16 * sizeof(int16_t));
+    if (!got || !want) {
+        goto out;
+    }
+    for (int i = 0; i < NBLK * 16; i++) {
+        seed = seed * 1103515245u + 12345u;
+        int r = (int)((seed >> 8) & 0xffff) - 32768;
+        /* mostly small values, every 16th block at full range */
+        got[i] = (int16_t)(((i / 16) % 16 == 0) ? r : r / 16);
+    }
+    memcpy(want, got, NBLK * 16 * sizeof(int16_t));
+    for (int b = 0; b < NBLK; b++) {
+        dct->idct_4x4(want + b * 16, 8);
+    }
+
+    ops->idct_4x4(got, 8);
+    if (memcmp(got, want, 16 * sizeof(int16_t))) {
+        printf("metal idct_4x4 differs from the C transform on one block\n");
+        goto out;
+    }
+    if (metal_idct_4x4_batch(got + 16, NBLK - 1)) {
+        printf("metal idct_4x4 batch failed\n");
+        goto out;
+    }
+    for (int i = 16; i < NBLK * 16; i++) {
+        if (got[i] != want[i]) {
+            printf("metal idct_4x4 batch differs in block %d at %d: %d vs %d\n",
+                   i / 16, i % 16, got[i], want[i]);
+            goto out;
+        }
+    }
+    ret = 0;
+out:
+    free(got);
+    free(want);
+    accl_ops_uninit();
+    return ret;
+}
+#endif
+
 int test_fdct8x8(void) {
     int16_t data[64] = {
         117, 115, 112, 112, 110, 108, 103, 101, 117, 115, 113, 113, 111,
@@ -508,6 +574,10 @@ int main(void)
       return -1;
 #ifdef ENABLE_VULKAN
     if (test_idct4x4_accl())
+      return -1;
+#endif
+#ifdef ENABLE_METAL
+    if (test_idct4x4_metal())
       return -1;
 #endif
     return 0;

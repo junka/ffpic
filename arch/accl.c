@@ -10,6 +10,9 @@
 #ifdef ENABLE_VULKAN
 #include "vk_idct.h"
 #endif
+#ifdef ENABLE_METAL
+#include "mtl_idct.h"
+#endif
 
 TAILQ_HEAD(accl_ops_list, accl_ops);
 
@@ -38,7 +41,7 @@ void accl_ops_init_cpu(void)
 }
 
 /* Everything, GPU included.  Creating an OpenCL context and a Vulkan device
- * takes about ten milliseconds and leaves a driver behind that goes on
+ * (or a Metal pipeline) takes about ten milliseconds and leaves a driver behind that goes on
  * stealing CPU from the process - on a 2048x2048 JPEG that was worth more
  * than the transform it accelerates - so only the applications, which ask
  * for it explicitly, get this. */
@@ -50,6 +53,9 @@ void accl_ops_init(void)
 #endif
 #ifdef ENABLE_VULKAN
     vulkan_init();
+#endif
+#ifdef ENABLE_METAL
+    metal_init();
 #endif
 }
 
@@ -88,6 +94,9 @@ struct accl_ops *accl_find(int type) {
 
 void accl_ops_uninit(void)
 {
+#ifdef ENABLE_METAL
+    metal_uninit();
+#endif
 #ifdef ENABLE_VULKAN
     vulkan_uninit();
 #endif

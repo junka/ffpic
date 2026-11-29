@@ -15,6 +15,7 @@ enum simd_type {
     SIMD_TYPE_AVX2 = 2,
     GPU_TYPE_OPENCL = 25,
     GPU_TYPE_VULKAN = 26,
+    GPU_TYPE_METAL = 27,
 };
 
 struct accl_ops {

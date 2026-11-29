@@ -1,6 +1,10 @@
 #ifndef _ICO_H_
 #define _ICO_H_
 
+#include <stdint.h>
+
+#include "bmp.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -40,16 +44,9 @@ struct icobmp_info_header {
     uint32_t colors_important;
 };
 
-struct icobmp_color_entry {
-    uint8_t blue;
-    uint8_t green;
-    uint8_t red;
-    uint8_t alpha;
-};
-
 struct ico_image_data {
     struct icobmp_info_header bmpinfo;
-    struct icobmp_color_entry *color;
+    struct bmp_color_entry *color;
     uint8_t* data;
     uint8_t is_png;     /* a PNG stream instead of a BITMAPINFOHEADER */
 };

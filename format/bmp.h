@@ -5,6 +5,7 @@
 extern "C" {
 #endif
 
+#include <stddef.h>
 #include <stdint.h>
 
 #pragma pack(push, 2)
@@ -130,6 +131,17 @@ typedef struct BMP {
 } BMP;
 
 void BMP_init(void);
+
+/* Bytes in one stored row: padded to 32 bits. */
+size_t bmp_dib_stride(int width, int bits);
+
+/* Expand one stored row of 1, 2, 4 or 8 bit palette indices (most
+ * significant bits first) into bpp byte B,G,R pixels, plus an opaque A when
+ * bpp is 4.  Indices past the npal entries of pal are black.  ICO entries
+ * share this DIB layout. */
+void bmp_unpack_indexed(const uint8_t *row, int width, int bits,
+                        const struct bmp_color_entry *pal, int npal,
+                        uint8_t *dst, int bpp);
 
 #ifdef __cplusplus
 }

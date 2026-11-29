@@ -147,10 +147,34 @@ RLE4_decode(uint8_t *data, int len, uint8_t *out, int pitch, int height, int dep
 
 /* Rows in the file are padded to 32 bits of the file's own pixel size;
  * that is not the decoder's pitch (4 aligned pixels of the output depth). */
-static size_t
-bmp_file_stride(int width, int bits)
+size_t
+bmp_dib_stride(int width, int bits)
 {
     return (((size_t)width * bits + 31) / 32) * 4;
+}
+
+void
+bmp_unpack_indexed(const uint8_t *row, int width, int bits,
+                   const struct bmp_color_entry *pal, int npal, uint8_t *dst,
+                   int bpp)
+{
+    static const struct bmp_color_entry black = {0, 0, 0, 0xFF};
+
+    for (int j = 0; j < width; j++, dst += bpp) {
+        /* indices are packed most significant bits first */
+        size_t bit = (size_t)j * bits;
+        int px = (row[bit >> 3] >> (8 - bits - (bit & 7))) & ((1 << bits) - 1);
+        /* colors_used may shrink the table below what the bit count allows,
+         * so an index can point past the entries that were read */
+        const struct bmp_color_entry *c = pal && px < npal ? pal + px : &black;
+
+        dst[0] = c->blue;
+        dst[1] = c->green;
+        dst[2] = c->red;
+        if (bpp == 4) {
+            dst[3] = 0xFF;
+        }
+    }
 }
 
 static void
@@ -158,7 +182,7 @@ read_pixels(struct pic *p, FILE *f)
 {
     int height = ABS(p->height);
     BMP *b = p->pic;
-    size_t stride = bmp_file_stride(p->width, p->depth);
+    size_t stride = bmp_dib_stride(p->width, p->depth);
     size_t row_bytes = (size_t)p->width * (p->depth / 8);
     uint8_t *row = malloc(stride);
     if (!row) {
@@ -186,8 +210,7 @@ read_color_index(struct pic *p, int bit_count, FILE *f)
 {
     BMP *b = p->pic;
     int height = ABS(p->height);
-    size_t stride = bmp_file_stride(p->width, bit_count);
-    int bpp = p->depth / 8;
+    size_t stride = bmp_dib_stride(p->width, bit_count);
     uint8_t *row = malloc(stride);
     if (!row || (bit_count != 1 && bit_count != 2 && bit_count != 4 &&
                  bit_count != 8)) {
@@ -199,27 +222,9 @@ read_color_index(struct pic *p, int bit_count, FILE *f)
         if (fread(row, stride, 1, f) != 1) {
             break;
         }
-        uint8_t *dst = b->data + (size_t)p->pitch * i;
-        for (int j = 0; j < p->width; j++) {
-            /* indices are packed most significant bits first */
-            size_t bit = (size_t)j * bit_count;
-            int px = (row[bit >> 3] >> (8 - bit_count - (bit & 7))) &
-                     ((1 << bit_count) - 1);
-            /* colors_used may shrink the table below what the bit count
-             * allows, so an index can point past the entries we read */
-            const struct bmp_color_entry *clr;
-            if (b->palette && px < b->palette_size) {
-                clr = b->palette + px;
-            } else {
-                clr = &(const struct bmp_color_entry){0, 0, 0, 0xFF};
-            }
-            dst[j * bpp] = clr->blue;
-            dst[j * bpp + 1] = clr->green;
-            dst[j * bpp + 2] = clr->red;
-            if (bpp == 4) {
-                dst[j * bpp + 3] = clr->alpha;
-            }
-        }
+        bmp_unpack_indexed(row, p->width, bit_count, b->palette,
+                           b->palette_size, b->data + (size_t)p->pitch * i,
+                           p->depth / 8);
     }
     free(row);
 }

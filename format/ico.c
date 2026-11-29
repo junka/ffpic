@@ -91,14 +91,14 @@ ico_decode_bmp(FILE *f, struct ico_image_data *img, uint32_t size, int *w, int *
         if (ncolors > 256) {
             return NULL;
         }
-        img->color = calloc(ncolors, sizeof(struct icobmp_color_entry));
+        img->color = calloc(ncolors, sizeof(struct bmp_color_entry));
         if (!img->color ||
-            fread(img->color, sizeof(struct icobmp_color_entry), ncolors, f) != ncolors) {
+            fread(img->color, sizeof(struct bmp_color_entry), ncolors, f) != ncolors) {
             return NULL;
         }
     }
-    size_t stride = (((size_t)width * bits + 31) / 32) * 4;
-    size_t mask_stride = (((size_t)width + 31) / 32) * 4;
+    size_t stride = bmp_dib_stride(width, bits);
+    size_t mask_stride = bmp_dib_stride(width, 1);
     uint8_t *row = malloc(stride > mask_stride ? stride : mask_stride);
     uint8_t *out = calloc((size_t)width * height, 4);
     if (!row || !out) {
@@ -112,23 +112,18 @@ ico_decode_bmp(FILE *f, struct ico_image_data *img, uint32_t size, int *w, int *
             break;
         }
         uint8_t *d = out + (size_t)y * width * 4;
+        if (bits <= 8) {
+            bmp_unpack_indexed(row, width, bits, img->color, (int)ncolors, d,
+                               4);
+            continue;
+        }
         for (int x = 0; x < width; x++, d += 4) {
-            if (bits <= 8) {
-                size_t bit = (size_t)x * bits;
-                unsigned i = (row[bit >> 3] >> (8 - bits - (bit & 7))) & ((1u << bits) - 1);
-                const struct icobmp_color_entry *c = i < ncolors ? &img->color[i] : NULL;
-                d[0] = c ? c->blue : 0;
-                d[1] = c ? c->green : 0;
-                d[2] = c ? c->red : 0;
-                d[3] = 0xFF;
-            } else {
-                const uint8_t *s = row + (size_t)x * (bits / 8);
-                d[0] = s[0];
-                d[1] = s[1];
-                d[2] = s[2];
-                d[3] = bits == 32 ? s[3] : 0xFF;
-                any_alpha |= bits == 32 && s[3];
-            }
+            const uint8_t *s = row + (size_t)x * (bits / 8);
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = bits == 32 ? s[3] : 0xFF;
+            any_alpha |= bits == 32 && s[3];
         }
     }
     /* the AND mask decides transparency unless 32 bit pixels brought their

@@ -54,6 +54,5 @@ display_register(struct display* d)
 // void 
 // display_init_all(void)
 // {
-//     bmp_writer_register();
 //     sdl_screen_register();
 // }

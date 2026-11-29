@@ -141,7 +141,6 @@ After build, the main binaries land in the build directory:
 |:--------:|:------------:|:-----------|
 | `picinfo` | Probes the format, prints all container/header metadata, optionally skips pixel decode | `./picinfo [--skip_decode \| -s] path/to/file` |
 | `sdlshow` | Decodes one image and displays it in a SDL3 window — small images (<180×60) are centred inside a 480×360 canvas, larger images use their native dimensions; animations run to exhaustion | `./sdlshow path/to/file` |
-| `transbmp` | Decodes one image and writes it to a 32-bit BMP (same directory, same name) | `./transbmp path/to/file` |
 | `transcode` | Decodes one image and re-encodes it through a named encoder (see Encoding Capability above) | `./transcode --codec <bmp\|jpg\|png\|ppm\|tga\|tiff\|ico\|psd\|gif> path/to/file` |
 
 Run the unit test suite with ctest (only after `-DBUILD_TESTING=ON`; the registered suite is

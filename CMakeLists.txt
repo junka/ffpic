@@ -62,7 +62,6 @@ list(APPEND FFPIC_DIRS
   "${FFPIC_ROOT}/arch/opencl")
 
 list(APPEND FFPIC_DISPLAY
-  "${FFPIC_ROOT}/display/bmpwriter.c"
   "${FFPIC_ROOT}/display/display.c")
 list(APPEND FFPIC_SDL
   "${FFPIC_ROOT}/display/sdl_screen.c")
@@ -218,7 +217,6 @@ if(OpenCL_FOUND)
 endif()
 
 add_executable(picinfo "${FFPIC_ROOT}/app/picinfo.c")
-add_executable(transbmp "${FFPIC_ROOT}/app/transbmp.c")
 add_executable(transcode "${FFPIC_ROOT}/app/transcode.c")
 
 if(Vulkan_FOUND)
@@ -234,10 +232,8 @@ if(SDL3_FOUND)
 endif(SDL3_FOUND)
 
 target_link_libraries(picinfo ffpic m ${CMAKE_DL_LIBS})
-target_link_libraries(transbmp ffpic m ${CMAKE_DL_LIBS})
 target_link_libraries(transcode ffpic m ${CMAKE_DL_LIBS})
 target_include_directories(picinfo PRIVATE ${FFPIC_DIRS})
-target_include_directories(transbmp PRIVATE ${FFPIC_DIRS})
 target_include_directories(transcode PRIVATE ${FFPIC_DIRS})
 
 if(SDL3_FOUND)
@@ -249,7 +245,6 @@ if(OpenCL_FOUND)
   target_compile_definitions(ffpic PRIVATE CL_SILENCE_DEPRECATION)
   target_link_libraries(ffpic OpenCL::OpenCL)
   target_link_libraries(picinfo OpenCL::OpenCL)
-  target_link_libraries(transbmp OpenCL::OpenCL)
   target_link_libraries(transcode OpenCL::OpenCL)
   if(SDL3_FOUND)
     target_link_libraries(sdlshow OpenCL::OpenCL)
@@ -259,7 +254,6 @@ endif()
 if (Vulkan_FOUND)
   target_link_libraries(ffpic ${CMAKE_DL_LIBS})
   target_link_libraries(picinfo ${CMAKE_DL_LIBS})
-  target_link_libraries(transbmp ${CMAKE_DL_LIBS})
   target_link_libraries(transcode ${CMAKE_DL_LIBS})
   if(SDL3_FOUND)
     target_link_libraries(sdlshow ${CMAKE_DL_LIBS})

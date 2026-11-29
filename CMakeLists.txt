@@ -92,7 +92,10 @@ list(APPEND FFPIC_CODING
   "${FFPIC_ROOT}/utils/queue.c"
   "${FFPIC_ROOT}/utils/colorspace.c"
   "${FFPIC_ROOT}/utils/mfile.c"
-  "${FFPIC_ROOT}/coding/hevc.c")
+  "${FFPIC_ROOT}/coding/hevc.c"
+  "${FFPIC_ROOT}/coding/hevc_ps.c"
+  "${FFPIC_ROOT}/coding/hevc_recon.c"
+  "${FFPIC_ROOT}/coding/hevc_filter.c")
 
 list(APPEND FFPIC_FORMART
   "${FFPIC_ROOT}/format/png.c"

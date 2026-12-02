@@ -19,6 +19,25 @@ export with `export_bytes(...) + export_scale_net_bytes(...)`.
 structure, and the interfaces to satisfy to replace a transform, an entropy
 model or a whole architecture without breaking the bitstream or the C side.
 
+## Trained weights
+
+The checkpoints and the int8 decoder `.bin` live in
+[`junkaX/ffpic-nic`](https://www.modelscope.cn/models/junkaX/ffpic-nic):
+
+| file | what |
+|:--|:--|
+| `arch2_grouped/grouped_n128_m192_lambda0.013.pth` | arch 2, 10.2M params, 0.4854 bpp / 33.17 dB / 0.9006 SSIM on Kodak |
+| `arch1_hyper/hyper_n128_m192_lambda0.013.pth` | arch 1, 6.8M params, 0.5147 bpp / 32.62 dB / 0.8962 SSIM |
+| `exported/arch2_grouped_decoder_int8.bin` | the `.bin` the C decoder loads (int8 weights + integer scale path) |
+| `exported/sample_kodim01.nic` | a stream coded with that `.bin`, for a smoke test |
+| `export_decoder.py` | rebuilds a `.bin` from a checkpoint |
+
+```bash
+modelscope download junkaX/ffpic-nic --local_dir nic-weights
+NIC_MODEL=nic-weights/exported/arch2_grouped_decoder_int8.bin \
+  ./picinfo nic-weights/exported/sample_kodim01.nic
+```
+
 ## Files
 
 | File | What it does |

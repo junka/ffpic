@@ -237,3 +237,87 @@ model as a second NICW block in the .bin; its presence ("intmeta") switches the
 C decoder to the integer path.  C and Python agree bit for bit: the h_s chain
 matches to the last bit and a full real-model stream decodes to the Python
 picture (40 of 1.18M samples off by 1, from g_s float rounding only).
+
+## 7. arch 1 versus arch 2
+
+Both share the same coding skeleton — an analysis transform g_a to y, a
+hyper-latent z from h_a, a factorised model for z, a conditional model for y,
+and the synthesis transform g_s — and differ in the transforms and in how much
+context the y model uses.  arch 2 is the one meant for use; arch 1 is the
+baseline it is measured against.
+
+| | arch 1 MeanScaleHyperprior | arch 2 GroupedHyperprior |
+|:--|:--|:--|
+| transforms g_a / g_s | 3 x [conv5x5/2, GDN], sub-pixel synthesis | conv + ResBottleneck x3 per stage, Swin window attention (2 blocks, second shifted) on the 1/16 latent |
+| normalisation | GDN / IGDN | none; residual blocks |
+| y entropy model | hyperprior gives every mean/scale in one pass | grouped checkerboard: 5 channel groups, each in two halves (anchors, then the rest) |
+| context for y | h_s(z_hat) only | h_s(z_hat) + channel context cc (earlier groups) + spatial context sc (this group's anchors) |
+| coding steps per picture | 1 network pass | 10 light head passes (5 groups x 2 halves) |
+| parameters | 6.81 M | 10.20 M |
+| exported float .bin | 27.3 MB | 41.4 MB (+3.55 MB integer block) |
+
+Measured on Kodak 24, lambda = 0.0130, 100k steps, DIV2K 512 tiles:
+
+| | arch 1 | arch 2 |
+|:--|--:|--:|
+| bpp | 0.5147 | **0.4854** |
+| PSNR | 32.62 | **33.17** |
+| SSIM | 0.8962 | **0.9006** |
+| MS-SSIM | 0.9765 | **0.9771** |
+
+arch 2 reaches a higher PSNR at a lower bpp — the grouped checkerboard model
+conditions each symbol on neighbours already decoded, which is where the gain
+comes from.  The cost is size (+50% parameters), serial coding (10 steps
+instead of one pass) and a slower decoder.
+
+## 8. How the model reaches the C decoder
+
+A .nic stream carries only a model id (the first 8 bytes of SHA-256 over the
+.bin), not the weights.  The decoder gets the weights separately and checks
+that the ids match.  The path from file to decoded picture:
+
+1. **Find the model.**  In ffpic, format/nic.c reads the .bin named by the
+   NIC_MODEL environment variable, or beside the stream with the same stem
+   (foo.nic -> foo.bin).  The Python reference codec takes the checkpoint
+   directly.
+
+2. **Parse the directory.**  nic_parse_dir (coding/nic_common.c) walks one or
+   more consecutive NICW blocks and fills a flat tensor_dir: name, dtype,
+   shape and a pointer into the buffer.  The float model is the first block;
+   the integer scale-net block, written by intscale.export_scale_net_bytes, is
+   a second block appended after it.  dtypes are f32 (0), i32 (1), i8 (2),
+   i64 (3).
+
+3. **Read "meta".**  An i32 tensor at the head of the float block:
+   arch 1 is [1, N, M]; arch 2 is [2, N, M, heads, window, ctx, hidden,
+   res_blocks, ngroups, groups...].  Its first entry selects the branch.
+
+4. **Load the weights by name.**
+   - arch 1 (nic.c): h_s / g_s convs and GDN pairs by their state_dict names,
+     into fixed-size struct nic_conv / struct nic_gdn arrays.
+   - arch 2 (nic_grouped.c, nic_grouped_load): Swin blocks (LayerNorm, qkv,
+     proj, the dense relative-position bias, mlp), the sub-pixel stages, the
+     ResBottleneck arrays, and the per-group cc / sc / head convs, into
+     struct nic_grouped.
+   - both then call nic_load_entropy, which fills the medians and the eb / gc
+     integer CDF tables (offsets, per-channel symbol counts and the CDFs).
+
+5. **Load the integer scale block, if present.**  nic_int_present looks for an
+   "intmeta" tensor; if found, nic_int_load (coding/nic_int.c) reads every
+   chain's int8 weights, per-channel scales, integer biases, fixed-point
+   multipliers and activation scales into struct nic_int_net, and sets
+   has_int_net.  Absent, the decoder uses the float scale path.
+
+6. **Record the id.**  nic_set_id hashes the whole .bin; every later
+   nic_decode call compares the stream's header id against it and refuses a
+   stream made for another model (-EINVAL).  Because the id covers the integer
+   block too, a stream and the model it was coded with must travel together.
+
+7. **Decode.**  nic_decode (nic.c) parses the header, checks the id, then
+   dispatches: arch 1 to decode_mean_scale, arch 2 to nic_grouped_decode.
+   The arch 2 decode reads z, runs h_s (float, or the integer chain when
+   has_int_net), then the grouped y decode, then g_s (float) to RGB.
+
+The weights are read into malloc'ed copies owned by struct nic_model; the
+.bin buffer itself is not retained.  nic_model_free releases everything,
+including the integer net.

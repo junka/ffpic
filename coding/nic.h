@@ -23,9 +23,12 @@ extern "C"{
  *
  * The model id is the first 8 bytes of SHA-256 over the .bin file.
  *
- * h_s runs in floating point and the y tables are chosen by comparing its
- * scales, so a stream decodes reliably only where h_s rounds like the
- * encoder did.  An integer h_s is the next step.
+ * Arch 2 has two modes.  Without the integer block (no "intmeta" tensor) the
+ * scale path runs in float and a stream decodes reliably only where that float
+ * rounds like the encoder's, which is not portable.  With the integer block
+ * (python/nic/intscale.py) h_s, cc, sc and the heads run as int8 convolutions
+ * in nic_int.c, so the scales that pick the CDF tables are identical to
+ * Python's and arch 2 streams are portable.
  */
 
 #define NIC_ID_LEN      8

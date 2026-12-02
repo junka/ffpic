@@ -51,6 +51,8 @@ extern "C"{
 /* tensor dtypes in the .bin directory */
 #define NIC_DT_F32             0
 #define NIC_DT_I32             1
+#define NIC_DT_I8              2
+#define NIC_DT_I64             3
 
 /* architecture ids recorded in the "meta" tensor's first entry */
 #define NIC_ARCH_MEAN_SCALE    1

@@ -6,8 +6,8 @@
  * verifies every field at the offsets the macros name.  If Python's writer
  * and the C header ever disagree, the field read here will be wrong.
  *
- * Also covers the arch 2 hand-off: the model loads and reports its arch, and
- * nic_decode() answers -ENOTSUP rather than pretending to decode it.
+ * Also decodes the arch 2 sample and compares it against the Python
+ * decoder's picture.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -168,38 +168,56 @@ done:
     return rc;
 }
 
-/* arch 2 loads but is not decoded; the stream is for this model, so the
- * answer must be -ENOTSUP and not -EINVAL */
-static int check_grouped_not_decoded(void)
+/* arch 2 decodes: compare against the Python decoder's picture.  `stem` names
+ * the sample trio (e.g. "nic_grouped" float path, "nic_grouped_int" integer
+ * scale path). */
+static int check_grouped_decode(const char *stem)
 {
-    size_t bin_len = 0, nic_len = 0;
-    uint8_t *bin = read_file("nic_grouped.bin", &bin_len);
-    uint8_t *nic = read_file("nic_grouped.nic", &nic_len);
+    size_t bin_len = 0, nic_len = 0, ref_len = 0;
+    char fn[64];
+    uint8_t *bin, *nic, *ref;
     struct nic_model *m = NULL;
     struct nic_info info;
     uint8_t *rgb = NULL;
-    int rc = -1, ret;
+    size_t i;
+    int maxd = 0, rc = -1, ret;
 
-    if (!bin || !nic)
+    snprintf(fn, sizeof(fn), "%s.bin", stem);
+    bin = read_file(fn, &bin_len);
+    snprintf(fn, sizeof(fn), "%s.nic", stem);
+    nic = read_file(fn, &nic_len);
+    snprintf(fn, sizeof(fn), "%s.rgb", stem);
+    ref = read_file(fn, &ref_len);
+    if (!bin || !nic || !ref)
         goto done;
     if (nic_model_load(bin, bin_len, &m)) {
-        printf("grouped model load failed\n");
+        printf("%s: model load failed\n", stem);
         goto done;
     }
     ret = nic_decode(m, nic, nic_len, &info, &rgb);
-    if (ret != -ENOTSUP) {
-        printf("grouped decode returned %d, expected -ENOTSUP\n", ret);
-        if (ret == 0)
-            free(rgb);
+    if (ret) {
+        printf("%s: decode returned %d\n", stem, ret);
         goto done;
     }
-    printf("grouped decode: -ENOTSUP as expected\n");
-    rc = 0;
+    if ((size_t)info.width * info.height * 3 != ref_len) {
+        printf("%s: decode size %ux%u, reference %zu bytes\n",
+               stem, info.width, info.height, ref_len);
+        goto done;
+    }
+    for (i = 0; i < ref_len; i++) {
+        int d = abs((int)rgb[i] - (int)ref[i]);
+        if (d > maxd)
+            maxd = d;
+    }
+    printf("%s: decode %ux%u, max pixel diff %d vs Python\n",
+           stem, info.width, info.height, maxd);
+    rc = maxd <= 1 ? 0 : -1;   /* float summation order may flip a rounding */
 done:
     free(rgb);
     nic_model_free(m);
     free(bin);
     free(nic);
+    free(ref);
     return rc;
 }
 
@@ -213,7 +231,13 @@ int main(void)
         return 1;
     if (check_model_layout("nic_grouped.bin", NIC_ARCH_GROUPED, 8, 12))
         return 1;
-    if (check_grouped_not_decoded())
+    if (check_grouped_decode("nic_grouped"))
+        return 1;
+    /* the integer scale path: a distinct model id and stream, decoded through
+     * the int8 convolutions in nic_int.c */
+    if (check_stream_layout("nic_grouped_int.nic", 96, 64, 2))
+        return 1;
+    if (check_grouped_decode("nic_grouped_int"))
         return 1;
     printf("format ok\n");
     return 0;

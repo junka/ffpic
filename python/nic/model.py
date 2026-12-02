@@ -238,7 +238,14 @@ class GroupedHyperprior(_Base):
             liks.append(lik_a * a + lik_n * (1 - a))
         return torch.cat(hats, dim=1), torch.cat(liks, dim=1)
 
-    def code_y(self, y, hyper, coder):
+    def code_y(self, y, hyper, coder, scale_net=None):
+        """Code the latents y through the grouped entropy model.
+
+        scale_net: an intscale.IntScaleModel.  When given, h_s is skipped (the
+        caller passes z_hat as `hyper`) and cc / sc / the heads run as integer
+        networks, so the scales that pick the CDF tables are identical across
+        platforms.  When None (the float reference path) everything is float.
+        """
         if hyper.shape[0] != 1:
             raise ValueError("coding works on one picture at a time")
         _, _, h, w = hyper.shape
@@ -246,11 +253,20 @@ class GroupedHyperprior(_Base):
         zero = hyper.new_zeros(1, self.ctx, h, w)
         hats, start = [], 0
         for k, g in enumerate(self.groups):
-            ctx = [hyper] + ([self.cc[k - 1](torch.cat(hats, dim=1))] if k else [])
+            if scale_net is not None:
+                ctx = [hyper]
+                if k:
+                    ctx.append(scale_net.chan_context(k, hats))
+            else:
+                ctx = [hyper] + ([self.cc[k - 1](torch.cat(hats, dim=1))] if k else [])
             hat = hyper.new_zeros(1, g, h, w)
             for half, m in enumerate(halves):
-                spat = zero if half == 0 else self.sc[k](hat * halves[0])
-                mean, scale = self._params(k, ctx, spat)
+                if scale_net is not None:
+                    spat = zero if half == 0 else scale_net.spatial_context(k, hat * halves[0])
+                    mean, scale = scale_net.params(k, ctx + [spat])
+                else:
+                    spat = zero if half == 0 else self.sc[k](hat * halves[0])
+                    mean, scale = self._params(k, ctx, spat)
                 ys = y[0, start:start + g][:, m] if y is not None else None
                 hat[0][:, m] = self._quant_step(ys, mean[0][:, m], scale[0][:, m], coder)
             hats.append(hat)

@@ -72,10 +72,19 @@ class _Decoder:
 
 
 class Codec:
-    def __init__(self, model):
+    def __init__(self, model, scale_net=None):
+        """scale_net: an intscale.IntScaleModel (arch 2 only).  When given, the
+        entropy-model scales come from integer arithmetic, so a stream encodes
+        and decodes identically on any platform.  The model id covers the
+        scale_net's exported parameters too."""
         self.model = model.cpu().eval()
+        self.scale_net = scale_net
         self.tables = build_tables(self.model)
-        self.id = model_id(export_bytes(self.model, self.tables))
+        blob = export_bytes(self.model, self.tables)
+        if scale_net is not None:
+            from .intscale import export_scale_net_bytes
+            blob = blob + export_scale_net_bytes(scale_net)
+        self.id = model_id(blob)
 
     @torch.no_grad()
     def encode(self, rgb, rate_idx=0):
@@ -99,7 +108,8 @@ class Codec:
         z_stream = enc.finish()
 
         coder = _Encoder(t)
-        y_hat = m.code_y(y, m.h_s(z_hat), coder)
+        hyper = self.scale_net.hyper(z_hat) if self.scale_net is not None else m.h_s(z_hat)
+        y_hat = m.code_y(y, hyper, coder, scale_net=self.scale_net)
         y_stream = coder.rans.finish()
 
         header = _HEADER.pack(MAGIC, VERSION, self.id, w, h, rate_idx, len(z_stream))
@@ -127,7 +137,8 @@ class Codec:
         med = torch.from_numpy(t["eb_medians"]).view(1, -1, 1, 1)
         z_hat = torch.tensor(zs, dtype=torch.float32).view(1, m.N, zh, zw) + med
 
-        y_hat = m.code_y(None, m.h_s(z_hat), _Decoder(t, body[z_len:]))
+        hyper = self.scale_net.hyper(z_hat) if self.scale_net is not None else m.h_s(z_hat)
+        y_hat = m.code_y(None, hyper, _Decoder(t, body[z_len:]), scale_net=self.scale_net)
         return self._synthesize(y_hat, h, w)
 
     def _synthesize(self, y_hat, h, w):

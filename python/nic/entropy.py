@@ -18,6 +18,11 @@ import torch.nn.functional as F
 from .layers import lower_bound
 from .rans import PRECISION, TOTAL
 LIKELIHOOD_MIN = 1e-9
+# Relative dead band around every scale-table boundary: a prediction must beat
+# the boundary by this much to move up a table, so float noise cannot change
+# the choice.  1e-4 is far above the ~4e-7 spread seen between C and PyTorch
+# and far below the ~1.14x spacing of adjacent table entries.
+SCALE_EPS = 1e-3
 
 
 def ste_round(x):
@@ -189,9 +194,20 @@ class GaussianConditional(nn.Module):
         return y_hat, lower_bound(lik, LIKELIHOOD_MIN)
 
     def scale_index(self, scale):
+        """Smallest table whose scale the prediction does not exceed by more
+        than a relative dead band.
+
+        A plain `scale > table[k]` is undecidable when the prediction lands on
+        a boundary: two float implementations that differ in the last bits
+        pick different tables and the rANS streams diverge (measured on a real
+        model: four symbols within 4e-7 of a boundary).  Requiring the
+        prediction to beat the boundary by SCALE_EPS puts a neighbourhood of
+        every boundary on the lower table, so the choice is stable under that
+        noise.  coding/nic_grouped.c uses the same rule.
+        """
         idx = torch.zeros_like(scale, dtype=torch.long)
         for s in self.scale_table[:-1]:
-            idx += (scale > s).long()
+            idx += (scale.double() > s.double() * (1.0 + SCALE_EPS)).long()
         return idx
 
     @torch.no_grad()

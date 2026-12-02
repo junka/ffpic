@@ -212,8 +212,28 @@ C side must reproduce that order exactly, so keep it simple and deterministic
   density and rounding differences cannot desynchronise a stream.
 - **The symbol order in `code_y`.** Encoder and decoder sharing one function
   is the only robust way to keep them aligned.
-- **`h_s` still floating point.** This is the known open gap: a stream is
-  only portable where `h_s` rounds as the encoder did.  The next step is an
-  integer `h_s` (Ballé et al. 2019) so the scale index is identical
-  everywhere; until then the Python reference codec is single-machine-safe,
-  not cross-platform-safe.
+
+## 6. The integer scale path
+
+The float scale path is not portable: h_s and the group heads accumulate in
+different orders in PyTorch and C, differing by ~4e-6 relative, which on a
+768x512 picture crosses a CDF-table boundary for a few of the ~290k symbols and
+desynchronises the stream.  A relative dead band around each boundary only
+moved the failure to the next near-boundary symbol.
+
+The fix (intops.py, intmodel.py, intscale.py, coding/nic_int.c) runs exactly the
+networks that produce a *scale* — h_s, cc, sc, the group heads — as int8
+convolutions: int8 weights and activations, int32 accumulation, int8 output via
+a 64-bit multiply and a round-half-to-even shift.  This is bit-exact across
+implementations because integer accumulation is exact and order-independent,
+and the only int<->float steps are single IEEE operations (quantise the input,
+dequantise the output), each correctly rounded.  g_s stays float; it affects the
+picture, never the bitstream.
+
+It is training-free post-training quantisation (per-tensor activations,
+per-output-channel weights, calibrated on a few pictures).  Measured cost on the
+trained DIV2K model: about +4% bpp.  The integer block is appended to the float
+model as a second NICW block in the .bin; its presence ("intmeta") switches the
+C decoder to the integer path.  C and Python agree bit for bit: the h_s chain
+matches to the last bit and a full real-model stream decodes to the Python
+picture (40 of 1.18M samples off by 1, from g_s float rounding only).

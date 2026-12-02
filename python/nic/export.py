@@ -6,8 +6,10 @@ Layout (all integers little-endian):
   per tensor: u16 name_len, name (ASCII), u8 dtype, u8 ndim, u32 dims[ndim],
               raw data (C order)
 
-dtype: 0 = f32, 1 = i32.  The model id carried in each .nic bitstream is the
-first 8 bytes of SHA-256 over the whole file.
+dtype: 0 = f32, 1 = i32, 2 = i8, 3 = i64.  The model id carried in each .nic
+bitstream is the first 8 bytes of SHA-256 over the whole file.  When the stream
+uses the integer scale path (intscale.py) its parameters follow the float model
+as a second NICW block; see export_scale_net_bytes().
 
 Tensors:
   meta                 i32       arch 1: [1, N, M]
@@ -40,7 +42,8 @@ from .model import load_checkpoint
 
 MAGIC = b"NICW"
 VERSION = 1
-_DTYPES = {np.dtype(np.float32): 0, np.dtype(np.int32): 1}
+_DTYPES = {np.dtype(np.float32): 0, np.dtype(np.int32): 1,
+           np.dtype(np.int8): 2, np.dtype(np.int64): 3}
 
 
 @torch.no_grad()

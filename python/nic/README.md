@@ -7,8 +7,13 @@ here so the C decoder can match them bit for bit.
 Two architectures, see `model.py` and "Architectures" below: arch 1 is the
 stage 0 mean-scale hyperprior, arch 2 adds ResNet + Swin transforms and a
 grouped checkerboard ("MTP style") entropy model.  The C decoder in
-`coding/nic.c` reads arch 1; arch 2 streams load and are rejected
-with -ENOTSUP until the grouped synthesis is ported.
+`coding/nic.c` reads arch 1 and arch 2.  Arch 2 streams decoded with float
+scales are not portable (PyTorch and C round differently, enough to pick a
+different CDF table on a real picture); the fix is the integer scale path
+(`intops.py`, `intmodel.py`, `intscale.py`, `coding/nic_int.c`), which runs
+h_s, cc, sc and the heads as int8 convolutions so both sides choose the same
+table.  Use `Codec(model, scale_net=IntScaleModel(model).calibrate(pics))` and
+export with `export_bytes(...) + export_scale_net_bytes(...)`.
 
 `DESIGN.md` records the published work each piece follows, the module
 structure, and the interfaces to satisfy to replace a transform, an entropy

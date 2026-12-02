@@ -84,6 +84,24 @@ def main():
     print("model id %s, stream %d bytes, %.3f bpp, %d coding steps" % (
         codec.id.hex(), len(data), len(data) * 8 / (W * H), model.coding_steps()))
 
+    # Same model, but coded through the integer scale path: a second sample
+    # pair whose stream only decodes correctly if the C int8 path matches
+    # Python's.  Calibration uses a few synthetic pictures.
+    from nic.intscale import IntScaleModel, export_scale_net_bytes
+    calib = [(picture(rng, 64, 96) * 255).round().astype(np.uint8) for _ in range(3)]
+    ism = IntScaleModel(model).calibrate(calib)
+    icodec = Codec(model, scale_net=ism)
+    idata, _ = icodec.encode(rgb)
+    idec = icodec.decode(idata)
+    with open(os.path.join(DATA, "nic_grouped_int.bin"), "wb") as f:
+        f.write(export_bytes(model, icodec.tables) + export_scale_net_bytes(ism))
+    with open(os.path.join(DATA, "nic_grouped_int.nic"), "wb") as f:
+        f.write(idata)
+    with open(os.path.join(DATA, "nic_grouped_int.rgb"), "wb") as f:
+        f.write(idec.tobytes())
+    print("int scale path: stream %d bytes, %.3f bpp, id %s" % (
+        len(idata), len(idata) * 8 / (W * H), icodec.id.hex()))
+
 
 if __name__ == "__main__":
     main()

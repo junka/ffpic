@@ -76,6 +76,15 @@ target_link_libraries(test_nic_format ffpic m)
 add_test(NAME test_nic_format COMMAND test_nic_format)
 
 
+set(NIC_ROBUST_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_nic_robust.c)
+add_executable(test_nic_robust ${NIC_ROBUST_TEST})
+target_include_directories(test_nic_robust PRIVATE ${FFPIC_DIRS})
+target_compile_definitions(test_nic_robust PRIVATE
+    TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+target_link_libraries(test_nic_robust ffpic m)
+add_test(NAME test_nic_robust COMMAND test_nic_robust)
+
+
 set(JPG_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_jpg.c)
 add_executable(test_jpg ${JPG_TEST})
 target_include_directories(test_jpg PRIVATE ${FFPIC_DIRS})

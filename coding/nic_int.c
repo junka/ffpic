@@ -154,8 +154,11 @@ load_chain(const struct tensor_dir *dir, const char *cname, int nlayers,
         float *os = get_f32(dir, n, &cnt);
         snprintf(n, sizeof(n), "%s.%d.kick", cname, i);
         const struct tensor *tk = nic_find(dir, n, NIC_DT_I32, 1, NULL);
-        if (!L->wq || !L->wscale || !L->bq || !L->mult || !is || !os || !tk)
+        if (!L->wq || !L->wscale || !L->bq || !L->mult || !is || !os || !tk) {
+            free(is);
+            free(os);
             return -EINVAL;
+        }
         L->in_scale = is[0];
         L->out_scale = os[0];
         free(is);

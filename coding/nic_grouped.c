@@ -685,6 +685,7 @@ nic_grouped_decode(const struct nic_model *m, const struct nic_info *info,
     struct rans_dec dec;
     float *z_hat = NULL, *trunk = NULL, *y_hat = NULL, *spat = NULL;
     float *mean = NULL, *scale = NULL, *cat = NULL;
+    float *chan_ctx = NULL;       /* cc output for this group, or NULL */
     int hp, wp, zh, zw, yh, yw, ret;
     size_t zplane, yplane, plane;
     int M = m->M;
@@ -738,7 +739,6 @@ nic_grouped_decode(const struct nic_model *m, const struct nic_info *info,
     }
 
     int start = 0;
-    float *chan_ctx = NULL;       /* cc output for this group, or NULL */
     for (int k = 0; k < g->ngroups; k++) {
         int gk = g->groups[k];
         int cdims = 0;
@@ -884,5 +884,6 @@ nic_grouped_decode(const struct nic_model *m, const struct nic_info *info,
 done:
     free(z_hat); free(trunk); free(y_hat); free(spat);
     free(mean); free(scale); free(cat);
+    free(chan_ctx);
     return ret;
 }

@@ -18,6 +18,23 @@ bmp -> pnm (pbm/pgm/ppm/pam) -> gif -> tga -> png -> tiff -> jpeg -> webp -> hei
 Each step piles one more layer of complexity on the previous.  GIF/TGA/PNM can be read before
 JPEG as they do not require DCT or entropy coding.
 
+#### Tutorial / 教程
+
+The [wiki](https://github.com/junka/ffpic/wiki) walks through the code in that order, one lesson
+at a time, in English and Chinese: read a piece of the spec, then the C that implements it.
+
+[wiki](https://github.com/junka/ffpic/wiki) 按上面的顺序逐课讲解这份代码（中英双语）：先读一段规范，再读实现它的 C 代码。
+
+| Part | Lessons |
+|:--|:--|
+| Getting started | [1 · images and pixel display](https://github.com/junka/ffpic/wiki/Lesson1) |
+| Legacy formats | [2 · BMP and SDL](https://github.com/junka/ffpic/wiki/Lesson2) · [3 · BMP RLE](https://github.com/junka/ffpic/wiki/Lesson3) · [4 · PNG and deflate](https://github.com/junka/ffpic/wiki/Lesson4) · [5 · GIF and LZW](https://github.com/junka/ffpic/wiki/Lesson5) |
+| JPEG | [6 · parse](https://github.com/junka/ffpic/wiki/Lesson6) · [7 · decode, transform, colour](https://github.com/junka/ffpic/wiki/Lesson7) · [8 · recap and successor formats](https://github.com/junka/ffpic/wiki/Lesson8) |
+| WebP | [9 · container](https://github.com/junka/ffpic/wiki/Lesson9) · [10 · VP8 decoding](https://github.com/junka/ffpic/wiki/Lesson10) · [11 · prediction and loop filter](https://github.com/junka/ffpic/wiki/Lesson11) |
+| HEIF / HEVC | [12 · HEIF container](https://github.com/junka/ffpic/wiki/Lesson12) · [13 · reading and parsing H.265](https://github.com/junka/ffpic/wiki/Lesson13) · [14 · decoding, function by function](https://github.com/junka/ffpic/wiki/Lesson14) · [15 · putting it together](https://github.com/junka/ffpic/wiki/Lesson15) |
+| Acceleration | [16 · SIMD and performance](https://github.com/junka/ffpic/wiki/Lesson16) · [17 · GPU with OpenCL](https://github.com/junka/ffpic/wiki/Lesson17) |
+| Further topics | [18 · encoders and the neural codec](https://github.com/junka/ffpic/wiki/Lesson18) |
+
 #### Supported File Formats
 
 `Status` column convention:
@@ -178,6 +195,13 @@ Prerequisites:
 | OpenCL runtime + headers  |  Optional   | system (e.g. `opencl-headers`, vendor ICD) | If found at configure time the OpenCL DCT backend is compiled in. |
 | Vulkan SDK + `glslc`      |  Optional   | system (`vulkan-sdk`, `shaderc`) | If found, the Vulkan DCT backend is compiled in; `glslc` is required to compile the SPIR-V shader before `xxd` embeds it. |
 
+The build compiles with `-march=native`.  On x86 with AVX2 that enables the SIMD kernels in
+`arch/x86` (HEVC inverse transform, dequantisation and intra prediction, YUV→BGRA) and the
+NIC convolutions in `coding/nic_*.c` (AVX2, plus AVX-VNNI where the compiler targets it).  The
+HEVC kernels and the VNNI path are also gated at run time with `__builtin_cpu_supports`, and
+every kernel is bit-exact with the scalar code it replaces.  `NIC_NO_SIMD=1` forces the scalar
+NIC path for A/B checks.
+
 Out-of-source build only — CMake aborts immediately if you run it from the repository root.
 
 ```bash
@@ -201,7 +225,7 @@ After build, the main binaries land in the build directory:
 | `transcode` | Decodes one image and re-encodes it through a named encoder (see Encoding Capability above) | `./transcode --codec <bmp\|jpg\|png\|ppm\|tga\|tiff\|ico\|psd\|gif> path/to/file` |
 
 Run the unit test suite with ctest (only after `-DBUILD_TESTING=ON`; the registered suite is
-19 tests, including `test_tile_map` — a math-only unit test for HEVC CT-address remapping that
+23 tests, including `test_tile_map` — a math-only unit test for HEVC CT-address remapping that
 does **not** link libffpic and therefore does not exercise the actual decode path):
 
 ```bash
@@ -260,8 +284,9 @@ This is a teaching project, so gaps are documented in public rather than hidden:
   `avif_color_profile` → `cs_profile_set_hdr` to adjust the base brightness and Reinhard
   normalization of the PQ/HLG tone mapper.  No real-world sample ships a type-5 OBU, so the
   path is exercised only on hand-crafted bitstreams.
-- **HEVC** is intra-frame only: only IDR and non-IDR intra-coded slices are decoded.  No
-  inter-slice motion compensation, no lossless mode, no SEI parsing.  Motion-vector machinery
+- **HEVC** is intra-frame only: only IDR slices (`IDR_W_RADL`, `IDR_N_LP`) are decoded; every
+  other VCL NAL type, CRA and all-intra TRAIL pictures included, returns `-ENOTSUP`.  No
+  inter-slice motion compensation, no lossless mode; SEI messages are parsed and discarded.  Motion-vector machinery
   (`sps_max_num_ref_pic_in_sps`, `inter_slice_flag`, etc.) is parsed from headers but never
   drives the reconstructor.  The CT-address remapping tables
   (`CtbAddrRsToTs`, `CtbAddrTsToRs`, `TileId`, `MinTbAddrZs`) are built correctly in

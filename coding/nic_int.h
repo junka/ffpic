@@ -37,6 +37,10 @@ struct nic_int_layer {
     int32_t *wsum;       /* cout: sum of that filter's weights over (cin,kh,kw).
                           * The VNNI path runs unsigned activations (a + 128) and
                           * needs -128 * wsum folded into the accumulator start. */
+    int8_t *wpack;       /* 1x1 GEMM path: (cin/4) blocks of 32 bytes, each block
+                          * holding four weights repeated eight times, so the
+                          * kernel loads the dpbusd operand instead of building
+                          * it per pixel group.  NULL for k > 1. */
     float *wscale;       /* cout */
     int32_t *bq;         /* cout */
     int64_t *mult;       /* cout */

@@ -111,6 +111,33 @@ load_chain(const struct tensor_dir *dir, const char *cname, int nlayers,
                             for (int c = 0; c < L->cin; c++)
                                 L->wsum[o] += row[c];
                         }
+                    /* 1x1 layers also get the VNNI broadcast operand built up
+                     * front.  One 256-bit operand covers eight int32 lanes;
+                     * across the eight pixels of a group, four channel lanes
+                     * are used (lane*4 + c), so slot (c*4 + c) of every lane
+                     * must hold weight c.  That is four weights each repeated
+                     * eight times, laid out as 32 bytes per four-channel
+                     * group.  Built once here instead of a load-and-broadcast
+                     * per pixel group inside the kernel. */
+                    if (kk == 1) {
+                        int npk = (L->cin + 3) / 4;     /* four-channel groups */
+                        L->wpack = malloc((size_t)L->cout * (size_t)npk * 32);
+                        if (!L->wpack)
+                            return -ENOMEM;
+                        for (int o = 0; o < L->cout; o++) {
+                            int8_t *dst = L->wpack + (size_t)o * npk * 32;
+                            const int8_t *src = L->wqT + (size_t)o * L->cin;
+                            for (int p4 = 0; p4 < npk; p4++) {
+                                int8_t *blk = dst + (size_t)p4 * 32;
+                                for (int j = 0; j < 8; j++)
+                                    for (int c = 0; c < 4; c++) {
+                                        int ch = p4 * 4 + c;
+                                        blk[j * 4 + c] =
+                                            ch < L->cin ? src[ch] : 0;
+                                    }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -243,6 +270,7 @@ static void free_chain(struct nic_int_chain *ch)
         free(ch->layer[i].wq);
         free(ch->layer[i].wqT);
         free(ch->layer[i].wsum);
+        free(ch->layer[i].wpack);
         free(ch->layer[i].wscale);
         free(ch->layer[i].bq);
         free(ch->layer[i].mult);
@@ -445,6 +473,138 @@ nhwc_dot(const int8_t *base, const int8_t *w, int wp, int cin, int k, size_t wst
     return nhwc_hsum(vacc) + tail;
 }
 
+/* 1x1 convolution as a GEMM with the pixel as the vector dimension.
+ *
+ * The per-pixel kernels above give one int32 per dpbusd chain, so a 1x1 layer
+ * spends as many instructions reducing as multiplying.  Here the activation is
+ * packed so that one 256-bit register holds eight pixels with four channels
+ * each: every dpbusd lane ends up being one pixel's partial sum, and after
+ * accumulating all channel blocks the eight lanes are eight finished outputs.
+ * Two accumulators cover channels 0-3 and 4-7, added at the end, and the result
+ * is stored straight into the planar output plane - no horizontal sum anywhere.
+ *
+ * Activation layout (cin rounded up to a multiple of 8, P rounded up to 8):
+ *   ((cb * 2 + half) * (P/8) + pg) * 32 + lane * 4 + c
+ * i.e. for each group of 8 channels, the low four channels of each 8-pixel
+ * group, then the high four.  Stored unsigned as a + 128 like the NHWC kernel,
+ * so the accumulator starts at bq - 128*wsum.
+ *
+ * Weights are broadcast on the fly with _mm256_set1_epi32, so this needs no
+ * extra weight buffer and no change to the file format. */
+/* True when the CPU has AVX-VNNI, so the dpbusd kernels can run.  The
+ * __builtin_cpu_supports guard also covers running a binary built for a newer
+ * CPU on an older one. */
+static int
+vnni_available(void)
+{
+    static int ok = -1;
+    if (ok < 0)
+        ok = __builtin_cpu_supports("avxvnni") ? 1 : 0;
+    return ok;
+}
+
+#define GEMM_PG 8       /* pixels per register */
+
+static int
+conv_int_gemm_vnni(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
+{
+    int cin = L->cin, cout = L->cout, k = L->kh;
+    size_t P = (size_t)H * W;
+    int pg = (int)((P + GEMM_PG - 1) / GEMM_PG);       /* pixel groups */
+    int npk = (cin + 3) / 4;                           /* four-channel groups */
+    uint8_t *a = malloc((size_t)npk * 2 * (size_t)pg * 32);
+    int vnni = 0;
+#if defined(__AVXVNNI__)
+    vnni = vnni_available();
+#endif
+
+    if (!k || k != 1)
+        return -EINVAL;
+    if (!a)
+        return -ENOMEM;
+
+    /* planar C x H x W -> packed groups of eight pixels.  Channels past cin
+     * (and pixels past P) are the zero int8, stored as 128 unsigned, so they
+     * contribute nothing once the 128 offset is cancelled. */
+    for (int p4 = 0; p4 < npk; p4++)
+        for (int half = 0; half < 2; half++)
+            for (int g = 0; g < pg; g++) {
+                uint8_t *d = a + (((size_t)p4 * 2 + (size_t)half) *
+                                  (size_t)pg + (size_t)g) * 32;
+                for (int lane = 0; lane < GEMM_PG; lane++) {
+                    size_t p = (size_t)g * GEMM_PG + (size_t)lane;
+                    for (int c = 0; c < 4; c++) {
+                        int ch = p4 * 4 + half * 4 + c;
+                        int v = (p < P && ch < cin) ? in[(size_t)ch * P + p] : 0;
+                        d[(size_t)lane * 4 + (size_t)c] = (uint8_t)(v + 128);
+                    }
+                }
+            }
+
+    (void)vnni;
+    for (int o = 0; o < cout; o++) {
+        int32_t *op = acc + (size_t)o * P;
+        const int8_t *wr = L->wqT + (size_t)o * cin;   /* (1, cout, cin) */
+        const int8_t *wp = L->wpack + (size_t)o * npk * 32;
+        int32_t bias = L->bq[o] - 128 * L->wsum[o];
+
+#if defined(__AVXVNNI__)
+        if (vnni) {
+            for (int g = 0; g < pg; g++) {
+                __m256i va = _mm256_set1_epi32(bias);
+                __m256i vb = _mm256_setzero_si256();
+                int p4;
+
+                for (p4 = 0; p4 + 2 <= npk; p4 += 2) {
+                    const uint8_t *lo = a + (((size_t)p4 * 2) *
+                                             (size_t)pg + (size_t)g) * 32;
+                    const uint8_t *hi = lo + (size_t)pg * 32;
+                    va = _mm256_dpbusd_avx_epi32(
+                        va, _mm256_loadu_si256((const __m256i *)lo),
+                        _mm256_loadu_si256((const __m256i *)(wp + (size_t)p4 * 32)));
+                    vb = _mm256_dpbusd_avx_epi32(
+                        vb, _mm256_loadu_si256((const __m256i *)hi),
+                        _mm256_loadu_si256((const __m256i *)(wp + (size_t)(p4 + 1) * 32)));
+                }
+                /* an odd number of four-channel groups leaves one behind */
+                if (p4 < npk)
+                    va = _mm256_dpbusd_avx_epi32(
+                        va, _mm256_loadu_si256((const __m256i *)(a +
+                            (((size_t)p4 * 2) * (size_t)pg + (size_t)g) * 32)),
+                        _mm256_loadu_si256((const __m256i *)(wp + (size_t)p4 * 32)));
+                va = _mm256_add_epi32(va, vb);
+                /* Every channel is covered by a four-channel group now: the
+                 * groups past cin hold 0 (+128), which the bias's
+                 * -128*wsum already cancels, so there is no tail. */
+                {
+                    size_t p0 = (size_t)g * GEMM_PG;
+                    size_t n = P - p0 < GEMM_PG ? P - p0 : GEMM_PG;
+                    if (n == GEMM_PG)
+                        _mm256_storeu_si256((__m256i *)(op + p0), va);
+                    else {
+                        int32_t tmp[GEMM_PG];
+                        _mm256_storeu_si256((__m256i *)tmp, va);
+                        for (size_t i = 0; i < n; i++)
+                            op[p0 + i] = tmp[i];
+                    }
+                }
+            }
+            continue;
+        }
+#endif
+        /* scalar fallback, same arithmetic */
+        for (size_t p = 0; p < P; p++) {
+            int32_t s = bias;
+            for (int c = 0; c < cin; c++)
+                s += (int)in[(size_t)c * P + p] * (int)wr[c];
+            op[p] = s;
+        }
+        (void)a;
+    }
+    free(a);
+    return 0;
+}
+
 /* Output channels are processed in blocks so the accumulator planes being
  * written stay cache resident, and each NHWC activation patch is reused by
  * every output in the block instead of being re-read once per output. */
@@ -493,15 +653,6 @@ planar_to_nhwc(const int8_t *in, int cin, int H, int W, int p,
  * instruction against the 16 of cvtepi8_epi16 + madd_epi16, and no sign
  * extension of the activation.  The activation is stored as a + 128, so the
  * caller starts the accumulator at bq - 128*wsum to cancel the offset. */
-static int
-vnni_available(void)
-{
-    static int ok = -1;
-    if (ok < 0)
-        ok = __builtin_cpu_supports("avxvnni") ? 1 : 0;
-    return ok;
-}
-
 /* Same output-channel blocking as conv_int_nhwc, with the unsigned kernel.
  *
  * The activation patch is read once per pixel and reused by all NHWC_OB
@@ -630,6 +781,12 @@ conv_int(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t 
          * 8-wide path.  All three produce the same int32 accumulator. */
         if (L->wqT) {
 #if defined(__AVXVNNI__)
+            /* 1x1 layers have poor arithmetic intensity in the per-pixel
+             * kernels (one reduction per two dpbusd); the GEMM form makes the
+             * pixel the vector dimension instead. */
+            if (L->kh == 1 && L->kw == 1 && L->wpack &&
+                vnni_available() && conv_int_gemm_vnni(L, in, H, W, acc) == 0)
+                return;
             if (vnni_available() && conv_int_nhwc_vnni(L, in, H, W, acc) == 0)
                 return;
 #endif

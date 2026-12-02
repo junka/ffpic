@@ -34,7 +34,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .export import build_tables, export_bytes, model_id
+from .export import build_tables, dequantised_model, export_bytes, model_id
 from .model import load_checkpoint, pad_to_align
 from . import metrics
 from .rans import RansDecoder, RansEncoder
@@ -89,6 +89,8 @@ class Codec:
             from .intscale import export_scale_net_bytes
             blob = blob + export_scale_net_bytes(scale_net)
         self.id = model_id(blob)
+        # reference synthesis must use the weights the file actually holds
+        self.ref_model = dequantised_model(self.model) if quantise else self.model
 
     @torch.no_grad()
     def encode(self, rgb, rate_idx=0):
@@ -146,7 +148,13 @@ class Codec:
         return self._synthesize(y_hat, h, w)
 
     def _synthesize(self, y_hat, h, w):
-        x_hat = self.model.g_s(y_hat)[0, :, :h, :w].clamp(0, 1)
+        # with the integer scale model the g_s sub-pixel convs run in int8, the
+        # same arithmetic as the C decoder, so the reference picture matches it
+        m = self.ref_model
+        if self.scale_net is not None:
+            x_hat = self.scale_net.synthesize(y_hat, model=m)[0, :, :h, :w].clamp(0, 1)
+        else:
+            x_hat = m.g_s(y_hat)[0, :, :h, :w].clamp(0, 1)
         return torch.round(x_hat * 255).byte().permute(1, 2, 0).numpy()
 
 

@@ -58,6 +58,26 @@ class IntScaleModel:
                 ("head.%d.2" % k, model.head[k][2], False, True),
                 ("head.%d.4" % k, model.head[k][4], False, False),
             ])
+        # g_s sub-pixel stages (the four k=3 convs that dominate g_s time);
+        # they are pure conv + PixelShuffle, no residual, so a plain chain
+        # suffices.  The residual blocks between them also run in int8; each is
+        # a 1x1 / 3x3 / 1x1 body whose output is added back to its float input.
+        self.gs_sub = [
+            _chain([("gss%d" % i, model.g_s[2 + i * (model.res_blocks + 1)][0], True, False)])
+            for i in range(4)
+        ]
+        self.gs_res = [[] for _ in range(3)]
+        for st in range(3):
+            base = 2 + st * (model.res_blocks + 1) + 1
+            for b in range(model.res_blocks):
+                body = model.g_s[base + b].body
+                ch = _chain([
+                    ("gsr%d_%d.0" % (st, b), body[0], False, True),
+                    ("gsr%d_%d.1" % (st, b), body[2], False, True),
+                    ("gsr%d_%d.2" % (st, b), body[4], False, False),
+                ])
+                ch.residual = True
+                self.gs_res[st].append(ch)
         self.calibrated = False
 
     # ---------------------------------------------------------- calibrate
@@ -101,9 +121,56 @@ class IntScaleModel:
                 if first:
                     self.head[k].calibrate(cat0, more=[cat1])
                 hats.append(hat_float)
+            if first:
+                self._calibrate_gs(y, hyper, hats, hh, ww, a)
             first = False
         self.calibrated = True
         return self
+
+    @torch.no_grad()
+    def _calibrate_gs(self, y, hyper, hats, hh, ww, a):
+        """Run the float g_s to get each sub-pixel stage's real input, and fix
+        the integer chain there.  The activation scale at each stage must cover
+        what synthesis actually feeds it, not a random tensor."""
+        g = self.model.g_s
+        rb = self.model.res_blocks
+        cur = torch.cat(hats, dim=1)       # y_hat, the g_s input
+        cur = g[0](cur)
+        cur = g[1](cur)
+        for i in range(4):
+            base = 2 + i * (rb + 1)
+            cur = self.gs_sub[i].calibrate(cur)  # calibrate on this stage's input
+            # advance through the residual blocks that follow, the same way the
+            # decoder will (int8 body added to the float input)
+            if i < 3:
+                for b in range(rb):
+                    self.gs_res[i][b].calibrate(cur)
+                    cur = self.gs_res[i][b].forward(cur)
+
+    @torch.no_grad()
+    def gs_subpel(self, i, x):
+        """Integer sub-pixel stage i on a float input; returns float, already
+        pixel-shuffled, matching g_s[2 + i*(rb+1)]."""
+        return self.gs_sub[i].forward(x)
+
+    @torch.no_grad()
+    def synthesize(self, y_hat, model=None):
+        """g_s with its sub-pixel convs and residual bodies in integers, exactly
+        the order the C decoder runs (coding/nic_grouped.c grouped_synthesize).
+        The Swin blocks stay float, as they do there.
+
+        model: unused now that the residual bodies are integer too; kept so
+        callers that pass a dequantised copy still work."""
+        m = model or self.model
+        g = m.g_s
+        rb = m.res_blocks
+        cur = g[1](g[0](y_hat))
+        for i in range(4):
+            cur = self.gs_sub[i].forward(cur)
+            if i < 3:
+                for b in range(rb):
+                    cur = self.gs_res[i][b].forward(cur)
+        return cur
 
     @torch.no_grad()
     def _float_group_hat(self, k, yk, ctx, a, hh, ww):
@@ -167,16 +234,32 @@ def export_scale_net_bytes(scale_net):
             chains.append(("cc%d" % (k - 1), scale_net.cc[k]))
         chains.append(("sc%d" % k, scale_net.sc[k]))
         chains.append(("head%d" % k, scale_net.head[k]))
+    for i, ch in enumerate(scale_net.gs_sub):
+        chains.append(("gss%d" % i, ch))
+    for st, blks in enumerate(scale_net.gs_res):
+        for b, ch in enumerate(blks):
+            chains.append(("gsr%d_%d" % (st, b), ch))
     for cname, ch in chains:
         for i, layer in enumerate(ch.layers):
             p = "%s.%d" % (cname, i)
             tensors.append((p + ".wq", layer.wq.to(torch.int8).numpy()))
+            # transposed weights (kh*kw, cout, cin) for the NHWC maddubs path;
+            # only worth it for the g_s chains, whose maps are the large ones
+            if cname.startswith("gss") or cname.startswith("gsr"):
+                k = layer.k
+                # wq is (cout, cin, k, k); -> (k*k, cout, cin)
+                wt = layer.wq.permute(2, 3, 0, 1).reshape(k * k, layer.cout, layer.cin)
+                tensors.append((p + ".wqT", wt.contiguous().to(torch.int8).numpy()))
             tensors.append((p + ".wscale", layer.w_scales.float().numpy()))
             tensors.append((p + ".bq", layer.bq.to(torch.int32).numpy()))
             tensors.append((p + ".mult", layer.mult.to(torch.int64).numpy()))
             tensors.append((p + ".iscale", np.array([layer.in_scale], dtype=np.float32)))
             tensors.append((p + ".oscale", np.array([layer.out_scale], dtype=np.float32)))
-            # per-layer post-ops: bit 0 subpel, bit 1 relu
-            kick = (1 if ch.subpel[i] else 0) | (2 if ch.relu_after[i] else 0)
+            # per-layer post-ops: bit 0 subpel, bit 1 relu, bit 2 residual add
+            # (the residual flag belongs to the chain, applied after the last
+            # layer, so it is carried on every layer's kick and read from the
+            # last one)
+            kick = ((1 if ch.subpel[i] else 0) | (2 if ch.relu_after[i] else 0) |
+                    (4 if ch.residual else 0))
             tensors.append((p + ".kick", np.array([kick], dtype=np.int32)))
     return serialize(tensors)

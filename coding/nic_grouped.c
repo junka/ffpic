@@ -573,18 +573,48 @@ grouped_synthesize(const struct nic_model *m, float *y_hat, int yh, int yw,
             return -ENOMEM;
         cur = n2;
     }
+    /* The g_s integer chains rebuild g_s exactly as python/nic/intscale.py
+     * synthesize() does: sub-pixel stages and residual bodies in int8 (the
+     * residual add is the one float op), the Swin blocks in float.  Files from
+     * before g_s was integerised have no gss/gsr tensors and fall through to
+     * the float primitives. */
     for (int st = 0; st < 4; st++) {
-        float *up = nic_subpel(&g->gs_sub[st], cur, &H, &W);
+        float *up;
+        if (m->has_int_net && m->int_net.has_gs) {
+            /* int8 sub-pixel: the chain applies PixelShuffle after its conv,
+             * so nic_int_run returns the upsampled float, like nic_subpel */
+            int oh, ow;
+            up = nic_int_run(&m->int_net.gs_sub[st], cur, H, W, &oh, &ow);
+            if (up) {
+                H = oh;
+                W = ow;
+            }
+        } else {
+            up = nic_subpel(&g->gs_sub[st], cur, &H, &W);
+        }
         free(cur);
         if (!up)
             return -ENOMEM;
         cur = up;
         if (st < 3)
-            for (int b = 0; b < g->res_blocks; b++)
-                if (res_forward(&g->gs_res[st][b], cur, N, H, W)) {
+            for (int b = 0; b < g->res_blocks; b++) {
+                if (m->has_int_net && m->int_net.has_gs >= 2) {
+                    /* residual body in int8; nic_int_run adds the float input
+                     * back and returns a fresh buffer, like res_forward */
+                    int oh, ow;
+                    float *out = nic_int_run(&m->int_net.gs_res[st][b], cur, H, W,
+                                             &oh, &ow);
+                    if (!out) {
+                        free(cur);
+                        return -ENOMEM;
+                    }
+                    free(cur);
+                    cur = out;
+                } else if (res_forward(&g->gs_res[st][b], cur, N, H, W)) {
                     free(cur);
                     return -ENOMEM;
                 }
+            }
     }
     {
         size_t plane = (size_t)H * W;

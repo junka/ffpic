@@ -91,6 +91,13 @@ load_chain(const struct tensor_dir *dir, const char *cname, int nlayers,
         L->kh = (int)tw->dims[2];
         L->kw = (int)tw->dims[3];
         L->wq = (int8_t *)get_i8(dir, n, &cnt);
+        /* optional transposed weights for the NHWC path: (kh*kw, cout, cin) */
+        snprintf(n, sizeof(n), "%s.%d.wqT", cname, i);
+        {
+            uint32_t td[3] = {(uint32_t)(L->kh * L->kw), (uint32_t)L->cout, (uint32_t)L->cin};
+            if (nic_find(dir, n, NIC_DT_I8, 3, td))
+                L->wqT = (int8_t *)get_i8(dir, n, &cnt);
+        }
         snprintf(n, sizeof(n), "%s.%d.wscale", cname, i);
         L->wscale = get_f32(dir, n, &cnt);
         snprintf(n, sizeof(n), "%s.%d.bq", cname, i);
@@ -114,6 +121,9 @@ load_chain(const struct tensor_dir *dir, const char *cname, int nlayers,
             int kick = (int32_t)nic_rd_le32(tk->data);
             L->subpel = kick & 1;
             L->relu = (kick >> 1) & 1;
+            /* bit 2 is the chain's residual flag; every layer carries it so
+             * the chain records it wherever the writer happened to set it */
+            ch->residual = (kick >> 2) & 1;
         }
         /* geometry: stride/pad/groups are all 1 / k/2 / 1 for these convs */
         L->stride = 1;
@@ -175,6 +185,35 @@ nic_int_load(const struct tensor_dir *dir, struct nic_int_net *net)
         if ((ret = load_chain(dir, n, 3, &net->head[k])))
             goto out;
     }
+    /* g_s chains are optional: older integer blocks predate them and keep g_s
+     * fully float.  Their presence switches that part of synthesis to int8;
+     * has_gs records how far that goes (1 = sub-pixel, 2 = residual too). */
+    if (nic_find(dir, "gss0.0.wq", NIC_DT_I8, 4, NULL)) {
+        for (k = 0; k < 4; k++) {
+            char gn[32];
+            snprintf(gn, sizeof(gn), "gss%d", k);
+            if ((ret = load_chain(dir, gn, 1, &net->gs_sub[k])))
+                goto out;
+        }
+        net->has_gs = 1;
+    }
+    /* residual bodies are optional too; a block only loads when its first
+     * tensor is present, so a file from before they were integerised still
+     * decodes through the float residual blocks. */
+    if (nic_find(dir, "gsr0_0.0.wq", NIC_DT_I8, 4, NULL)) {
+        for (k = 0; k < 3; k++)
+            for (int b = 0; b < NIC_INT_MAX_RES; b++) {
+                char gn[32], probe[48];
+                snprintf(gn, sizeof(gn), "gsr%d_%d", k, b);
+                snprintf(probe, sizeof(probe), "%s.0.wq", gn);
+                if (!nic_find(dir, probe, NIC_DT_I8, 4, NULL))
+                    break;
+                if ((ret = load_chain(dir, gn, 3, &net->gs_res[k][b])))
+                    goto out;
+            }
+        if (net->has_gs)
+            net->has_gs = 2;   /* sub-pixel and residual bodies both integer */
+    }
     ret = 0;
 out:
     if (ret)
@@ -186,6 +225,7 @@ static void free_chain(struct nic_int_chain *ch)
 {
     for (int i = 0; i < ch->nlayers; i++) {
         free(ch->layer[i].wq);
+        free(ch->layer[i].wqT);
         free(ch->layer[i].wscale);
         free(ch->layer[i].bq);
         free(ch->layer[i].mult);
@@ -204,6 +244,11 @@ nic_int_free(struct nic_int_net *net)
         free_chain(&net->sc[k]);
         free_chain(&net->head[k]);
     }
+    for (int k = 0; k < 4; k++)
+        free_chain(&net->gs_sub[k]);
+    for (int k = 0; k < 3; k++)
+        for (int b = 0; b < NIC_INT_MAX_RES; b++)
+            free_chain(&net->gs_res[k][b]);
 }
 
 /* ------------------------------------------------------------- compute */
@@ -333,6 +378,101 @@ conv_int_avx2(const struct nic_int_layer *L, const int8_t *in, int H, int W, int
 }
 #endif
 
+/* NHWC convolution on int8: planar input -> padded NHWC, dot product of 16
+ * input channels at a time with madd_epi16 (s8 widened to s16, no saturation,
+ * no bias trick), output planar int32.  Needs L->wqT laid out (kh*kw, cout,
+ * cin) so each (ky,kx,out) channel block is contiguous.  Exact: the int32
+ * accumulator is the same sum of products as conv_int_scalar. */
+#if defined(__AVX2__)
+static int32_t
+nhwc_hsum(__m256i d)
+{
+    __m128i lo = _mm256_castsi256_si128(d), hi = _mm256_extracti128_si256(d, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
+    return _mm_cvtsi128_si32(s);
+}
+
+/* one output channel's dot product over a kxk patch, cin int8 values.
+ * w points at that channel's cin values for (ky,kx)=(0,0); successive kernel
+ * positions are wstride apart because wqT is (k*k, cout, cin). */
+static inline int32_t
+nhwc_dot(const int8_t *base, const int8_t *w, int wp, int cin, int k, size_t wstride)
+{
+    int32_t a = 0;
+    int ky, kx, c;
+
+    for (ky = 0; ky < k; ky++)
+        for (kx = 0; kx < k; kx++) {
+            const int8_t *ap = base + (size_t)ky * wp * cin + (size_t)kx * cin;
+            const int8_t *wo = w + (size_t)(ky * k + kx) * wstride;
+            for (c = 0; c + 16 <= cin; c += 16) {
+                /* int8 -> int16 then madd: pairwise products are
+                 * <= 127*127 = 16129 and sum <= 32258, no saturation */
+                __m256i va = _mm256_cvtepi8_epi16(
+                    _mm_loadu_si128((const __m128i *)(ap + c)));
+                __m256i vw = _mm256_cvtepi8_epi16(
+                    _mm_loadu_si128((const __m128i *)(wo + c)));
+                a += nhwc_hsum(_mm256_madd_epi16(va, vw));
+            }
+            for (; c < cin; c++)
+                a += (int)ap[c] * (int)wo[c];
+        }
+    return a;
+}
+
+/* Output channels are processed in blocks so the accumulator planes being
+ * written stay cache resident, and each NHWC activation patch is reused by
+ * every output in the block instead of being re-read once per output. */
+#define NHWC_OB 8
+
+static int
+conv_int_nhwc(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
+{
+    int cin = L->cin, cout = L->cout, k = L->kh, p = k / 2;
+    int hp = H + 2 * p, wp = W + 2 * p;
+    size_t plane = (size_t)H * W;
+    int8_t *nh = calloc((size_t)hp * wp * cin, 1);   /* zero-padded NHWC */
+
+    if (!nh)
+        return -ENOMEM;
+    /* planar C x H x W -> padded NHWC (hp, wp, cin) */
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int8_t *d = nh + ((size_t)(y + p) * wp + (x + p)) * cin;
+            for (int c = 0; c < cin; c++)
+                d[c] = in[(size_t)c * plane + (size_t)y * W + x];
+        }
+
+    for (int o0 = 0; o0 < cout; o0 += NHWC_OB) {
+        int ob = cout - o0 < NHWC_OB ? cout - o0 : NHWC_OB;
+
+        /* bias into this block's accumulator planes, same as the planar path */
+        for (int j = 0; j < ob; j++) {
+            int32_t *op = acc + (size_t)(o0 + j) * plane;
+            int32_t b = L->bq[o0 + j];
+            for (size_t i = 0; i < plane; i++)
+                op[i] = b;
+        }
+        /* weights of this block: wqT is (k*k, cout, cin) */
+        const int8_t *wb = L->wqT + (size_t)o0 * cin;
+        size_t wstride = (size_t)cout * cin;
+
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                const int8_t *base = nh + ((size_t)y * wp + x) * cin;
+                int32_t *op = acc + (size_t)o0 * plane + (size_t)y * W + x;
+                for (int j = 0; j < ob; j++)
+                    op[(size_t)j * plane] +=
+                        nhwc_dot(base, wb + (size_t)j * cin, wp, cin, k, wstride);
+            }
+    }
+    free(nh);
+    return 0;
+}
+#endif
+
 static void
 conv_int(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
 {
@@ -342,6 +482,11 @@ conv_int(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t 
     if (scalar < 0)
         scalar = getenv("NIC_NO_SIMD") != NULL;
     if (!scalar) {
+        /* NHWC path when the transposed weights are present (g_s sub-pixel
+         * stages, where the map is large enough to pay off); otherwise the
+         * planar 8-wide path. */
+        if (L->wqT && conv_int_nhwc(L, in, H, W, acc) == 0)
+            return;
         conv_int_avx2(L, in, H, W, acc);
         return;
     }
@@ -438,6 +583,13 @@ nic_int_run(const struct nic_int_chain *ch, const float *in, int H, int W,
             }
         }
         free(q);
+    }
+    /* residual chain: output = dequantised conv + the float input (same shape,
+     * because the body preserves channels and resolution) */
+    if (ch->residual && out) {
+        size_t nn = (size_t)c * (size_t)h * w;
+        for (size_t j = 0; j < nn; j++)
+            out[j] += in[j];
     }
     *outH = h; *outW = w;
     return out;

@@ -227,8 +227,17 @@ convolutions: int8 weights and activations, int32 accumulation, int8 output via
 a 64-bit multiply and a round-half-to-even shift.  This is bit-exact across
 implementations because integer accumulation is exact and order-independent,
 and the only int<->float steps are single IEEE operations (quantise the input,
-dequantise the output), each correctly rounded.  g_s stays float; it affects the
-picture, never the bitstream.
+dequantise the output), each correctly rounded.
+
+g_s needs none of that exactness — it affects the picture, never the bitstream —
+but the same machinery runs it anyway for speed.  The four sub-pixel convs and
+the nine residual bodies go through int8 chains (the residual add is one float
+op); the two Swin blocks stay float.  On kodim01 (768x512, one core, AVX2) the
+C decode goes from 5.57 s before g_s was integerised to 3.54 s; with the scalar
+fallback (NIC_NO_SIMD=1) it is 4.62 s, so the SIMD paths are worth about 1.1 s
+of that.  The C picture now matches Python's integer-reference decode exactly
+(2.2 M samples, max diff 0).  Those chains are marked `gss*` / `gsr*` in the integer block; a block
+without them still loads and uses the float primitives.
 
 It is training-free post-training quantisation (per-tensor activations,
 per-output-channel weights, calibrated on a few pictures).  Measured cost on the
@@ -236,7 +245,7 @@ trained DIV2K model: about +4% bpp.  The integer block is appended to the float
 model as a second NICW block in the .bin; its presence ("intmeta") switches the
 C decoder to the integer path.  C and Python agree bit for bit: the h_s chain
 matches to the last bit and a full real-model stream decodes to the Python
-picture (40 of 1.18M samples off by 1, from g_s float rounding only).
+integer-reference picture exactly (max pixel diff 0).
 
 ## 7. arch 1 versus arch 2
 
@@ -316,7 +325,9 @@ that the ids match.  The path from file to decoded picture:
 7. **Decode.**  nic_decode (nic.c) parses the header, checks the id, then
    dispatches: arch 1 to decode_mean_scale, arch 2 to nic_grouped_decode.
    The arch 2 decode reads z, runs h_s (float, or the integer chain when
-   has_int_net), then the grouped y decode, then g_s (float) to RGB.
+   has_int_net), then the grouped y decode, then g_s: int8 for the sub-pixel
+   stages and residual bodies when the block carries them (has_gs), float for
+   the Swin blocks and as the fallback.
 
 The weights are read into malloc'ed copies owned by struct nic_model; the
 .bin buffer itself is not retained.  nic_model_free releases everything,

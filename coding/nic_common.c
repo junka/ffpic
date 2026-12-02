@@ -341,54 +341,70 @@ conv2d_scalar(const struct nic_conv *cv, const float *in, int H, int W, float *o
 }
 
 #if defined(__AVX2__)
-/* eight pixels at a time; the accumulator order differs from the scalar loop,
- * so a reconstruction can round the other way in the last bit, which is the
- * same tolerance the float path already has against PyTorch. */
+/* Output channels in blocks: one pass over the input plane feeds every output
+ * in the block, so an input pixel is loaded once per block instead of once per
+ * output.  Without this the 1x1 convolutions in the residual blocks stream the
+ * whole plane per (o,c) pair and run at a tenth of the arithmetic peak.  The
+ * accumulator order is unchanged, so results match the per-output loop. */
+#define CONV_OB 8
+
 static void
 conv2d_avx2(const struct nic_conv *cv, const float *in, int H, int W, float *out)
 {
     size_t plane = (size_t)H * W;
     int k = cv->k, p = k / 2;
 
-    for (int o = 0; o < cv->cout; o++) {
-        float *op = out + o * plane;
-        __m256 vb = _mm256_set1_ps(cv->b[o]);
-        size_t i = 0;
-        for (; i + 8 <= plane; i += 8)
-            _mm256_storeu_ps(op + i, vb);
-        for (; i < plane; i++)
-            op[i] = cv->b[o];
+    for (int o0 = 0; o0 < cv->cout; o0 += CONV_OB) {
+        int ob = cv->cout - o0 < CONV_OB ? cv->cout - o0 : CONV_OB;
+
+        for (int j = 0; j < ob; j++) {
+            float *op = out + (size_t)(o0 + j) * plane;
+            __m256 vb = _mm256_set1_ps(cv->b[o0 + j]);
+            size_t i = 0;
+            for (; i + 8 <= plane; i += 8)
+                _mm256_storeu_ps(op + i, vb);
+            for (; i < plane; i++)
+                op[i] = cv->b[o0 + j];
+        }
 
         for (int c = 0; c < cv->cin; c++) {
             const float *ip = in + (size_t)c * plane;
-            const float *wk = cv->w + ((size_t)o * cv->cin + c) * k * k;
             for (int ky = 0; ky < k; ky++) {
                 int dy = ky - p;
                 for (int kx = 0; kx < k; kx++) {
                     int dx = kx - p;
                     int x0 = dx < 0 ? -dx : 0, x1 = dx > 0 ? W - dx : W;
-                    float wv = wk[ky * k + kx];
-                    __m256 vw = _mm256_set1_ps(wv);
                     int span = x1 - x0;
+                    __m256 vw[CONV_OB];
                     if (span <= 0)
                         continue;
+                    for (int j = 0; j < ob; j++)
+                        vw[j] = _mm256_set1_ps(
+                            cv->w[((size_t)(o0 + j) * cv->cin + c) * k * k + ky * k + kx]);
                     for (int y = 0; y < H; y++) {
                         int iy = y + dy;
                         const float *ir;
-                        float *orow;
                         int x;
                         if (iy < 0 || iy >= H)
                             continue;
                         ir = ip + (size_t)iy * W + dx;
-                        orow = op + (size_t)y * W;
                         for (x = 0; x + 8 <= span; x += 8) {
                             __m256 vi = _mm256_loadu_ps(ir + x0 + x);
-                            __m256 vo = _mm256_loadu_ps(orow + x0 + x);
-                            vo = _mm256_fmadd_ps(vi, vw, vo);
-                            _mm256_storeu_ps(orow + x0 + x, vo);
+                            for (int j = 0; j < ob; j++) {
+                                float *orow = out + (size_t)(o0 + j) * plane +
+                                              (size_t)y * W + x0 + x;
+                                _mm256_storeu_ps(orow,
+                                                 _mm256_fmadd_ps(vi, vw[j],
+                                                                 _mm256_loadu_ps(orow)));
+                            }
                         }
-                        for (; x < span; x++)
-                            orow[x0 + x] += wv * ir[x0 + x];
+                        for (; x < span; x++) {
+                            float v = ir[x0 + x];
+                            for (int j = 0; j < ob; j++)
+                                out[(size_t)(o0 + j) * plane + (size_t)y * W + x0 + x] +=
+                                    v * cv->w[((size_t)(o0 + j) * cv->cin + c) * k * k +
+                                              ky * k + kx];
+                        }
                     }
                 }
             }

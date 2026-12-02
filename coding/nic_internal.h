@@ -18,7 +18,11 @@ extern "C"{
 #include "nic_int.h"
 
 #define NIC_MAX_CH          1024
-#define NIC_MAX_TENSORS     512
+/* the trained arch 2 decoder plus its g_s integer chains is ~690 tensors: a
+ * 221-tensor float block and a 466-tensor integer block (h_s, cc, sc, head,
+ * the four sub-pixel stages and the nine residual bodies).  Leave headroom for
+ * a larger M or more residual blocks. */
+#define NIC_MAX_TENSORS     1024
 #define NIC_MAX_NDIM        4
 #define NIC_ALIGN           64
 #define NIC_MAX_GROUPS      16

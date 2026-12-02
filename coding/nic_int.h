@@ -9,6 +9,7 @@ extern "C"{
 #include <stdint.h>
 
 #define NIC_INT_MAX_GROUPS 16
+#define NIC_INT_MAX_RES    8   /* matches NIC_MAX_RES_BLOCKS in nic_internal.h */
 
 struct tensor_dir;   /* nic_internal.h */
 
@@ -18,7 +19,11 @@ struct tensor_dir;   /* nic_internal.h */
  * The networks that produce an entropy-model scale — h_s, cc, sc and the
  * group heads — run here as int8 convolutions with int32 accumulation and a
  * fixed-point requantisation, so the scale that picks a CDF table is identical
- * to what Python computed, independent of float rounding.  g_s stays float.
+ * to what Python computed, independent of float rounding.
+ *
+ * The same machinery also runs g_s: the four sub-pixel convs and the residual
+ * bodies in int8 (the residual add is one float op), which roughly halves the
+ * synthesis time.  Both are optional in the file so an older block still loads.
  *
  * Parameters come from the second NICW block that intscale.export_scale_net_bytes
  * appends after the float model; nic_int_load() reads it.
@@ -27,7 +32,8 @@ struct tensor_dir;   /* nic_internal.h */
 struct nic_int_layer {
     int cout, cin, kh, kw, stride, pad, groups;
     int subpel, relu;    /* post-ops: PixelShuffle(2) and/or ReLU */
-    int8_t *wq;          /* cout, cin, kh, kw */
+    int8_t *wq;          /* cout, cin, kh, kw  (planar path) */
+    int8_t *wqT;         /* (kh*kw), cout, cin  (NHWC path; NULL if absent) */
     float *wscale;       /* cout */
     int32_t *bq;         /* cout */
     int64_t *mult;       /* cout */
@@ -36,6 +42,7 @@ struct nic_int_layer {
 
 struct nic_int_chain {
     int nlayers;
+    int residual;   /* add the chain's float input to its output (res-block body) */
     struct nic_int_layer *layer;
 };
 
@@ -45,6 +52,9 @@ struct nic_int_net {
     struct nic_int_chain cc[NIC_INT_MAX_GROUPS];
     struct nic_int_chain sc[NIC_INT_MAX_GROUPS];
     struct nic_int_chain head[NIC_INT_MAX_GROUPS];
+    int has_gs;                       /* g_s integer chains present */
+    struct nic_int_chain gs_sub[4];   /* g_s sub-pixel stages */
+    struct nic_int_chain gs_res[3][NIC_INT_MAX_RES]; /* residual bodies */
 };
 
 /* Parses the integer block from a directory that already holds the float model

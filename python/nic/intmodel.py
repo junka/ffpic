@@ -7,7 +7,8 @@ for a few of the ~290k symbols and desynchronises the stream.
 
 So h_s, cc, sc and the group heads — pure Conv2d + ReLU + PixelShuffle — run
 as integer networks: int8 weights and activations, int32 accumulation, int8
-output.  g_s stays float; it only affects the picture, never the bitstream.
+output.  The same arithmetic also runs g_s (the sub-pixel convs and the
+residual bodies), where it only affects the picture, never the bitstream.
 
 Why this is exactly reproducible where float is not:
 
@@ -80,11 +81,11 @@ class IntConvChain:
         self.subpel = subpel_flags
         self.layers = []
         self.relu_after = [False] * len(convs)
+        # residual=True: the chain is a residual bottleneck body, and its output
+        # is (dequantised conv result) + (the float input it was given).  The
+        # add is one float op, so it rounds identically everywhere.
+        self.residual = False
 
-    @torch.no_grad()
-    def calibrate(self, x):
-        """x: float input from the float model.  Returns the float output that
-        the integer path reproduces (so callers can chain or compare)."""
     @torch.no_grad()
     def calibrate(self, x, more=None):
         """x: float input from the float model.  `more`: optional extra inputs
@@ -134,6 +135,8 @@ class IntConvChain:
                 nxt.append(t)
             inputs = nxt
             cur = nxt[0]
+        if self.residual:
+            cur = cur + x
         return cur
 
     @torch.no_grad()
@@ -151,6 +154,8 @@ class IntConvChain:
                 out = F.relu(out)
             if i + 1 < len(self.layers):
                 cur = _quant_input(out, self.layers[i + 1].in_scale)
+        if self.residual:
+            out = out + x
         return out
 
 

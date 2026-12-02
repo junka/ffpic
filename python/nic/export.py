@@ -61,6 +61,24 @@ def _flat(cdfs):
             np.concatenate([np.asarray(c, dtype=np.int32) for c in cdfs]))
 
 
+def dequantised_model(model):
+    """A copy of model whose 4D convolution weights are the int8 values the
+    quantised export stores, multiplied back by their per-output-channel scale.
+
+    The C decoder reconstructs exactly these weights (nic_common.c load_weight),
+    so a reference picture computed with this copy matches it bit for bit
+    instead of differing by the quantisation noise of the float weights."""
+    import copy
+    from .intops import quantise_per_channel
+    m = copy.deepcopy(model).cpu().eval()
+    with torch.no_grad():
+        for mod in m.modules():
+            if isinstance(mod, torch.nn.Conv2d) and mod.weight.dim() == 4:
+                q, scales = quantise_per_channel(mod.weight.detach())
+                mod.weight.copy_(q.float() * scales.view(-1, 1, 1, 1))
+    return m
+
+
 @torch.no_grad()
 def collect(model, tables=None, decoder=False, quantise=False):
     """Tensor list for the .bin.

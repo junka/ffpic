@@ -18,9 +18,9 @@
  */
 
 #include <stdint.h>
-#include <immintrin.h>
 
 #ifdef __AVX2__
+#include <immintrin.h>
 
 /* Signed 64-bit right shift, n in [1, 63].  AVX2 only offers srli_epi64,
  * which fills with zeros, so the sign bits have to be put back by hand:

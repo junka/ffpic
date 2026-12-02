@@ -18,9 +18,9 @@
  */
 
 #include <stdint.h>
-#include <immintrin.h>
 
 #ifdef __AVX2__
+#include <immintrin.h>
 
 /* clip_sample / clip_sample16 from utils/colorspace.c, eight lanes at once.
  * The comparisons are ordered (non-NaN), matching the scalar <= / >= tests.

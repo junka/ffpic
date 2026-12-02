@@ -17,11 +17,11 @@
 
 #include <stdint.h>
 #include <stdbool.h>
-#include <immintrin.h>
 
 #include "utils.h"
 
 #ifdef __AVX2__
+#include <immintrin.h>
 
 /* ==================================================================== */
 /*  4x4 — shared lane layout                                             */

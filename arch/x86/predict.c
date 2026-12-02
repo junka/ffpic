@@ -13,11 +13,11 @@
  */
 
 #include <stdint.h>
-#include <immintrin.h>
 
 #include "utils.h"
 
 #ifdef __AVX2__
+#include <immintrin.h>
 
 /* Fill the whole n×n block with val.  dst is contiguous (stride == n), so
  * the block is treated as one n*n array of uint16 and written 16 samples

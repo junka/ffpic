@@ -491,6 +491,7 @@ nhwc_dot(const int8_t *base, const int8_t *w, int wp, int cin, int k, size_t wst
  *
  * Weights are broadcast on the fly with _mm256_set1_epi32, so this needs no
  * extra weight buffer and no change to the file format. */
+#if defined(__AVXVNNI__)
 /* True when the CPU has AVX-VNNI, so the dpbusd kernels can run.  The
  * __builtin_cpu_supports guard also covers running a binary built for a newer
  * CPU on an older one. */
@@ -604,6 +605,7 @@ conv_int_gemm_vnni(const struct nic_int_layer *L, const int8_t *in, int H, int W
     free(a);
     return 0;
 }
+#endif /* __AVXVNNI__ */
 
 /* Output channels are processed in blocks so the accumulator planes being
  * written stay cache resident, and each NHWC activation patch is reused by

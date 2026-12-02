@@ -34,6 +34,9 @@ struct nic_int_layer {
     int subpel, relu;    /* post-ops: PixelShuffle(2) and/or ReLU */
     int8_t *wq;          /* cout, cin, kh, kw  (planar path) */
     int8_t *wqT;         /* (kh*kw), cout, cin  (NHWC path; NULL if absent) */
+    int32_t *wsum;       /* cout: sum of that filter's weights over (cin,kh,kw).
+                          * The VNNI path runs unsigned activations (a + 128) and
+                          * needs -128 * wsum folded into the accumulator start. */
     float *wscale;       /* cout */
     int32_t *bq;         /* cout */
     int64_t *mult;       /* cout */

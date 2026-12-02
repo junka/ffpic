@@ -95,8 +95,24 @@ load_chain(const struct tensor_dir *dir, const char *cname, int nlayers,
         snprintf(n, sizeof(n), "%s.%d.wqT", cname, i);
         {
             uint32_t td[3] = {(uint32_t)(L->kh * L->kw), (uint32_t)L->cout, (uint32_t)L->cin};
-            if (nic_find(dir, n, NIC_DT_I8, 3, td))
+            if (nic_find(dir, n, NIC_DT_I8, 3, td)) {
                 L->wqT = (int8_t *)get_i8(dir, n, &cnt);
+                /* Per-filter weight sum, for the unsigned-activation kernels:
+                 * wqT is (kh*kw, cout, cin) contiguous, so each output's cin
+                 * values are a contiguous run at (kpos * cout + o) * cin. */
+                if (L->wqT) {
+                    size_t kk = (size_t)L->kh * L->kw;
+                    L->wsum = calloc((size_t)L->cout, sizeof(*L->wsum));
+                    if (!L->wsum)
+                        return -ENOMEM;
+                    for (int o = 0; o < L->cout; o++)
+                        for (size_t kp = 0; kp < kk; kp++) {
+                            const int8_t *row = L->wqT + (kp * L->cout + o) * (size_t)L->cin;
+                            for (int c = 0; c < L->cin; c++)
+                                L->wsum[o] += row[c];
+                        }
+                }
+            }
         }
         snprintf(n, sizeof(n), "%s.%d.wscale", cname, i);
         L->wscale = get_f32(dir, n, &cnt);
@@ -226,6 +242,7 @@ static void free_chain(struct nic_int_chain *ch)
     for (int i = 0; i < ch->nlayers; i++) {
         free(ch->layer[i].wq);
         free(ch->layer[i].wqT);
+        free(ch->layer[i].wsum);
         free(ch->layer[i].wscale);
         free(ch->layer[i].bq);
         free(ch->layer[i].mult);
@@ -433,23 +450,141 @@ nhwc_dot(const int8_t *base, const int8_t *w, int wp, int cin, int k, size_t wst
  * every output in the block instead of being re-read once per output. */
 #define NHWC_OB 8
 
+/* Scatter planar C x H x W into a zero-padded NHWC buffer, adding `bias` to
+ * every stored byte.  With bias = 0 the padding is the int8 zero; with
+ * bias = 128 the buffer holds unsigned activations (a + 128) and the padding
+ * is 128, which is what the VNNI kernel needs.
+ *
+ * Blocked 16 channels x 16 rows x 16 columns: the naive pixel-major order
+ * walks C planes with a stride of H*W bytes, so every channel is a separate
+ * cache line miss.  Staying inside a small tile keeps those 16 runs in L1. */
+#define XPOSE_TILE 16
+
+static void
+planar_to_nhwc(const int8_t *in, int cin, int H, int W, int p,
+               uint8_t *nh, int wp, int bias)
+{
+    size_t plane = (size_t)H * W;
+
+    memset(nh, (uint8_t)bias, (size_t)(H + 2 * p) * (size_t)wp * (size_t)cin);
+    for (int c0 = 0; c0 < cin; c0 += XPOSE_TILE) {
+        int cb = cin - c0 < XPOSE_TILE ? cin - c0 : XPOSE_TILE;
+        for (int y0 = 0; y0 < H; y0 += XPOSE_TILE) {
+            int yb = H - y0 < XPOSE_TILE ? H - y0 : XPOSE_TILE;
+            for (int x0 = 0; x0 < W; x0 += XPOSE_TILE) {
+                int xb = W - x0 < XPOSE_TILE ? W - x0 : XPOSE_TILE;
+                for (int y = 0; y < yb; y++)
+                    for (int x = 0; x < xb; x++) {
+                        uint8_t *d = nh + ((size_t)(y0 + y + p) * (size_t)wp +
+                                           (size_t)(x0 + x + p)) * (size_t)cin + c0;
+                        const int8_t *s = in + (size_t)c0 * plane +
+                                          (size_t)(y0 + y) * W + (x0 + x);
+                        for (int c = 0; c < cb; c++)
+                            d[c] = (uint8_t)(s[(size_t)c * plane] + bias);
+                    }
+            }
+        }
+    }
+}
+
+#if defined(__AVXVNNI__)
+/* vpdpbusd: unsigned activation x signed weight, accumulated into int32 with
+ * no intermediate 16-bit step, so there is nothing to saturate.  32 MACs per
+ * instruction against the 16 of cvtepi8_epi16 + madd_epi16, and no sign
+ * extension of the activation.  The activation is stored as a + 128, so the
+ * caller starts the accumulator at bq - 128*wsum to cancel the offset. */
+static int
+vnni_available(void)
+{
+    static int ok = -1;
+    if (ok < 0)
+        ok = __builtin_cpu_supports("avxvnni") ? 1 : 0;
+    return ok;
+}
+
+/* Same output-channel blocking as conv_int_nhwc, with the unsigned kernel.
+ *
+ * The activation patch is read once per pixel and reused by all NHWC_OB
+ * outputs: loop order is (pixel, kernel position, 32-channel chunk) with one
+ * int32 accumulator per output held in a register, so the 8 outputs share each
+ * load.  Reading the patch once per output instead multiplied the L1 traffic
+ * by NHWC_OB for no gain. */
+static int
+conv_int_nhwc_vnni(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
+{
+    int cin = L->cin, cout = L->cout, k = L->kh, p = k / 2;
+    int hp = H + 2 * p, wp = W + 2 * p;
+    size_t plane = (size_t)H * W;
+    uint8_t *nh = malloc((size_t)hp * (size_t)wp * (size_t)cin);
+    if (!nh)
+        return -ENOMEM;
+    planar_to_nhwc(in, cin, H, W, p, nh, wp, 128);
+
+    for (int o0 = 0; o0 < cout; o0 += NHWC_OB) {
+        int ob = cout - o0 < NHWC_OB ? cout - o0 : NHWC_OB;
+        const int8_t *wb = L->wqT + (size_t)o0 * cin;
+        size_t wstride = (size_t)cout * cin;
+
+        /* bias, minus the 128 offset every stored byte contributes */
+        for (int j = 0; j < ob; j++) {
+            int32_t *op = acc + (size_t)(o0 + j) * plane;
+            int32_t b = L->bq[o0 + j] - 128 * L->wsum[o0 + j];
+            for (size_t i = 0; i < plane; i++)
+                op[i] = b;
+        }
+
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                const uint8_t *base = nh + ((size_t)y * (size_t)wp + (size_t)x) * (size_t)cin;
+                __m256i vacc[NHWC_OB];
+                int32_t tail[NHWC_OB] = {0};
+                int j, ky, kx, c;
+
+                for (j = 0; j < ob; j++)
+                    vacc[j] = _mm256_setzero_si256();
+
+                for (ky = 0; ky < k; ky++)
+                    for (kx = 0; kx < k; kx++) {
+                        const uint8_t *ap = base + ((size_t)ky * (size_t)wp +
+                                                    (size_t)kx) * (size_t)cin;
+                        size_t kpos = (size_t)(ky * k + kx) * wstride;
+                        for (c = 0; c + 32 <= cin; c += 32) {
+                            __m256i va = _mm256_loadu_si256(
+                                (const __m256i *)(ap + c));
+                            for (j = 0; j < ob; j++)
+                                vacc[j] = _mm256_dpbusd_avx_epi32(
+                                    vacc[j], va,
+                                    _mm256_loadu_si256(
+                                        (const __m256i *)(wb + kpos +
+                                                          (size_t)j * cin + c)));
+                        }
+                        /* channel remainder (< 32): scalar for every output */
+                        for (; c < cin; c++)
+                            for (j = 0; j < ob; j++)
+                                tail[j] += (int)ap[c] *
+                                           (int)wb[kpos + (size_t)j * cin + c];
+                    }
+                for (j = 0; j < ob; j++)
+                    acc[(size_t)(o0 + j) * plane + (size_t)y * W + x] +=
+                        nhwc_hsum(vacc[j]) + tail[j];
+            }
+    }
+    free(nh);
+    return 0;
+}
+#endif
+
 static int
 conv_int_nhwc(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
 {
     int cin = L->cin, cout = L->cout, k = L->kh, p = k / 2;
     int hp = H + 2 * p, wp = W + 2 * p;
     size_t plane = (size_t)H * W;
-    int8_t *nh = calloc((size_t)hp * wp * cin, 1);   /* zero-padded NHWC */
+    uint8_t *nh = malloc((size_t)hp * (size_t)wp * (size_t)cin);
 
     if (!nh)
         return -ENOMEM;
-    /* planar C x H x W -> padded NHWC (hp, wp, cin) */
-    for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++) {
-            int8_t *d = nh + ((size_t)(y + p) * wp + (x + p)) * cin;
-            for (int c = 0; c < cin; c++)
-                d[c] = in[(size_t)c * plane + (size_t)y * W + x];
-        }
+    planar_to_nhwc(in, cin, H, W, p, nh, wp, 0);
 
     for (int o0 = 0; o0 < cout; o0 += NHWC_OB) {
         int ob = cout - o0 < NHWC_OB ? cout - o0 : NHWC_OB;
@@ -467,7 +602,8 @@ conv_int_nhwc(const struct nic_int_layer *L, const int8_t *in, int H, int W, int
 
         for (int y = 0; y < H; y++)
             for (int x = 0; x < W; x++) {
-                const int8_t *base = nh + ((size_t)y * wp + x) * cin;
+                const int8_t *base = (const int8_t *)nh +
+                                     ((size_t)y * (size_t)wp + (size_t)x) * (size_t)cin;
                 int32_t *op = acc + (size_t)o0 * plane + (size_t)y * W + x;
                 for (int j = 0; j < ob; j++)
                     op[(size_t)j * plane] +=
@@ -488,11 +624,18 @@ conv_int(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t 
     if (scalar < 0)
         scalar = getenv("NIC_NO_SIMD") != NULL;
     if (!scalar) {
-        /* NHWC path when the transposed weights are present (g_s sub-pixel
-         * stages, where the map is large enough to pay off); otherwise the
-         * planar 8-wide path. */
-        if (L->wqT && conv_int_nhwc(L, in, H, W, acc) == 0)
-            return;
+        /* NHWC paths when the transposed weights are present (the g_s chains,
+         * where the maps are large enough to pay off): VNNI first when the CPU
+         * has it, else the 16-wide cvt+madd kernel; otherwise the planar
+         * 8-wide path.  All three produce the same int32 accumulator. */
+        if (L->wqT) {
+#if defined(__AVXVNNI__)
+            if (vnni_available() && conv_int_nhwc_vnni(L, in, H, W, acc) == 0)
+                return;
+#endif
+            if (conv_int_nhwc(L, in, H, W, acc) == 0)
+                return;
+        }
         conv_int_avx2(L, in, H, W, acc);
         return;
     }

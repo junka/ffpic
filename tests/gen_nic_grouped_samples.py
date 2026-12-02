@@ -102,6 +102,20 @@ def main():
     print("int scale path: stream %d bytes, %.3f bpp, id %s" % (
         len(idata), len(idata) * 8 / (W * H), icodec.id.hex()))
 
+    # Quantised decoder export: g_a/h_a dropped, 4D conv weights int8 with a
+    # per-channel scale.  Smallest .bin; exercises the loader's wq/wscale path.
+    qcodec = Codec(model, scale_net=ism, decoder=True, quantise=True)
+    qdata, _ = qcodec.encode(rgb)
+    qdec = qcodec.decode(qdata)
+    with open(os.path.join(DATA, "nic_grouped_q.bin"), "wb") as f:
+        f.write(export_bytes(model, qcodec.tables, decoder=True, quantise=True)
+                + export_scale_net_bytes(ism))
+    with open(os.path.join(DATA, "nic_grouped_q.nic"), "wb") as f:
+        f.write(qdata)
+    with open(os.path.join(DATA, "nic_grouped_q.rgb"), "wb") as f:
+        f.write(qdec.tobytes())
+    print("quantised: stream %d bytes, id %s" % (len(qdata), qcodec.id.hex()))
+
 
 if __name__ == "__main__":
     main()

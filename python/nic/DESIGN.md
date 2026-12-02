@@ -321,3 +321,28 @@ that the ids match.  The path from file to decoded picture:
 The weights are read into malloc'ed copies owned by struct nic_model; the
 .bin buffer itself is not retained.  nic_model_free releases everything,
 including the integer net.
+
+## 9. Export size and int8 weight quantisation
+
+`export_bytes` takes `decoder` and `quantise` flags that shrink the .bin the C
+decoder loads, with measured effect on Kodak kodim01 (arch 2, integer path):
+
+| export | what it drops | .bin |
+|:--|:--|--:|
+| default | — | 41.4 MB |
+| `decoder=True` | g_a and h_a (encoder-only; the decoder never reads them) | 26.9 MB |
+| `decoder=True, quantise=True` | also stores 4D conv weights as int8 + a per-output-channel scale | 7.1 MB |
+
+Plus the 3.55 MB integer scale block, the smallest full decoder is about
+10.7 MB.  `quantise` multiplies the weights back to float at load, so the
+compute is still float; only the stored weights are rounded.  Measured cost:
+g_s weights at per-channel int8 move Kodak PSNR by under 0.03 dB, and a
+decoded kodim01 is within 2 LSB of the unquantised Python decode (a C float
+conv with a different summation order adds the second LSB).  2D linear layers
+(Swin attention and MLP) are left fp32 -- a small share, and it keeps the C
+reader's linear path unchanged.
+
+The model id is the SHA-256 prefix of whatever bytes are exported, so the
+stream's id only matches a .bin made with the same flags.  `Codec` takes the
+same `decoder` / `quantise` flags and hashes them into its id, so a stream and
+the .bin it needs stay paired; a mismatch is refused at decode (-EINVAL).

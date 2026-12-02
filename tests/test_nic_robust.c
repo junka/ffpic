@@ -99,8 +99,12 @@ static int check_clean(const char *stem)
                 maxd = d;
         }
         free(ref);
-        if (maxd > 1) {
-            printf("%s: max pixel diff %d\n", stem, maxd);
+        /* the quantised export stores g_s weights as int8; combined with the
+         * C float conv's own summation order a pixel can differ by 2 LSB from
+         * the Python decode.  Unquantised samples stay within 1. */
+        int tol = stem[strlen(stem) - 1] == 'q' ? 2 : 1;
+        if (maxd > tol) {
+            printf("%s: max pixel diff %d (tol %d)\n", stem, maxd, tol);
             goto done;
         }
     }
@@ -251,6 +255,8 @@ int main(void)
     if (check_clean("nic_grouped"))
         return 1;
     if (check_clean("nic_grouped_int"))
+        return 1;
+    if (check_clean("nic_grouped_q"))
         return 1;
     if (check_bad_models("nic_grouped"))
         return 1;

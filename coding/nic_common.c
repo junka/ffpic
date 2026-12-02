@@ -142,28 +142,81 @@ nic_copy_i32(const struct tensor *t)
 }
 
 /* fetch "<prefix>.weight" / "<prefix>.bias" as (cout, cin, k, k) / (cout,) */
+/* weight tensor for "<prefix>.weight": either fp32, or (when the model was
+ * exported quantised) int8 "<prefix>.wq" plus a per-output-channel
+ * "<prefix>.wscale".  Returns a malloc'ed fp32 copy either way. */
+static float *
+load_weight(const struct tensor_dir *dir, const char *prefix, int cout, int cin, int k,
+            int *dims_ok)
+{
+    char name[96];
+    uint32_t wd[4] = {(uint32_t)cout, (uint32_t)cin, (uint32_t)k, (uint32_t)k};
+    const struct tensor *w;
+
+    snprintf(name, sizeof(name), "%s.weight", prefix);
+    w = nic_find(dir, name, DT_F32, 4, wd);
+    if (w) {
+        *dims_ok = 1;
+        return nic_copy_f32(w);
+    }
+    snprintf(name, sizeof(name), "%s.wq", prefix);
+    w = nic_find(dir, name, DT_I8, 4, wd);
+    if (!w) {
+        *dims_ok = 0;
+        return NULL;
+    }
+    snprintf(name, sizeof(name), "%s.wscale", prefix);
+    {
+        uint32_t sd[1] = {(uint32_t)cout};
+        const struct tensor *s = nic_find(dir, name, DT_F32, 1, sd);
+        float *out;
+        if (!s) {
+            *dims_ok = 0;
+            return NULL;
+        }
+        out = malloc(w->count * sizeof(float));
+        if (!out) {
+            *dims_ok = 1;
+            return NULL;
+        }
+        for (size_t o = 0; o < (size_t)cout; o++) {
+            uint32_t u = nic_rd_le32(s->data + 4 * o);
+            float sc;
+            memcpy(&sc, &u, 4);
+            for (size_t j = 0; j < (size_t)cin * k * k; j++)
+                out[o * cin * k * k + j] = (float)(int8_t)w->data[o * cin * k * k + j] * sc;
+        }
+        *dims_ok = 1;
+        return out;
+    }
+}
+
 int
 nic_load_conv(const struct tensor_dir *dir, const char *prefix, int cout, int cin, int k,
               struct nic_conv *cv)
 {
     char name[64];
-    uint32_t wd[4] = {(uint32_t)cout, (uint32_t)cin, (uint32_t)k, (uint32_t)k};
     uint32_t bd[1] = {(uint32_t)cout};
-    const struct tensor *w, *b;
+    const struct tensor *b;
+    int dims_ok = 0;
+    float *w;
 
     memset(cv, 0, sizeof(*cv));
-    snprintf(name, sizeof(name), "%s.weight", prefix);
-    w = nic_find(dir, name, DT_F32, 4, wd);
+    w = load_weight(dir, prefix, cout, cin, k, &dims_ok);
+    if (!dims_ok)
+        return -EINVAL;
     snprintf(name, sizeof(name), "%s.bias", prefix);
     b = nic_find(dir, name, DT_F32, 1, bd);
-    if (!w || !b)
-        return -EINVAL;
+    if (!w || !b) {
+        free(w);
+        return w ? -EINVAL : -ENOMEM;
+    }
     cv->cout = cout;
     cv->cin = cin;
     cv->k = k;
-    cv->w = nic_copy_f32(w);
+    cv->w = w;
     cv->b = nic_copy_f32(b);
-    return cv->w && cv->b ? 0 : -ENOMEM;
+    return cv->b ? 0 : -ENOMEM;
 }
 
 void

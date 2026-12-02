@@ -108,7 +108,9 @@ class MeanScaleHyperprior(_Base):
         mean, scale = hyper.chunk(2, dim=1)
         return self.gaussian(y, mean, scale)
 
-    def code_y(self, y, hyper, coder):
+    def code_y(self, y, hyper, coder, scale_net=None):
+        # scale_net is an arch 2 concept; arch 1 takes its mean/scale straight
+        # from the hyperprior, so the argument is accepted and ignored.
         mean, scale = hyper.chunk(2, dim=1)
         return self._quant_step(y, mean, scale, coder)
 

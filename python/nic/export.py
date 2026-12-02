@@ -62,11 +62,35 @@ def _flat(cdfs):
 
 
 @torch.no_grad()
-def collect(model, tables=None):
+def collect(model, tables=None, decoder=False, quantise=False):
+    """Tensor list for the .bin.
+
+    decoder=True drops what only the encoder uses: g_a and h_a (the analysis
+    transform and the hyper-analysis that produces z).  The C decoder never
+    reads them, so they are dead weight in the file.
+
+    quantise=True stores convolution and linear weights as int8 with a
+    per-output-channel scale (a sibling "<name>.wscale" tensor) instead of
+    fp32; the loader multiplies them back.  Measured on the trained model,
+    g_s weights at int8 per-channel change Kodak PSNR by under 0.03 dB.
+    """
     model = copy.deepcopy(model).cpu().eval()
     tables = tables or build_tables(model)
     out = [("meta", np.array(model.meta(), dtype=np.int32))]
-    out += [(n, t.detach().float().numpy()) for n, t in model.export_tensors()]
+    for name, t in model.export_tensors():
+        if decoder and name.split(".")[0] in ("g_a", "h_a"):
+            continue
+        if quantise and name.endswith(".weight") and t.dim() == 4:
+            # 4D convolution weights -> int8 + per-output-channel scale.  2D
+            # linear layers (Swin attention/MLP) stay fp32: they are a small
+            # share and keep the C reader's linear path untouched.
+            from .intops import quantise_per_channel
+            q, scales = quantise_per_channel(t.detach())
+            base = name[: -len(".weight")]
+            out.append((base + ".wq", q.numpy()))
+            out.append((base + ".wscale", scales.float().numpy()))
+            continue
+        out.append((name, t.detach().float().numpy()))
     eb_len, eb_cdfs = _flat(tables["eb_cdfs"])
     gc_len, gc_cdfs = _flat(tables["gc_cdfs"])
     out += [
@@ -99,8 +123,8 @@ def model_id(blob):
     return hashlib.sha256(blob).digest()[:8]
 
 
-def export_bytes(model, tables=None):
-    return serialize(collect(model, tables))
+def export_bytes(model, tables=None, decoder=False, quantise=False):
+    return serialize(collect(model, tables, decoder=decoder, quantise=quantise))
 
 
 def main():

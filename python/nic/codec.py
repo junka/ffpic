@@ -72,15 +72,19 @@ class _Decoder:
 
 
 class Codec:
-    def __init__(self, model, scale_net=None):
+    def __init__(self, model, scale_net=None, decoder=False, quantise=False):
         """scale_net: an intscale.IntScaleModel (arch 2 only).  When given, the
         entropy-model scales come from integer arithmetic, so a stream encodes
-        and decodes identically on any platform.  The model id covers the
-        scale_net's exported parameters too."""
+        and decodes identically on any platform.
+
+        decoder / quantise: the export options that decide the .bin layout
+        (export.collect).  The model id MUST be computed over exactly the bytes
+        the C decoder will load, so pass the same flags here as to export_bytes;
+        otherwise the stream's id will not match the file on disk."""
         self.model = model.cpu().eval()
         self.scale_net = scale_net
         self.tables = build_tables(self.model)
-        blob = export_bytes(self.model, self.tables)
+        blob = export_bytes(self.model, self.tables, decoder=decoder, quantise=quantise)
         if scale_net is not None:
             from .intscale import export_scale_net_bytes
             blob = blob + export_scale_net_bytes(scale_net)

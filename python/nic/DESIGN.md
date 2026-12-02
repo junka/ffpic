@@ -1,0 +1,219 @@
+# NIC — design, references, and how to replace a part
+
+How `python/nic` is put together, which published work each piece follows,
+and what has to change in order to swap a transform, an entropy model or an
+architecture without breaking the bitstream or the C decoder.
+
+This is the design record; `README.md` is the usage guide.
+
+## 1. References
+
+Every design choice below is either taken from, or deliberately simplified
+from, one of these.  Where something is simplified the text says so, because
+the simplification is what makes a hand-written C port tractable.
+
+### Learned-image-compression backbone
+
+| Piece | Follows | Where |
+|:------|:--------|:------|
+| Analysis/synthesis as a transform, quantise, entropy-code the latents | Ballé, Laparra, Simoncelli, *End-to-end optimized image compression* (ICLR 2017) | `model.py` `g_a` / `g_s` |
+| Factorised entropy model over the hyper-latents `z` | Ballé, Minnen, Singh, Hwang, Johnston, *Variational image compression with a scale hyperprior* (ICLR 2018) | `entropy.py` `EntropyBottleneck` |
+| Hyperprior gives the mean and scale of `y` | same paper, the conditional Gaussian | `entropy.py` `GaussianConditional`, `model.py` `y_likelihoods` |
+| `λ·255²·MSE + bpp` and the λ values | as in CompressAI's mean-scale hyperprior, so numbers compare | `train.py` |
+| A learned, *integer*, entropy coder rather than a trained one | the practice of shipping CDF tables as integers (Ballé et al. 2019, *Integer networks for data compression with latent-variable models*) | `entropy.py` `pmf_to_cdf`, `export.py` |
+
+### Transforms and layers (arch 2)
+
+| Piece | Follows | Simplification |
+|:------|:--------|:---------------|
+| GDN / IGDN normalisation | Ballé et al. 2018 (GDN), Johnston et al. 2019 (simplified GDN) | the *simplified* form: `x / (β + Σγ|x|)`, no square or square root, so a fixed-point port is a multiply-add |
+| Residual bottleneck blocks at every resolution | ELIC's residual blocks (He et al.'s ResNet bottleneck) | half-width bottleneck, three convs |
+| Swin window attention, shifted in the second block | Liu et al., *Swin Transformer* (ICCV 2021) | window 8, two blocks, only on the 1/16 latent; relative-position bias exported as a dense `(heads, n, n)` table so C does not rebuild indices |
+| Sub-pixel convolution upsampling | Shi et al., *Real-Time Single Image and Video Super-Resolution Using an Efficient Sub-Pixel CNN* (ESPCN, 2016) | used instead of transposed conv: regular memory access, no checkerboard artefacts |
+
+### Entropy model (arch 2)
+
+| Piece | Follows | Simplification |
+|:------|:--------|:---------------|
+| Channel grouping, small groups first | ELIC's channel-wise autoregressive model | groups `16,16,32,64,64` for M = 192 |
+| Checkerboard (two-pass) spatial context | He et al., *Checkerboard Context Model for Efficient Learned Image Compression* (CVPR 2021) | each group split into anchors `(row+col) even` and the rest |
+| One shared trunk, light per-group heads predicting a whole half | the *multi-token prediction* (MTP) idea from the ELIC / MTP line of work: many symbols from one network pass | 10 light steps per picture instead of one network pass per latent; heads are 1×1 convs |
+| Table chosen by the predicted scale | the scale-indexed CDF of Ballé et al. 2018 | 64-entry scale table, smallest table ≥ the predicted scale |
+
+### Coder and container
+
+| Piece | Follows | Note |
+|:------|:--------|:-----|
+| rANS | Ryg's `ryg_rans` byte variant (32-bit state, 16-bit frequencies, byte renormalisation) | matching the reference byte for byte is a hard requirement; see `README.md` |
+| Escape for out-of-table symbols | our own | CDF ends in one escape symbol, then 4-bit bypass nibbles carrying a zigzag payload |
+| Container | our own, **not** an ISO format | `coding/nic_format.h`; deliberately not HEIF/BMFF |
+
+### Metrics
+
+| Piece | Follows |
+|:------|:--------|
+| SSIM | Wang, Bovik, Sheikh, Simoncelli, *Image Quality Assessment: From Error Visibility to Structural Similarity* (IEEE TIP 2004) |
+| MS-SSIM | Wang, Simoncelli, Bovik, *Multiscale Structural Similarity for Image Quality Assessment* (Asilomar 2003) |
+| Reference values for both | `skimage.metrics.structural_similarity` with Gaussian weights; MS-SSIM against an independent numpy/scipy implementation |
+
+### What is **not** ISO-standard
+
+There is no ISO-conformant learned codec here.  JPEG AI (ISO/IEC 6048) is a
+moving target with a different architecture and a self-describing
+weight-in-bitstream model; VVC/HEVC (ISO/IEC 23090-3, 14496-10) are fixed
+algorithms.  This project is the second kind of design (fixed network shape,
+weights carried beside the stream) with none of the standardisation.  The
+`.nic` container cannot be played by anything but this code.
+
+## 2. Structure
+
+```
+ pixels ── g_a ──► y ── quantise ── rANS ──► .nic
+                      ▲   ▲            │
+                 h_a ─┘   │ entropy    │  (fixed, never trained)
+              z ─► rANS   │ params     │
+                      ▲                ▼
+                 h_s ──┘           decode ──► y_hat ── g_s ──► pixels
+```
+
+What is trained (`model.py`, `train.py`) versus what is fixed:
+
+| Trained | Fixed |
+|:--------|:------|
+| `g_a`, `g_s` (transforms) | rANS encoder/decoder (`rans.py`, `coding/rans.c`) |
+| `h_a`, `h_s` (hyperprior) | CDF integer quantisation (`pmf_to_cdf`) |
+| entropy parameters: `EntropyBottleneck` matrices / biases / factors, and arch 2's `cc` / `sc` / `head` convs | the Gaussian scale table: a fixed 64-entry buffer (`default_scale_table`), not trained |
+| `entropy_bottleneck.quantiles` (separate optimiser) | container layout (`nic_format.h`) |
+| | symbol order inside a stream (`code_y`) |
+
+Module map:
+
+| File | Role |
+|:-----|:-----|
+| `layers.py` | GDN, sub-pixel conv, ResBottleneck, Swin block, gradient-preserving `lower_bound` |
+| `entropy.py` | factorised `EntropyBottleneck`, `GaussianConditional`, `pmf_to_cdf` |
+| `model.py` | the two architectures, the shared `code_y` path, checkpoint I/O |
+| `rans.py` | reference rANS |
+| `export.py` | `.bin` serialisation (weights + integer tables) |
+| `codec.py` | `.nic` encode / decode |
+| `metrics.py` | SSIM / MS-SSIM / PSNR |
+| `train.py`, `data.py`, `prepare.py` | training loop and data |
+| `selftest.py` | the checks that need no dataset |
+
+## 3. The interfaces that make parts replaceable
+
+These are the seams.  Replace a part by satisfying the seam, not by editing
+the callers.
+
+### 3.1 Architecture seam — `model.py`
+
+A model is a subclass of `_Base` that provides:
+
+```
+forward(x)            -> {"x_hat": B,3,H,W, "likelihoods": {"y":…, "z":…}}
+y_likelihoods(y, h)   -> (y_hat, likelihood)
+code_y(y, hyper, coder) -> y_hat          # the ONE coding path, both sides
+config()              -> dict             # reconstructs the model
+meta()                -> list[int32]      # arch id + config, for C
+export_tensors()      -> [(name, tensor)] # everything C needs, by name
+```
+
+`forward`'s `y_likelihoods` may compute the mean/scale however it likes;
+what must not change is `code_y`.  It is used by the encoder with a writer
+coder and by the decoder with a reader coder, so encoder and decoder cannot
+disagree on symbol order or table choice.  A new architecture implements
+`code_y` once and both sides get it.
+
+Register it:
+
+```
+ARCH_MEAN_SCALE = 1      # existing, stable ids — never renumber
+ARCH_GROUPED    = 2
+ARCHS[new_id]   = NewModel          # model.py
+ARCH_NAMES["new-name"] = new_id      # train.py --arch
+```
+
+The arch id is written into `meta` and read by `coding/nic.c`; a new id makes
+the C decoder answer `-ENOTSUP` until its synthesis half is ported, which is
+the intended hand-off (see `test_nic_format.c`).
+
+### 3.2 Entropy seam — `entropy.py`
+
+Two independent models:
+
+- `EntropyBottleneck(ch).forward(z) -> (z_hat, likelihood)` for the
+  hyper-latents; `build_tables() -> (medians, offsets, cdfs)`.
+- `GaussianConditional.forward(y, mean, scale)`, `scale_index(scale)`,
+  `build_tables() -> (scale_table, offsets, cdfs)`.
+
+Both `build_tables` emit integer CDFs through `pmf_to_cdf`, which is the only
+place a density becomes frequencies.  Swapping an entropy model means
+providing these two methods with the same shapes; `export.py` and `codec.py`
+do not otherwise know what is inside.
+
+The **contract with C**: the tables are computed once in float64 and shipped
+as integers.  C never evaluates a Gaussian or the factorised density.  Any new
+entropy model must keep that property, or `coding/nic.c` grows a floating
+exp/log path and the cross-platform guarantee weakens.
+
+### 3.3 Export seam — `export.py`
+
+`collect(model)` produces the tensor list; `serialize` writes the `.bin`.
+`export_tensors()` on the model decides *what* goes in.  arch 1 names
+conv/GDN tensors explicitly; arch 2 dumps every `state_dict` parameter by its
+PyTorch name and flattens the attention relative-position table into a dense
+`(heads, n, n)` bias.
+
+To add tensors, add them in `export_tensors`; do not change `serialize`.
+`model_id` is the SHA-256 prefix of the whole `.bin`, so any tensor change
+changes the id and old streams are rejected rather than mis-decoded.
+
+### 3.4 Container seam — `codec.py` + `coding/nic_format.h`
+
+The header is the single description of `.nic` and `.bin`; Python mirrors it
+and `tests/test_nic_format.c` checks the C parser reads the same field
+offsets.  A format change updates `nic_format.h`, `codec.py`'s `_HEADER`, and
+bumps `NIC_STREAM_VERSION`; the test then fails on whichever side was missed.
+
+`rate_idx` is one informational byte, the encoder's rate point.  It is not
+used for decoding; multi-rate models would put their selector here.
+
+### 3.5 Coder seam — `rans.py` / `coding/rans.c`
+
+Fixed by design.  The interface `code(q, idx)` (writer or reader) is what
+`code_y` sees; `_Encoder` / `_Decoder` in `codec.py` adapt rANS to it.  A
+different entropy coder would reimplement that adapter, but it must remain
+byte-identical between Python and C — `tests/test_rans.c` is the guard.
+
+## 4. Replacing a part: worked cases
+
+**A different transform (e.g. bigger ResNet, no Swin).** Subclass `_Base`,
+set `g_a` / `g_s`, keep `forward`, `y_likelihoods`, `code_y`, `config`,
+`meta`, `export_tensors`.  Assign a new arch id.  Training and the Python
+codec work at once; the C decoder needs the new layer ported.
+
+**A different entropy model (e.g. a fully autoregressive spatial model).**
+Provide `y_likelihoods` and `code_y` that visit symbols in a new order; the
+C side must reproduce that order exactly, so keep it simple and deterministic
+(row/column/channel order as now, or the checkerboard two-pass).
+
+**A different rate point.** No code change: `--lambda` per `train.py`; the
+`.nic` `rate_idx` byte records which.
+
+**A change to what the C decoder sees.** Only `export_tensors()` and
+`nic_format.h`; `serialize` and the coder stay put.
+
+## 5. What is deliberately fixed, and why
+
+- **rANS, byte for byte.** A cross-platform guarantee that two independent
+  implementations agree is only possible if both are exercised on the same
+  golden stream; that is `test_rans.c`.
+- **Integer CDF tables in the file.** So the C side never re-derives a
+  density and rounding differences cannot desynchronise a stream.
+- **The symbol order in `code_y`.** Encoder and decoder sharing one function
+  is the only robust way to keep them aligned.
+- **`h_s` still floating point.** This is the known open gap: a stream is
+  only portable where `h_s` rounds as the encoder did.  The next step is an
+  integer `h_s` (Ballé et al. 2019) so the scale index is identical
+  everywhere; until then the Python reference codec is single-machine-safe,
+  not cross-platform-safe.

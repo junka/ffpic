@@ -10,6 +10,10 @@ grouped checkerboard ("MTP style") entropy model.  The C decoder in
 `coding/nic.c` reads arch 1; arch 2 streams load and are rejected
 with -ENOTSUP until the grouped synthesis is ported.
 
+`DESIGN.md` records the published work each piece follows, the module
+structure, and the interfaces to satisfy to replace a transform, an entropy
+model or a whole architecture without breaking the bitstream or the C side.
+
 ## Files
 
 | File | What it does |

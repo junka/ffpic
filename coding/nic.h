@@ -8,17 +8,18 @@ extern "C"{
 #include <stdint.h>
 #include <stddef.h>
 
+#include "nic_format.h"
+
 /*
  * Neural image codec decoder, the C side of python/nic.
  *
  * Model (.bin, written by python/nic/export.py): arch 1, the mean-scale
- * hyperprior.  Only the synthesis half runs here: h_s turns z_hat into the
+ * hyperprior; arch 2 (the grouped checkerboard model) is not read by this
+ * file yet.  Only the synthesis half runs here: h_s turns z_hat into the
  * mean and scale of y, g_s turns y_hat into pixels.  The integer CDF tables
  * come from the file; nothing here evaluates a density.
  *
- * Bitstream (.nic, written by python/nic/codec.py), big-endian:
- *   "NIC0" u8 version u8[8] model_id u32 width u32 height u8 rate_idx
- *   u32 z_len, z rANS stream, y rANS stream (rest of the buffer)
+ * Bitstream and model layouts are in nic_format.h.
  *
  * The model id is the first 8 bytes of SHA-256 over the .bin file.
  *
@@ -28,7 +29,7 @@ extern "C"{
  */
 
 #define NIC_ID_LEN      8
-#define NIC_HEADER_LEN  26
+#define NIC_HEADER_LEN  NIC_STREAM_HEADER_LEN
 #define NIC_MAX_DIM     16384
 #define NIC_MAX_PIXELS  (1u << 26)
 
@@ -47,6 +48,11 @@ int nic_model_load(const uint8_t *buf, size_t len, struct nic_model **out);
 void nic_model_free(struct nic_model *m);
 const uint8_t *nic_model_id(const struct nic_model *m);
 int nic_model_channels(const struct nic_model *m, int *N, int *M);
+
+/* NIC_ARCH_MEAN_SCALE (1) or NIC_ARCH_GROUPED (2).  A grouped model loads and
+ * reports itself, but nic_decode() returns -ENOTSUP for it until the arch 2
+ * synthesis paths are implemented. */
+int nic_model_arch(const struct nic_model *m);
 
 /* Header only: needs no model, for probing. */
 int nic_parse_header(const uint8_t *buf, size_t len, struct nic_info *info);

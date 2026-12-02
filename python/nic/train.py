@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .data import FullImageDataset, PatchDataset
+from .metrics import ms_ssim, ms_ssim_loss, ssim
 from .model import ARCH_GROUPED, ARCH_NAMES, build_model, load_checkpoint, pad_to_align, save_checkpoint
 
 
@@ -37,19 +38,28 @@ def bits(likelihoods):
 
 @torch.no_grad()
 def evaluate(model, loader, device):
-    """Mean estimated bpp and RGB PSNR over whole pictures (no actual coding)."""
+    """Mean bpp, RGB PSNR, SSIM and MS-SSIM over whole pictures (no coding).
+
+    SSIM and MS-SSIM use rgb-baseline units: 8-bit samples, 11 x 11 Gaussian
+    window, sigma 1.5; MS-SSIM over the 5 standard scales.
+    """
     model.eval()
-    tot_bpp = tot_psnr = 0.0
+    tot_bpp = tot_psnr = tot_ssim = tot_ms = 0.0
     for x in loader:
         x = x.to(device)
         h, w = x.shape[-2:]
         out = model(pad_to_align(x))
         x_hat = out["x_hat"][..., :h, :w].clamp(0, 1)
         tot_bpp += float(bits(out["likelihoods"])) / (h * w)
-        mse = float(F.mse_loss(torch.round(x_hat * 255), torch.round(x * 255)))
+        x8 = torch.round(x * 255)
+        x_hat8 = torch.round(x_hat * 255)
+        mse = float(F.mse_loss(x_hat8, x8))
         tot_psnr += 10 * math.log10(255 ** 2 / max(mse, 1e-10))
+        tot_ssim += float(ssim(x_hat8, x8).mean())
+        tot_ms += float(ms_ssim(x_hat8, x8).mean())
     model.train()
-    return tot_bpp / len(loader), tot_psnr / len(loader)
+    n = len(loader)
+    return tot_bpp / n, tot_psnr / n, tot_ssim / n, tot_ms / n
 
 
 def forever(loader):
@@ -63,7 +73,11 @@ def main():
     ap.add_argument("--train-dir", required=True)
     ap.add_argument("--val-dir", help="whole pictures, e.g. Kodak")
     ap.add_argument("--out", default="runs/nic")
-    ap.add_argument("--lambda", dest="lmbda", type=float, default=0.0130)
+    ap.add_argument("--lambda", dest="lmbda", type=float, default=0.0130,
+                    help="weight of 255^2 * MSE; a rate point is (lambda, lambda-ssim)")
+    ap.add_argument("--lambda-ssim", type=float, default=0.0,
+                    help="weight of 1 - MS-SSIM (0: MSE-only loss, the standard "
+                         "RD baseline; >0 trades PSNR for SSIM/MS-SSIM)")
     ap.add_argument("--arch", choices=sorted(ARCH_NAMES), default="grouped",
                     help="hyperprior: stage 0 baseline; grouped: ResNet + Swin transforms "
                          "with the grouped checkerboard (MTP style) entropy model")
@@ -81,6 +95,11 @@ def main():
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--device", default="auto")
+    ap.add_argument("--amp", choices=("off", "bf16", "fp16"), default="off",
+                    help="autocast the training forward/backward only.  Validation "
+                         "and coding stay fp32: the entropy model's float mean and "
+                         "scale pick the CDF table, so bf16 there changes the "
+                         "bitstream.  bf16 needs no GradScaler; fp16 does.")
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--val-every", type=int, default=5000)
     ap.add_argument("--seed", type=int, default=0)
@@ -105,6 +124,16 @@ def main():
     print("arch %d %s, %.2fM parameters" % (model.arch_id, model.config(),
           sum(p.numel() for p in model.parameters()) / 1e6), flush=True)
 
+    # Autocast the training step only.  bf16 has the range of fp32, so no
+    # scaler; fp16 underflows and needs one.
+    amp_dtype = {"off": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.amp]
+    use_amp = amp_dtype is not None and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
+    if args.amp != "off" and not use_amp:
+        print("--amp %s ignored: autocast needs a cuda device" % args.amp, flush=True)
+    elif use_amp:
+        print("training autocast: %s" % args.amp, flush=True)
+
     opt = torch.optim.Adam(model.main_parameters(), lr=args.lr)
     aux_opt = torch.optim.Adam(model.aux_parameters(), lr=args.aux_lr)
     if ckpt and "opt" in ckpt:
@@ -128,16 +157,32 @@ def main():
             g["lr"] = lr
 
         x = next(batches).to(device, non_blocking=True)
-        out = model(x)
-        bpp = bits(out["likelihoods"]) / (x.size(0) * x.size(2) * x.size(3))
-        mse = F.mse_loss(out["x_hat"], x)
+        with torch.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+            out = model(x)
+        # The loss terms stay fp32 even under autocast: bpp sums log2 of
+        # likelihoods down to 1e-9, and the SSIM loss has a fractional power
+        # near zero, both of which bf16 rounds away.
+        x_hat = out["x_hat"].float()
+        likelihoods = {k: v.float() for k, v in out["likelihoods"].items()}
+        bpp = bits(likelihoods) / (x.size(0) * x.size(2) * x.size(3))
+        mse = F.mse_loss(x_hat, x)
         loss = args.lmbda * 255 ** 2 * mse + bpp
+        d = None
+        if args.lambda_ssim > 0:
+            # No rounding on this path: the gradient must survive.  The
+            # metric scales with data_range, so convert both sides to the
+            # 8-bit scale the validation number uses; that keeps the logged
+            # dssim comparable to (1 - val ms-ssim).
+            d = ms_ssim_loss(x_hat * 255, x * 255, data_range=255.0).mean()
+            loss = loss + args.lambda_ssim * d
 
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        scaler.scale(loss).backward()
         if args.clip > 0:
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.main_parameters(), args.clip)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
 
         aux = model.entropy_bottleneck.aux_loss()
         aux_opt.zero_grad(set_to_none=True)
@@ -147,18 +192,26 @@ def main():
 
         if step % args.log_every == 0:
             psnr = 10 * math.log10(1 / max(mse.item(), 1e-10))
-            print("step %d loss %.4f bpp %.4f psnr %.2f aux %.1f lr %.0e %.1f it/s" % (
-                step, loss.item(), bpp.item(), psnr, aux.item(), lr,
+            extra = ""
+            if args.lambda_ssim > 0:
+                extra = " dssim %.4f " % d.item()
+            print("step %d loss %.4f bpp %.4f psnr %.2f aux %.1f lr %.0e %s%.1f it/s" % (
+                step, loss.item(), bpp.item(), psnr, aux.item(), lr, extra,
                 args.log_every / (time.time() - t0)), flush=True)
             t0 = time.time()
 
         if step % args.val_every == 0 or step == args.steps:
-            extra = {"step": step, "lambda": args.lmbda, "opt": opt.state_dict(),
+            extra = {"step": step, "lambda": args.lmbda,
+                     "lambda_ssim": args.lambda_ssim, "amp": args.amp,
+                     "opt": opt.state_dict(),
                      "aux_opt": aux_opt.state_dict(), "best": best}
             if val is not None:
-                v_bpp, v_psnr = evaluate(model, val, device)
+                v_bpp, v_psnr, v_ssim, v_ms = evaluate(model, val, device)
                 v_loss = args.lmbda * 255 ** 2 * 10 ** (-v_psnr / 10) + v_bpp
-                print("val step %d bpp %.4f psnr %.2f" % (step, v_bpp, v_psnr), flush=True)
+                if args.lambda_ssim > 0:
+                    v_loss = v_loss + args.lambda_ssim * (1 - v_ms)
+                print("val step %d bpp %.4f psnr %.2f ssim %.4f ms-ssim %.4f val-loss %.4f" % (
+                    step, v_bpp, v_psnr, v_ssim, v_ms, v_loss), flush=True)
                 if v_loss < best:
                     best = extra["best"] = v_loss
                     save_checkpoint(os.path.join(args.out, "best.pth"), model, **extra)

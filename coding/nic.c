@@ -5,16 +5,16 @@
 #include <string.h>
 
 #include "nic.h"
+#include "nic_format.h"
 #include "rans.h"
 #include "sha256.h"
 
-#define NIC_ARCH_MEAN_SCALE 1
 #define NIC_MAX_CH          1024
 #define NIC_MAX_TENSORS     256
 #define NIC_MAX_NDIM        4
 #define NIC_ALIGN           64
 
-enum { DT_F32 = 0, DT_I32 = 1 };
+enum { DT_F32 = NIC_DT_F32, DT_I32 = NIC_DT_I32 };
 
 struct nic_conv {
     int cout, cin, k;
@@ -36,6 +36,7 @@ struct nic_tables {
 };
 
 struct nic_model {
+    int arch;
     int N, M;
     uint8_t id[NIC_ID_LEN];
     struct nic_conv hs[3];      /* subpel, subpel, plain */
@@ -74,7 +75,8 @@ parse_dir(const uint8_t *buf, size_t len, struct tensor_dir *dir)
     size_t pos = 12;
     uint32_t count;
 
-    if (len < 12 || memcmp(buf, "NICW", 4) || rd_le32(buf + 4) != 1)
+    if (len < NIC_MODEL_HEADER_LEN || memcmp(buf, NIC_MODEL_MAGIC, 4) ||
+        rd_le32(buf + 4) != NIC_MODEL_VERSION)
         return -EINVAL;
     count = rd_le32(buf + 8);
     if (count > NIC_MAX_TENSORS)
@@ -301,17 +303,32 @@ nic_model_load(const uint8_t *buf, size_t len, struct nic_model **out)
         goto fail;
 
     ret = -EINVAL;
-    d[0] = 3;
-    t = find(dir, "meta", DT_I32, 1, d);
-    if (!t || (int32_t)rd_le32(t->data) != NIC_ARCH_MEAN_SCALE)
+    t = find(dir, "meta", DT_I32, 1, NULL);
+    if (!t || t->count < 3)
         goto fail;
+    m->arch = (int32_t)rd_le32(t->data);
     N = (int32_t)rd_le32(t->data + 4);
     M = (int32_t)rd_le32(t->data + 8);
     if (N < 2 || N > NIC_MAX_CH || M < 1 || M > NIC_MAX_CH)
         goto fail;
-    H = N * 3 / 2;
     m->N = N;
     m->M = M;
+
+    if (m->arch == NIC_ARCH_GROUPED) {
+        /* Recognised, but the grouped synthesis (Swin blocks, ResBottleneck,
+         * LayerNorm, grouped entropy heads) is not implemented here yet.
+         * Keep the id so nic_decode() can reject a stream for this model
+         * with -ENOTSUP rather than reporting a damaged one. */
+        uint8_t digest[SHA256_DIGEST_LEN];
+        sha256(buf, len, digest);
+        memcpy(m->id, digest, NIC_ID_LEN);
+        free(dir);
+        *out = m;
+        return 0;
+    }
+    if (m->arch != NIC_ARCH_MEAN_SCALE || t->count != 3)
+        goto fail;
+    H = N * 3 / 2;
 
     if ((ret = load_conv(dir, "h_s.0.0", 4 * N, N, 3, &m->hs[0])) ||
         (ret = load_conv(dir, "h_s.2.0", 4 * H, N, 3, &m->hs[1])) ||
@@ -368,6 +385,12 @@ nic_model_channels(const struct nic_model *m, int *N, int *M)
     *N = m->N;
     *M = m->M;
     return 0;
+}
+
+int
+nic_model_arch(const struct nic_model *m)
+{
+    return m->arch;
 }
 
 /* -------------------------------------------------------------- layers */
@@ -493,7 +516,7 @@ rd_be32(const uint8_t *p)
 int
 nic_parse_header(const uint8_t *buf, size_t len, struct nic_info *info)
 {
-    if (!buf || len < NIC_HEADER_LEN || memcmp(buf, "NIC0", 4))
+    if (!buf || len < NIC_STREAM_HEADER_LEN || memcmp(buf, NIC_STREAM_MAGIC, NIC_STREAM_MAGIC_LEN))
         return -EINVAL;
     info->version = buf[4];
     memcpy(info->model_id, buf + 5, NIC_ID_LEN);
@@ -501,7 +524,7 @@ nic_parse_header(const uint8_t *buf, size_t len, struct nic_info *info)
     info->height = rd_be32(buf + 17);
     info->rate_idx = buf[21];
     info->z_len = rd_be32(buf + 22);
-    if (info->version != 1)
+    if (info->version != NIC_STREAM_VERSION)
         return -ENOTSUP;
     if (info->width == 0 || info->height == 0 || info->width > NIC_MAX_DIM ||
         info->height > NIC_MAX_DIM ||
@@ -563,6 +586,8 @@ nic_decode(const struct nic_model *m, const uint8_t *buf, size_t len,
         return ret;
     if (memcmp(info->model_id, m->id, NIC_ID_LEN))
         return -EINVAL;
+    if (m->arch != NIC_ARCH_MEAN_SCALE)
+        return -ENOTSUP;   /* arch 2 is recognised but not decoded yet */
 
     hp = (int)((info->height + NIC_ALIGN - 1) / NIC_ALIGN * NIC_ALIGN);
     wp = (int)((info->width + NIC_ALIGN - 1) / NIC_ALIGN * NIC_ALIGN);

@@ -1,9 +1,17 @@
 """Reference encoder / decoder for the .nic bitstream.
 
-Container (big-endian):
+Container (big-endian), mirrored by coding/nic_format.h and checked against
+the C parser by tests/test_nic_format.c:
 
-  "NIC0"  u8 version  u8[8] model_id  u32 width  u32 height  u8 rate_idx
-  u32 z_len  z rANS stream (z_len bytes)  y rANS stream (rest of the file)
+  off  size  field
+    0     4  "NIC0"
+    4     1  version
+    5     8  model_id
+   13     4  width
+   17     4  height
+   21     1  rate_idx
+   22     4  z_len
+   26     -  z rANS stream (z_len bytes), then the y rANS stream
 
 z symbols are coded channel, row, column with the channel's table; y symbols
 in the order the model's code_y() visits them, each with the table chosen by
@@ -28,11 +36,14 @@ from PIL import Image
 
 from .export import build_tables, export_bytes, model_id
 from .model import load_checkpoint, pad_to_align
+from . import metrics
 from .rans import RansDecoder, RansEncoder
 
 MAGIC = b"NIC0"
 VERSION = 1
 _HEADER = struct.Struct(">4sB8sIIBI")
+HEADER_LEN = _HEADER.size
+ALIGN = 64
 
 
 class _Encoder:
@@ -104,14 +115,14 @@ class Codec:
         if mid != self.id:
             raise ValueError("stream needs model %s, have %s" % (mid.hex(), self.id.hex()))
         m, t = self.model, self.tables
-        hp, wp = -(-h // 64) * 64, -(-w // 64) * 64
+        hp, wp = -(-h // ALIGN) * ALIGN, -(-w // ALIGN) * ALIGN
         body = data[_HEADER.size:]
         if z_len > len(body):
             raise ValueError("truncated z stream")
 
         dec = RansDecoder(body[:z_len])
         cdfs, offs = t["eb_cdfs"], t["eb_offsets"]
-        zh, zw = hp // 64, wp // 64
+        zh, zw = hp // ALIGN, wp // ALIGN
         zs = [[dec.decode(cdfs[c]) + int(offs[c]) for _ in range(zh * zw)] for c in range(m.N)]
         med = torch.from_numpy(t["eb_medians"]).view(1, -1, 1, 1)
         z_hat = torch.tensor(zs, dtype=torch.float32).view(1, m.N, zh, zw) + med
@@ -127,6 +138,13 @@ class Codec:
 def psnr(a, b):
     mse = np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2)
     return float("inf") if mse == 0 else 10 * math.log10(255 ** 2 / mse)
+
+
+def ssim_rgb(a, b):
+    """SSIM and MS-SSIM of two uint8 RGB pictures, averaged over channels."""
+    ta = torch.from_numpy(a.copy()).permute(2, 0, 1)[None].float()
+    tb = torch.from_numpy(b.copy()).permute(2, 0, 1)[None].float()
+    return float(metrics.ssim(ta, tb)[0]), float(metrics.ms_ssim(ta, tb)[0])
 
 
 def main():
@@ -150,7 +168,9 @@ def main():
         with open(args.output, "wb") as f:
             f.write(data)
         bpp = len(data) * 8 / (rgb.shape[0] * rgb.shape[1])
-        print("%s: %d bytes, %.4f bpp, PSNR %.2f dB" % (args.output, len(data), bpp, psnr(rgb, recon)))
+        s, ms = ssim_rgb(rgb, recon)
+        print("%s: %d bytes, %.4f bpp, PSNR %.2f dB, SSIM %.4f, MS-SSIM %.4f" % (
+            args.output, len(data), bpp, psnr(rgb, recon), s, ms))
     else:
         with open(args.input, "rb") as f:
             rgb = codec.decode(f.read())

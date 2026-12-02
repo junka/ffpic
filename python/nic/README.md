@@ -7,7 +7,8 @@ here so the C decoder can match them bit for bit.
 Two architectures, see `model.py` and "Architectures" below: arch 1 is the
 stage 0 mean-scale hyperprior, arch 2 adds ResNet + Swin transforms and a
 grouped checkerboard ("MTP style") entropy model.  The C decoder in
-`coding/nic.c` reads arch 1 only so far.
+`coding/nic.c` reads arch 1; arch 2 streams load and are rejected
+with -ENOTSUP until the grouped synthesis is ported.
 
 ## Files
 
@@ -23,7 +24,8 @@ grouped checkerboard ("MTP style") entropy model.  The C decoder in
 | `train.py`    | one rate point: `L = λ·255²·MSE + bpp`, Adam, separate aux optimiser for the z quantiles |
 | `export.py`   | writes the `.bin` weight + table file for the C decoder |
 | `codec.py`    | reference `.nic` encoder / decoder |
-| `selftest.py` | prepare filters, rANS round trip, Swin masks, a training step and encode/decode agreement for both architectures — no data needed |
+| `metrics.py`  | SSIM, MS-SSIM and PSNR in torch, same numbers as skimage / the literature |
+| `selftest.py` | prepare filters, rANS round trip, metrics, Swin masks, a training step and encode/decode agreement for both architectures — no data needed |
 
 ## Usage
 
@@ -41,6 +43,11 @@ python3 -m nic.prepare data/train /data/clic /data/div2k --exclude data/kodak --
 #    --arch grouped (default) or hyperprior
 python3 -m nic.train --train-dir data/train --val-dir data/kodak \
         --lambda 0.0130 --out runs/q4
+
+#    an SSIM-tuned point: L = λ·255²·MSE + bpp + λ_s·(1 - MS-SSIM)
+#    w = 0.05 measured as too small to matter; see "Loss" before using it
+python3 -m nic.train --train-dir data/train --val-dir data/kodak \
+        --lambda 0.0130 --lambda-ssim 0.05 --out runs/q4_ssim
 
 # 3. weights for C, and the reference coder
 python3 -m nic.export runs/q4/best.pth runs/q4/nic.bin
@@ -98,8 +105,91 @@ caffeinate -i ~/venvs/nic/bin/python -m nic.train --arch hyperprior \
   --lambda 0.0130 --steps 100000 --workers 8 --out runs/hyper_q4 2>&1 | tee runs/hyper_q4.log
 ```
 
+On an NVIDIA GPU add `--device cuda --amp bf16` (keep `--batch 16`; see
+Throughput).  The DIV2K + Kodak runs that produced the numbers below are
+reproduced with:
+
+```bash
+python3 -m nic.train --arch grouped   --lambda 0.0130 --steps 100000 \
+        --batch 16 --patch 256 --workers 12 --device cuda            --out runs/grouped_q4_ssim0
+python3 -m nic.train --arch grouped   --lambda 0.0130 --lambda-ssim 0.05 --steps 100000 \
+        --batch 16 --patch 256 --workers 12 --device cuda --amp bf16 --out runs/grouped_q4_ssim
+python3 -m nic.train --arch hyperprior --lambda 0.0130 --steps 100000 \
+        --batch 16 --patch 256 --workers 12 --device cuda --amp bf16 --out runs/hyper_q4
+```
+
+Measured on Kodak 24, 100k steps, DIV2K 512 tiles:
+
+| arch | loss | amp | bpp | PSNR | SSIM | MS-SSIM |
+|:-----|:-----|:----|----:|-----:|-----:|--------:|
+| 2 grouped | MSE | fp32 | 0.4854 | 33.17 | 0.9006 | 0.9771 |
+| 2 grouped | MSE + 0.05·(1-MS-SSIM) | bf16 | 0.4908 | 33.18 | 0.9006 | 0.9774 |
+| 1 hyperprior | MSE | bf16 | 0.5147 | 32.62 | 0.8962 | 0.9765 |
+
 Every 5000 steps the model is evaluated on Kodak; the best one is
 `best.pth` in the run directory, the latest `last.pth` (resume with `--resume`).
+The validation line reports bpp, PSNR, SSIM and MS-SSIM over the whole
+pictures, with 8-bit samples (rgb-baseline), plus the loss value it ranks
+`best.pth` by.  Cost per validation pass on a GPU: about 1.0 s for arch 2,
+0.7 s for arch 1, of which SSIM + MS-SSIM are 0.09 s / 0.14 s over 24 Kodak
+pictures (4-6 ms per picture).
+
+## Loss
+
+`L = λ·255²·MSE + bpp`, the standard RD objective, so numbers compare with
+Ballé/CompressAI.  `--lambda-ssim w > 0` adds `w·(1 - MS-SSIM)`:
+
+    L = λ·255²·MSE + bpp + w·(1 - MS-SSIM)
+
+That trades PSNR for SSIM/MS-SSIM, as perceptual-quality codecs do; keep the
+MSE term, or PSNR collapses.  The training-side MS-SSIM is the same window and
+constants as the reported one but is differentiable: no rounding, and an eps
+inside the fractional power so a contrast term of zero still has a finite,
+non-zero gradient — training starts from a near-constant reconstruction,
+exactly where the reported metric's clamp would kill the gradient.  It costs
+about 8% throughput (arch 2: 5.8 -> 5.3 it/s at batch 16).  A run's rate
+point is the pair (λ, w); checkpoints record both.
+
+**Pick w by measurement, not by taste.**  At λ = 0.0130, w = 0.05 changed
+nothing on Kodak over 100k steps: MS-SSIM 0.9774 vs 0.9771 and PSNR 33.18 vs
+33.17 for the MSE-only run, at 1% higher bpp.  The term is present but its
+gradient is dwarfed by `λ·255²·MSE` at that weight; if SSIM is the goal, w
+needs to be one to two orders of magnitude larger and the run re-validated.
+
+## Throughput
+
+Raising `--batch` does not help.  On an RTX 4000 Ada the step time grows
+linearly with batch, so pictures per second stay flat at about 45 (fp32)
+while memory goes from 3.3 GB (batch 16) to 12.6 GB (batch 64).  The card is
+already at 100% utilisation.
+
+`--amp bf16` is the useful lever, and it raises **pictures per second**, not
+steps per second — so keep `--batch 16` to turn that into a shorter run:
+
+| config | steps/s | img/s | 100k steps |
+|:-------|--------:|------:|-----------:|
+| fp32, batch 16 | 5.8 | 93 | 4.8 h |
+| **bf16, batch 16** | **9.1** | **146** | **3.05 h** |
+| bf16, batch 32 | 4.7 | 150 | 5.9 h |
+
+bf16 batch 32 has the same picture throughput as batch 16 but each step does
+twice the work, so the same 100k-step budget takes nearly twice as long and
+sees twice the data — not comparable to the other runs.  A 100k-step fp32
+run and a 100k-step bf16 run at batch 16 reached the same Kodak numbers
+(PSNR 33.17 vs 33.18, SSIM identical), so bf16 costs no measurable quality.
+
+Autocast covers the training forward/backward only:
+
+- validation and the reference coder stay fp32, because the entropy model's
+  float mean and scale choose the CDF table.  A bf16 forward moves `x_hat` by
+  up to 7e-2 and the y likelihood by a large relative amount where it is near
+  zero — harmless as a gradient approximation, not harmless in a bitstream;
+- the loss terms are cast back to fp32.  bpp sums log2 of likelihoods down to
+  1e-9 and the SSIM loss has a fractional power near zero, both of which bf16
+  would round away;
+- bf16 needs no GradScaler (`--amp fp16` adds one).  Training is bit-exact
+  neither across batch sizes nor against fp32, so treat a bf16 run as its own
+  configuration and record `amp` with the checkpoint (it is).
 
 ## Architectures
 
@@ -166,9 +256,18 @@ training directories.
 
 ## Bitstream and determinism
 
-`codec.py` and `export.py` document the `.nic` container and `.bin` layout.
+`codec.py` and `export.py` document the `.nic` container and `.bin` layout;
+`coding/nic_format.h` is the C mirror of both, with the field offsets, magic
+numbers, dtype and arch ids in one place.  `tests/test_nic_format.c` parses
+files written by Python and reads every field at the offsets the header
+names, so the two descriptions cannot drift apart silently.
+
 The CDF tables are computed once in float64 and shipped as integers, so the
-C side never evaluates a Gaussian or the factorised density.
+C side never evaluates a Gaussian or the factorised density.  The rANS coder
+is fixed: both `coding/rans.c` and `python/nic/rans.py` are validated byte for
+byte against each other (`tests/test_rans.c` re-encodes the Python golden
+stream and compares the bytes), so an encoder written on either side
+interoperates with a decoder on the other.
 
 **Open issue:** the decoder recomputes mean and scale from z_hat with `h_s` in
 floating point, and picks a table by comparing scales.  Any cross-platform

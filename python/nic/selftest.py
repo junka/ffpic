@@ -16,7 +16,7 @@ from .entropy import TOTAL, pmf_to_cdf
 from .export import export_bytes, model_id
 from .layers import SwinBlock, _window_mask
 from .model import GroupedHyperprior, MeanScaleHyperprior, pad_to_align
-from . import prepare
+from . import metrics, prepare
 from .rans import RansDecoder, RansEncoder
 
 
@@ -62,6 +62,65 @@ def test_codec():
     assert model_id(blob) == codec.id
     print("codec: %d bytes for %dx%d, export %d bytes, id %s ok" % (
         len(data), rgb.shape[1], rgb.shape[0], len(blob), codec.id.hex()))
+
+
+def test_metrics():
+    """Identity is 1, and known-good values pin the window and the constants.
+
+    SSIM matches skimage.metrics.structural_similarity (gaussian_weights=True,
+    sigma=1.5, use_sample_covariance=False) and MS-SSIM matches a numpy /
+    scipy reference over the same 11 x 11 window, both averaged over channels;
+    the seed-7 values are recorded here so a change to either shows up.
+    """
+    torch.manual_seed(7)
+    a = torch.rand(2, 3, 160, 192) * 255
+    b = (a + torch.randn_like(a) * 10).clamp(0, 255)
+    assert torch.allclose(metrics.ssim(a, a), torch.ones(2), atol=1e-6)
+    assert torch.allclose(metrics.ms_ssim(a, a), torch.ones(2), atol=1e-5)
+    s = metrics.ssim(a, b)
+    ms = metrics.ms_ssim(a, b)
+    assert ((0 < s) & (s <= 1)).all() and ((0 < ms) & (ms <= 1)).all()
+    assert torch.allclose(s, torch.tensor([0.990860, 0.990764]), atol=2e-5), s
+    assert torch.allclose(ms, torch.tensor([0.989470, 0.989894]), atol=2e-5), ms
+    # mse is clamped, so identical float32 pictures give a finite high value
+    p = metrics.psnr(a, a)
+    assert torch.isfinite(p).all() and (p > 100).all(), p
+    # A picture too small for 5 scales must drop scales and renormalise, not raise.
+    small = a[:, :, :96, :128]
+    m = metrics.ms_ssim(small, b[:, :, :96, :128])
+    assert m.shape == (2,) and (m > 0).all()
+    print("metrics: ssim %.6f ms-ssim %.6f, %d scales ok" % (
+        float(s.mean()), float(ms.mean()), 4))
+
+
+def test_ssim_loss():
+    """The training loss must be differentiable everywhere, including the
+    starting point of training, where the reconstruction is nearly constant
+    and every contrast term is ~0."""
+    torch.manual_seed(11)
+    x = torch.rand(2, 3, 128, 160) * 255
+
+    # away from degenerate inputs the loss equals 1 - the reported metric
+    pred = (x + torch.randn_like(x) * 10).clamp(0, 255)
+    rep = 1 - metrics.ms_ssim(pred, x, data_range=255.0).mean()
+    got = metrics.ms_ssim_loss(pred, x, data_range=255.0).mean()
+    assert abs(float(rep - got)) < 1e-5, (float(rep), float(got))
+
+    # a constant prediction has zero contrast; the slope there must be finite
+    for name, p0 in (("flat", torch.full_like(x, 128.0)),
+                     ("flat-channel", torch.cat([torch.full_like(x[:, :1], 128.0),
+                                                 x[:, 1:]], 1))):
+        p = p0.clone().requires_grad_(True)
+        metrics.ms_ssim_loss(p, x, data_range=255.0).mean().backward()
+        assert torch.isfinite(p.grad).all(), name
+        assert float(p.grad.norm()) > 1e-8, "%s: no gradient at the start" % name
+
+    # a better prediction must score lower
+    better = metrics.ms_ssim_loss(x * 0.7 + 38.4, x, data_range=255.0).mean()
+    worst = metrics.ms_ssim_loss(torch.full_like(x, 128.0), x, data_range=255.0).mean()
+    assert float(better) < float(worst)
+    print("ssim loss: %.4f (flat) > %.4f (blend), gradients finite" % (
+        float(worst), float(better)))
 
 
 def test_train_step():
@@ -206,6 +265,8 @@ def test_grouped():
 if __name__ == "__main__":
     test_prepare()
     test_rans()
+    test_metrics()
+    test_ssim_loss()
     test_train_step()
     test_codec()
     test_swin()

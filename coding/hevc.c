@@ -483,6 +483,12 @@ parse_slice_segment_header(struct bits_vec *v, struct hevc_nalu_header *headr,
         slice->no_output_of_prior_pics_flag = READ_BIT(v);
     }
     slice->slice_pic_parameter_set_id = GOL_UE(v);
+    /* 7.4.7.1: in the range 0..63, and it indexes hps->pps[64] */
+    if (slice->slice_pic_parameter_set_id > 63) {
+        VERR(hevc, "slice pps id %u out of range", slice->slice_pic_parameter_set_id);
+        hevc_free_slice_segment_header(slice);
+        return NULL;
+    }
 
     struct pps *pps = hps->pps[slice->slice_pic_parameter_set_id];
     if (!pps) {

@@ -21,7 +21,7 @@
 #ifdef __AVX2__
 void idct_dct2_4x4_hevc_avx2(const int32_t *in, int32_t *out, int bdShift);
 void idct_dct2_8x8_hevc_avx2(const int32_t *in, int32_t *out, int bdShift);
-void hevc_dequant_avx2_plain(const int16_t *coeffs, int stride,
+void hevc_dequant_avx2_plain(const void *coeffs, int stride,
                              int32_t *out, int nTbS, int C, int bdShift);
 #endif
 

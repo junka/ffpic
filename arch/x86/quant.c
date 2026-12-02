@@ -18,6 +18,7 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -33,15 +34,25 @@ static inline __m256i srai_epi64_avx2(__m256i v, int n)
     return _mm256_or_si256(srl, fill);
 }
 
+/* TransCoeffLevel lives in a #pragma pack(1) struct, so the coefficients
+ * need not be 2-byte aligned: read them through memcpy, not an int16_t *. */
+static inline int32_t coeff_at(const uint8_t *base, int i)
+{
+    int16_t c;
+    memcpy(&c, base + (size_t)i * sizeof(c), sizeof(c));
+    return c;
+}
+
 /* One row of the output (fixed y) over x = 0..nTbS-1. */
 void hevc_dequant_avx2_plain(
-    const int16_t *coeffs, int stride,
+    const void *coeff_base, int stride,
     int32_t *out, int nTbS,
     int C, int bdShift)
 {
     const int64_t round = (int64_t)1 << (bdShift - 1);
     const __m256i vC32   = _mm256_set1_epi32(C);
     const __m256i vround = _mm256_set1_epi64x(round);
+    const uint8_t *coeffs = coeff_base;
 
     for (int y = 0; y < nTbS; y++) {
         int32_t *o_row = out + y * nTbS;
@@ -51,10 +62,10 @@ void hevc_dequant_avx2_plain(
          * [x][y] array, so they are gathered one scalar load each; the
          * multiply, rounding and narrowing are still vectorised. */
         for (; x + 4 <= nTbS; x += 4) {
-            __m128i c4 = _mm_setr_epi32(coeffs[(x + 0) * stride + y],
-                                        coeffs[(x + 1) * stride + y],
-                                        coeffs[(x + 2) * stride + y],
-                                        coeffs[(x + 3) * stride + y]);
+            __m128i c4 = _mm_setr_epi32(coeff_at(coeffs, (x + 0) * stride + y),
+                                        coeff_at(coeffs, (x + 1) * stride + y),
+                                        coeff_at(coeffs, (x + 2) * stride + y),
+                                        coeff_at(coeffs, (x + 3) * stride + y));
             __m256i cYMM = _mm256_castsi128_si256(c4);
 
             __m256i even = _mm256_mul_epi32(cYMM, vC32);            /* p0,p2 */
@@ -82,7 +93,7 @@ void hevc_dequant_avx2_plain(
         /* Scalar tail for block sizes not divisible by 4 (shouldn't happen
          * for HEVC — nTbS ∈ {4,8,16,32} — but kept for safety). */
         for (; x < nTbS; x++) {
-            int64_t scaled = (int64_t)coeffs[x * stride + y] * C;
+            int64_t scaled = (int64_t)coeff_at(coeffs, x * stride + y) * C;
             o_row[x] = (int32_t)((scaled + round) >> bdShift);
         }
     }

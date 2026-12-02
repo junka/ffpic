@@ -51,11 +51,63 @@ JPEG as they do not require DCT or entropy coding.
 |  PSD  |          Partial         | Adobe Photoshop: the merged composite image in bitmap, greyscale, indexed, RGB(A) or CMYK, 8/16 bit, raw or PackBits.  Layers are skipped; ZIP compressed composites and PSB are refused |
 |  BPG  |          Partial         | Bellard's BPG: stills whose HEVC stream carries ordinary VPS/SPS/PPS are decoded through the HEVC decoder, including the `alpha1` auxiliary plane and `alpha2` premultiplication; files from `bpgenc`, which moves a modified SPS into the BPG header, are refused, as is animation |
 |  SVG  |         Probe-only        | SVG: an in-memory XML parser builds the element tree for detection and the `picinfo` dump; **no rasterizer** |
+|  NIC  |            Full           | Neural image codec: a `NIC0` stream plus a matching `.bin` model.  Weights are not in this repository — see [Neural Image Codec](#neural-image-codec-nic) below |
 
 Every format above is exercised by the test suite and fuzzed with damaged input (see Testing
 below).
 
 [Format reference (legacy)](http://www.martinreddy.net/gfx/2d-hi.html)
+
+#### Neural Image Codec (NIC)
+
+`.nic` is ffpic's own learned image codec: a PyTorch model (`python/nic`) encodes a picture
+into a `NIC0` stream, and a hand-written C decoder in `coding/` reconstructs it.  A stream
+carries only a model id, so the weights travel separately as a `.bin`.
+
+The trained models are published at
+**[junkaX/ffpic-nic](https://www.modelscope.cn/models/junkaX/ffpic-nic)**
+([中文说明](https://www.modelscope.cn/models/junkaX/ffpic-nic/file/view/master/README_zh.md)):
+
+| Model | Architecture | bpp | PSNR | SSIM | MS-SSIM | Params |
+|:--|:--|--:|--:|--:|--:|--:|
+| arch 2 grouped | grouped checkerboard hyperprior (ResNet + Swin) | **0.4854** | **33.17** | **0.9006** | 0.9771 | 10.2 M |
+| arch 1 hyperprior | mean-scale hyperprior (Ballé 2018 baseline) | 0.5147 | 32.62 | 0.8962 | 0.9765 | 6.8 M |
+
+DIV2K train, Kodak validation, 100k steps at λ = 0.0130.
+
+```bash
+# 1. fetch the weights (or: git clone https://www.modelscope.cn/junkaX/ffpic-nic.git)
+pip install modelscope
+modelscope download junkaX/ffpic-nic --local_dir nic-weights          # 213 MB, everything
+modelscope download junkaX/ffpic-nic --local_dir nic-weights \
+    --include "exported/*"                                            # 17.6 MB, C decode only
+
+# 2. decode the sample stream that ships with them (from the repository root;
+#    the binaries are in build/ after the Quick Start above)
+NIC_MODEL=nic-weights/exported/arch2_grouped_decoder_int8.bin \
+  ./build/picinfo nic-weights/exported/sample_kodim01.nic
+```
+
+The decoder looks for the model in `NIC_MODEL` first, then for a `.bin` beside the stream with
+the same stem (`foo.nic` → `foo.bin`).  For a stream of your own, pass any `.bin` exported for
+that model:
+
+```bash
+NIC_MODEL=path/to/arch2_grouped_decoder_int8.bin ./build/picinfo my_stream.nic
+```
+
+Encoding is not wired into the generic `file_encode()` path — a `.nic` needs a trained model
+and a rate point.  Use the Python side:
+
+```bash
+cd python
+python3 -m nic.codec encode ../nic-weights/arch2_grouped/grouped_n128_m192_lambda0.013.pth \
+    kodim01.png kodim01.nic
+```
+
+See [`python/nic/README.md`](python/nic/README.md) for training, `python/nic/DESIGN.md` for the
+format and the integer scale path, and `python/nic/export_decoder.py` (in the ModelScope repo)
+to rebuild a `.bin` from a checkpoint.
 
 #### Encoding Capability
 

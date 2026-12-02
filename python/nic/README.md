@@ -22,7 +22,8 @@ model or a whole architecture without breaking the bitstream or the C side.
 ## Trained weights
 
 The checkpoints and the int8 decoder `.bin` live in
-[`junkaX/ffpic-nic`](https://www.modelscope.cn/models/junkaX/ffpic-nic):
+[`junkaX/ffpic-nic`](https://www.modelscope.cn/models/junkaX/ffpic-nic)
+([中文说明](https://www.modelscope.cn/models/junkaX/ffpic-nic/file/view/master/README_zh.md)):
 
 | file | what |
 |:--|:--|
@@ -33,10 +34,20 @@ The checkpoints and the int8 decoder `.bin` live in
 | `export_decoder.py` | rebuilds a `.bin` from a checkpoint |
 
 ```bash
-modelscope download junkaX/ffpic-nic --local_dir nic-weights
+modelscope download junkaX/ffpic-nic --local_dir nic-weights               # 213 MB
+modelscope download junkaX/ffpic-nic --local_dir nic-weights --include "exported/*"
+
+# decode the sample with the C decoder (from the build directory)
 NIC_MODEL=nic-weights/exported/arch2_grouped_decoder_int8.bin \
   ./picinfo nic-weights/exported/sample_kodim01.nic
+
+# or with this reference coder
+python3 -m nic.codec decode nic-weights/arch2_grouped/grouped_n128_m192_lambda0.013.pth \
+  nic-weights/exported/sample_kodim01.nic kodim01_dec.png
 ```
+
+The `.bin` and the sample stream share model id `a095ef6d3fb392dc`; a stream and the model it
+was coded with must travel together.
 
 ## Files
 

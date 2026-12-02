@@ -14,6 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #include "nic_internal.h"
 #include "nic_int.h"
 
@@ -229,8 +233,11 @@ requant(int32_t acc, int64_t mult)
 }
 
 /* one int8 conv, stride 1, zero padding k/2, planar; acc = sum wq*xq + bq */
+#if defined(__AVX2__)
+__attribute__((unused))
+#endif
 static void
-conv_int(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
+conv_int_scalar(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
 {
     size_t plane = (size_t)H * W;
     int k = L->kh, p = k / 2;
@@ -264,6 +271,82 @@ conv_int(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t 
             }
         }
     }
+}
+
+#if defined(__AVX2__)
+/* Same arithmetic as conv_int_scalar, eight pixels at a time.  int8 x int8
+ * widened to int32 and accumulated is exact and matches the scalar order the
+ * accumulator does not care about, so results are identical. */
+static void
+conv_int_avx2(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
+{
+    size_t plane = (size_t)H * W;
+    int k = L->kh, p = k / 2;
+
+    for (int o = 0; o < L->cout; o++) {
+        int32_t *op = acc + (size_t)o * plane;
+        int32_t b = L->bq[o];
+        size_t i = 0;
+        __m256i vb = _mm256_set1_epi32(b);
+        for (; i + 8 <= plane; i += 8)
+            _mm256_storeu_si256((__m256i *)(op + i), vb);
+        for (; i < plane; i++)
+            op[i] = b;
+
+        for (int c = 0; c < L->cin; c++) {
+            const int8_t *ip = in + (size_t)c * plane;
+            const int8_t *wk = L->wq + ((size_t)o * L->cin + c) * (size_t)k * k;
+            for (int ky = 0; ky < k; ky++) {
+                int dy = ky - p;
+                for (int kx = 0; kx < k; kx++) {
+                    int dx = kx - p;
+                    int x0 = dx < 0 ? -dx : 0, x1 = dx > 0 ? W - dx : W;
+                    int wv = wk[ky * k + kx];
+                    if (!wv)
+                        continue;
+                    __m256i vw = _mm256_set1_epi32(wv);
+                    int span = x1 - x0;
+                    for (int y = 0; y < H; y++) {
+                        int iy = y + dy;
+                        const int8_t *ir;
+                        int32_t *orow;
+                        int x;
+                        if (iy < 0 || iy >= H)
+                            continue;
+                        ir = ip + (size_t)iy * W + dx;
+                        orow = op + (size_t)y * W;
+                        for (x = 0; x + 8 <= span; x += 8) {
+                            /* 8 int8 -> 8 int32, times wv, add into orow */
+                            __m128i b8 = _mm_loadl_epi64((const __m128i *)(ir + x0 + x));
+                            __m256i vx = _mm256_cvtepi8_epi32(b8);
+                            __m256i vo = _mm256_loadu_si256((__m256i *)(orow + x0 + x));
+                            vo = _mm256_add_epi32(vo, _mm256_mullo_epi32(vx, vw));
+                            _mm256_storeu_si256((__m256i *)(orow + x0 + x), vo);
+                        }
+                        for (; x < span; x++)
+                            orow[x0 + x] += wv * ir[x0 + x];
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+static void
+conv_int(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
+{
+#if defined(__AVX2__)
+    /* NIC_NO_SIMD forces the scalar path, for A/B correctness checks */
+    static int scalar = -1;
+    if (scalar < 0)
+        scalar = getenv("NIC_NO_SIMD") != NULL;
+    if (!scalar) {
+        conv_int_avx2(L, in, H, W, acc);
+        return;
+    }
+#endif
+    conv_int_scalar(L, in, H, W, acc);
 }
 
 /* PixelShuffle(2) on int8 planar (C x H x W) -> (C/4 x 2H x 2W) */

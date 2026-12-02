@@ -128,7 +128,8 @@ list(APPEND FFPIC_FORMART
   "${FFPIC_ROOT}/format/heif.c"
   "${FFPIC_ROOT}/format/heif_write.c"
   "${FFPIC_ROOT}/format/avif.c"
-  "${FFPIC_ROOT}/format/bpg.c")
+  "${FFPIC_ROOT}/format/bpg.c"
+  "${FFPIC_ROOT}/format/nic.c")
 
 # The display backend is SDL3, which carries the 16 bit pixel formats the
 # high bit depth decoders produce.  Prefer a system installation and fall

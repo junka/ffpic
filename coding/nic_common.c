@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #include "nic_internal.h"
 #include "rans.h"
 
@@ -247,8 +251,8 @@ nic_free_tables(struct nic_tables *tb)
 
 /* -------------------------------------------------------------- layers */
 
-void
-nic_conv2d(const struct nic_conv *cv, const float *in, int H, int W, float *out)
+static void
+conv2d_scalar(const struct nic_conv *cv, const float *in, int H, int W, float *out)
 {
     size_t plane = (size_t)H * W;
     int k = cv->k, p = k / 2;
@@ -281,6 +285,80 @@ nic_conv2d(const struct nic_conv *cv, const float *in, int H, int W, float *out)
             }
         }
     }
+}
+
+#if defined(__AVX2__)
+/* eight pixels at a time; the accumulator order differs from the scalar loop,
+ * so a reconstruction can round the other way in the last bit, which is the
+ * same tolerance the float path already has against PyTorch. */
+static void
+conv2d_avx2(const struct nic_conv *cv, const float *in, int H, int W, float *out)
+{
+    size_t plane = (size_t)H * W;
+    int k = cv->k, p = k / 2;
+
+    for (int o = 0; o < cv->cout; o++) {
+        float *op = out + o * plane;
+        __m256 vb = _mm256_set1_ps(cv->b[o]);
+        size_t i = 0;
+        for (; i + 8 <= plane; i += 8)
+            _mm256_storeu_ps(op + i, vb);
+        for (; i < plane; i++)
+            op[i] = cv->b[o];
+
+        for (int c = 0; c < cv->cin; c++) {
+            const float *ip = in + (size_t)c * plane;
+            const float *wk = cv->w + ((size_t)o * cv->cin + c) * k * k;
+            for (int ky = 0; ky < k; ky++) {
+                int dy = ky - p;
+                for (int kx = 0; kx < k; kx++) {
+                    int dx = kx - p;
+                    int x0 = dx < 0 ? -dx : 0, x1 = dx > 0 ? W - dx : W;
+                    float wv = wk[ky * k + kx];
+                    __m256 vw = _mm256_set1_ps(wv);
+                    int span = x1 - x0;
+                    if (span <= 0)
+                        continue;
+                    for (int y = 0; y < H; y++) {
+                        int iy = y + dy;
+                        const float *ir;
+                        float *orow;
+                        int x;
+                        if (iy < 0 || iy >= H)
+                            continue;
+                        ir = ip + (size_t)iy * W + dx;
+                        orow = op + (size_t)y * W;
+                        for (x = 0; x + 8 <= span; x += 8) {
+                            __m256 vi = _mm256_loadu_ps(ir + x0 + x);
+                            __m256 vo = _mm256_loadu_ps(orow + x0 + x);
+                            vo = _mm256_fmadd_ps(vi, vw, vo);
+                            _mm256_storeu_ps(orow + x0 + x, vo);
+                        }
+                        for (; x < span; x++)
+                            orow[x0 + x] += wv * ir[x0 + x];
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+void
+nic_conv2d(const struct nic_conv *cv, const float *in, int H, int W, float *out)
+{
+#if defined(__AVX2__)
+    static int scalar = -1;
+    if (scalar < 0)
+        scalar = getenv("NIC_NO_SIMD") != NULL;
+    if (scalar) {
+        conv2d_scalar(cv, in, H, W, out);
+        return;
+    }
+    conv2d_avx2(cv, in, H, W, out);
+#else
+    conv2d_scalar(cv, in, H, W, out);
+#endif
 }
 
 float *

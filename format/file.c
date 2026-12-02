@@ -28,6 +28,7 @@
 #include "svg.h"
 #include "avif.h"
 #include "bpg.h"
+#include "nic_loader.h"
 
 TAILQ_HEAD(file_ops_list, file_ops);
 
@@ -209,6 +210,7 @@ file_ops_init(void)
     HEIF_init();
     WEBP_init();
     BPG_init();
+    NIC_init();
     TGA_init();
     ICO_init();
     JP2_init();

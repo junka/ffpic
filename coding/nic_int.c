@@ -396,11 +396,17 @@ nhwc_hsum(__m256i d)
 
 /* one output channel's dot product over a kxk patch, cin int8 values.
  * w points at that channel's cin values for (ky,kx)=(0,0); successive kernel
- * positions are wstride apart because wqT is (k*k, cout, cin). */
+ * positions are wstride apart because wqT is (k*k, cout, cin).
+ *
+ * The products are summed in the vector registers and reduced once at the
+ * end: reducing after every 16-channel chunk costs four shuffle/add steps per
+ * chunk and was the profile's hot spot.  The integer sum is the same either
+ * way, so this does not change the result. */
 static inline int32_t
 nhwc_dot(const int8_t *base, const int8_t *w, int wp, int cin, int k, size_t wstride)
 {
-    int32_t a = 0;
+    __m256i vacc = _mm256_setzero_si256();
+    int32_t tail = 0;
     int ky, kx, c;
 
     for (ky = 0; ky < k; ky++)
@@ -414,12 +420,12 @@ nhwc_dot(const int8_t *base, const int8_t *w, int wp, int cin, int k, size_t wst
                     _mm_loadu_si128((const __m128i *)(ap + c)));
                 __m256i vw = _mm256_cvtepi8_epi16(
                     _mm_loadu_si128((const __m128i *)(wo + c)));
-                a += nhwc_hsum(_mm256_madd_epi16(va, vw));
+                vacc = _mm256_add_epi32(vacc, _mm256_madd_epi16(va, vw));
             }
             for (; c < cin; c++)
-                a += (int)ap[c] * (int)wo[c];
+                tail += (int)ap[c] * (int)wo[c];
         }
-    return a;
+    return nhwc_hsum(vacc) + tail;
 }
 
 /* Output channels are processed in blocks so the accumulator planes being

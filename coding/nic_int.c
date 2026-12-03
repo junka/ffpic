@@ -21,6 +21,10 @@
 #include "nic_internal.h"
 #include "nic_int.h"
 
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+#include "vk_nic.h"
+#endif
+
 #define FRAC_BITS 31
 
 /* ---------------------------------------------------------------- parse */
@@ -864,6 +868,16 @@ conv_int_nhwc(const struct nic_int_layer *L, const int8_t *in, int H, int W, int
 static void
 conv_int(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
 {
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+    /* The GPU path is only worth the upload for the large layers; the small
+     * 32x48 ones are dominated by the dispatch itself.  NIC_NO_VULKAN turns
+     * it off entirely so an A/B is one environment variable. */
+    if (L->wqT && L->wsum && (size_t)H * W >= 4096 &&
+        vk_nic_available() &&
+        vk_nic_conv(in, L->cin, H, W, L->wqT, L->bq, L->wsum,
+                    L->cout, L->kh, acc) == 0)
+        return;
+#endif
 #if defined(__AVX2__)
     /* NIC_NO_SIMD forces the scalar path, for A/B correctness checks */
     static int scalar = -1;
@@ -962,11 +976,6 @@ nic_int_run(const struct nic_int_chain *ch, const float *in, int H, int W,
         }
         {
             size_t nn = (size_t)c * plane;
-            float *fl = malloc(nn * sizeof(*fl));
-            if (!fl) {
-                free(q);
-                return NULL;
-            }
             if (i + 1 < ch->nlayers) {
                 /* dequantise, ReLU and requantise against the next layer's
                  * input scale in one pass.  The arithmetic is exactly the
@@ -974,21 +983,25 @@ nic_int_run(const struct nic_int_chain *ch, const float *in, int H, int W,
                  * ReLU one compare, quantise one divide and a round - all
                  * correctly rounded, so fusing them cannot change a value. */
                 int8_t *q2 = malloc(nn);
-                if (!q2) { free(fl); free(q); return NULL; }
+                if (!q2) { free(q); return NULL; }
                 float os = L->out_scale, ns = ch->layer[i + 1].in_scale;
                 int relu = L->relu;
                 for (size_t j = 0; j < nn; j++) {
                     float v = (float)q[j] * os;
                     if (relu && v < 0.0f)
                         v = 0.0f;
-                    fl[j] = v;
+                    /* keep the divide: v * (1/ns) is not bit-identical to v / ns */
                     float r = rintf(v / ns);
                     q2[j] = (int8_t)(r < -127.0f ? -127.0f : (r > 127.0f ? 127.0f : r));
                 }
-                free(fl);
                 cur = q2;
             } else {
                 /* last layer: the float output is what the caller wants */
+                float *fl = malloc(nn * sizeof(*fl));
+                if (!fl) {
+                    free(q);
+                    return NULL;
+                }
                 for (size_t j = 0; j < nn; j++)
                     fl[j] = (float)q[j] * L->out_scale;
                 if (L->relu)

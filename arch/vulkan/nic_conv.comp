@@ -1,0 +1,110 @@
+#version 450
+
+/* int8 NHWC convolution for the NIC decoder.
+ *
+ * Mirrors coding/nic_int.c conv_int_nhwc: activations are unsigned (a + 128)
+ * in a zero-padded NHWC buffer, weights are int8 stored transposed as
+ * (k*k, cout, cin), and the accumulator starts at bq - 128*wsum so the +128
+ * offset cancels.  The sum of products is int32 on both sides, so the GPU and
+ * CPU results are bit-identical.
+ *
+ * A workgroup owns 256 consecutive pixels and NOC output channels.  The
+ * weight block for those channels is staged in shared memory once per cin
+ * tile, so each loaded weight serves all 256 pixels of the group.
+ *
+ * Every loop bound is a compile-time constant.  An earlier version looped to
+ * a runtime `nob` and indexed acc[j]; that bound kept the compiler from
+ * unrolling, so the accumulators landed in local memory and the kernel ran
+ * 3x slower than the same code with static bounds.
+ *
+ * Weights travel as int32 (widened by the host once per layer) because Vulkan
+ * has no portable signed-byte addressing.
+ */
+
+#define NOC 16
+#define LWS 256
+#define CH  32                 /* channels staged per shared-memory tile */
+#define NTAP_MAX 25            /* 5x5, the largest kernel the model uses */
+
+layout(local_size_x = LWS, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer Act { uint act[]; };  /* packed 4 bytes */
+layout(std430, binding = 1) readonly buffer Wt  { int wT[];   };
+layout(std430, binding = 2) readonly buffer Bq  { int bq[];   };
+layout(std430, binding = 3) writeonly buffer Out { int outv[]; };
+
+layout(push_constant) uniform P {
+    int cin, cout, H, W, k, wp;
+} pc;
+
+/* [tap][channel-in-tile][output]: the innermost index is what every thread in
+ * the group reads at the same time, so it broadcasts instead of conflicting. */
+shared int wsh[NTAP_MAX * CH * NOC];
+
+void main()
+{
+    int lid = int(gl_LocalInvocationID.x);
+    int idx = int(gl_WorkGroupID.x) * LWS + lid;
+    int o0 = int(gl_WorkGroupID.y) * NOC;
+    int npx = pc.H * pc.W;
+
+    int nob = min(NOC, pc.cout - o0);
+    int k = pc.k;
+    int ntap = k * k;
+    int nw = pc.cin >> 2;              /* packed words per pixel per tap */
+
+    int acc[NOC];
+    for (int j = 0; j < NOC; j++)
+        acc[j] = 0;
+
+    bool live = idx < npx && nob > 0;
+    int y = live ? idx / pc.W : 0;
+    int x = live ? idx - y * pc.W : 0;
+
+    for (int cb = 0; cb < pc.cin; cb += CH) {
+        int chn = min(CH, pc.cin - cb);
+        /* stage this channel tile for all taps and these output channels.
+         * Channels past the end of the tile (the last, partial one) are left
+         * as zero weights so the compute loop can stay static. */
+        for (int i = lid; i < ntap * CH * NOC; i += LWS) {
+            int j = i % NOC;
+            int t = (i / NOC) % CH;
+            int tap = i / (NOC * CH);
+            bool ok = j < nob && t < chn && tap < ntap;
+            wsh[i] = ok ? wT[(tap * pc.cout + o0 + j) * pc.cin + cb + t] : 0;
+        }
+        barrier();
+        if (live) {
+            int nwc = chn >> 2;
+            for (int ky = 0; ky < k; ky++) {
+                int row = (y + ky) * pc.wp + x;
+                for (int kx = 0; kx < k; kx++) {
+                    int pbase = (row + kx) * nw + (cb >> 2);
+                    int tap = ky * k + kx;
+                    for (int w = 0; w < nwc; w++) {
+                        uint word = act[pbase + w];
+                        int c0 = w * 4;
+                        int a0 = int(word & 0xFFu);
+                        int a1 = int((word >> 8) & 0xFFu);
+                        int a2 = int((word >> 16) & 0xFFu);
+                        int a3 = int((word >> 24) & 0xFFu);
+                        int b = (tap * CH + c0) * NOC;
+                        for (int j = 0; j < NOC; j++) {
+                            acc[j] += a0 * wsh[b + j]
+                                    + a1 * wsh[b + NOC + j]
+                                    + a2 * wsh[b + 2 * NOC + j]
+                                    + a3 * wsh[b + 3 * NOC + j];
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (!live)
+        return;
+    for (int j = 0; j < NOC; j++)
+        if (j < nob)
+            outv[(o0 + j) * npx + idx] = acc[j] + bq[o0 + j];
+}

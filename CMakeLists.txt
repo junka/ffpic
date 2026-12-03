@@ -223,7 +223,12 @@ if (Vulkan_FOUND)
   ENDFOREACH()
   message("${SPIRV_HEADERS}")
   list(APPEND FFPIC_ACCL
-    "${FFPIC_ROOT}/arch/vulkan/vk_idct.c")
+    "${FFPIC_ROOT}/arch/vulkan/vk_idct.c"
+    "${FFPIC_ROOT}/arch/vulkan/vk_nic.c")
+  # the NIC decoder picks up the GPU convolution when Vulkan is present; the
+  # macro keeps coding/nic_int.c free of a hard Vulkan dependency
+  add_definitions(-DFFPIC_HAVE_VULKAN_NIC=1)
+  include_directories("${FFPIC_ROOT}/arch/vulkan")
 endif()
 
 if(Metal_FOUND)

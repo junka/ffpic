@@ -16,6 +16,7 @@ extern "C"{
 #include "nic.h"
 #include "nic_format.h"
 #include "nic_int.h"
+#include "rans.h"
 
 #define NIC_MAX_CH          1024
 /* the trained arch 2 decoder plus its g_s integer chains is ~690 tensors: a
@@ -79,7 +80,13 @@ struct nic_tables {
     int *n;
     const uint32_t **cdf;
     uint32_t *store;
+    /* Symbol lookup: lut[(x & RANS_MASK) >> LUT_SHIFT] is a symbol whose CDF
+     * interval contains the start of that bucket, so a decode is a load and at
+     * most a couple of steps forward instead of ~9 binary-search probes. */
+    uint16_t *lut;
 };
+
+/* rans.h defines RANS_LUT_SHIFT / RANS_LUT_SIZE; nic_internal.h includes it. */
 
 int nic_load_conv(const struct tensor_dir *dir, const char *prefix, int cout, int cin,
                   int k, struct nic_conv *cv);

@@ -27,6 +27,11 @@ extern "C"{
 #define RANS_L           (1u << 23)
 #define RANS_BYPASS_BITS 4
 
+/* Symbol lookup tables index the top (RANS_PRECISION - RANS_LUT_SHIFT) bits of
+ * the masked state, i.e. 4096 entries at shift 4. */
+#define RANS_LUT_SHIFT   4
+#define RANS_LUT_SIZE    (RANS_TOTAL >> RANS_LUT_SHIFT)
+
 /* 0 if cdf[0..n+1] is a valid table for n in-range symbols, -EINVAL if not */
 int rans_cdf_check(const uint32_t *cdf, int n);
 
@@ -41,6 +46,12 @@ int rans_dec_init(struct rans_dec *d, const uint8_t *buf, size_t len);
 /* Decodes one value against a checked table into *val.  -EINVAL when the
  * stream is truncated or an escaped value does not fit an int32_t. */
 int rans_dec_symbol(struct rans_dec *d, const uint32_t *cdf, int n, int32_t *val);
+
+/* Same, with a symbol lookup table indexed by (x & RANS_MASK) >> shift.  The
+ * compiler has to be told the shift, since it decides the table size; the
+ * caller passes the one nic_load_tables built the LUT with. */
+int rans_dec_symbol_lut(struct rans_dec *d, const uint32_t *cdf, const uint16_t *lut,
+                        int n, int32_t *val);
 
 struct rans_sym {
     uint32_t start, freq;

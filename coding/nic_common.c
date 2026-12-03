@@ -287,6 +287,31 @@ nic_load_tables(const struct tensor_dir *dir, const char *prefix, int count, str
         pos += (size_t)len[i];
     }
     ret = pos == cdfs->count ? 0 : -EINVAL;
+    if (ret)
+        goto out;
+    /* One LUT per table.  A bucket maps to the symbol whose interval contains
+     * the bucket's first value; rans_dec_symbol_lut starts there and walks
+     * forward, which is at most a symbol or two for any CDF that is not
+     * extremely skewed. */
+    {
+        size_t total = (size_t)count * RANS_LUT_SIZE;
+        tb->lut = malloc(total * sizeof(*tb->lut));
+        if (!tb->lut) {
+            ret = -ENOMEM;
+            goto out;
+        }
+        for (int i = 0; i < count; i++) {
+            uint16_t *l = tb->lut + (size_t)i * RANS_LUT_SIZE;
+            const uint32_t *cdf = tb->cdf[i];
+            int n = tb->n[i], s = 0;
+            for (unsigned b = 0; b < RANS_LUT_SIZE; b++) {
+                uint32_t target = b << RANS_LUT_SHIFT;
+                while (s < n && cdf[s + 1] <= target)
+                    s++;
+                l[b] = (uint16_t)s;
+            }
+        }
+    }
 out:
     free(len);
     return ret;
@@ -299,6 +324,7 @@ nic_free_tables(struct nic_tables *tb)
     free(tb->n);
     free(tb->cdf);
     free(tb->store);
+    free(tb->lut);
     memset(tb, 0, sizeof(*tb));
 }
 

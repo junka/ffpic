@@ -715,17 +715,29 @@ grouped_synthesize(const struct nic_model *m, float *y_hat, int yh, int yw,
 }
 
 /* The table index for a predicted scale, matching GaussianConditional.
- * scale_index: a prediction must beat a boundary by SCALE_EPS (relative) to
- * move up a table, so float differences between this code and PyTorch cannot
- * change the choice near a boundary.  SCALE_EPS is defined in nic_internal.h,
- * the same 1e-4 the Python side uses. */
+ * A prediction must beat a boundary by SCALE_EPS (relative) to move up a
+ * table, so float differences between this code and PyTorch cannot change the
+ * choice near a boundary.  SCALE_EPS is defined in nic_internal.h, the same
+ * 1e-3 the Python side uses.
+ *
+ * Binary search over the scale table: the thresholds increase with s, so idx
+ * is just "how many thresholds this scale beats", which a search finds in six
+ * comparisons instead of 63.  The comparison is the same
+ * double > double*(1+eps) test, so the index is unchanged. */
 static int
 scale_index(const struct nic_model *m, float scale)
 {
-    int idx = 0;
-    for (int s = 0; s < m->gc.count - 1; s++)
-        idx += (double)scale > (double)m->scales[s] * (1.0 + NIC_SCALE_EPS);
-    return idx;
+    int lo = 0, hi = m->gc.count - 1;
+    double s = (double)scale;
+
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (s > (double)m->scales[mid] * (1.0 + NIC_SCALE_EPS))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
 }
 
 /* Decode the y stream for one group's one pass into y_hat group k. */
@@ -736,6 +748,7 @@ code_group(const struct nic_model *m, struct rans_dec *dec, int k, int gk,
 {
     size_t plane = (size_t)yh * yw;
     int *pos = malloc(plane * sizeof(int));
+    (void)k;   /* only used by the removed QLOG trace */
     int npos = 0, ret = 0;
 
     if (!pos)
@@ -751,9 +764,10 @@ code_group(const struct nic_model *m, struct rans_dec *dec, int k, int gk,
             size_t p = (size_t)pos[i];
             int idx = scale_index(m, scale[(size_t)c * plane + p]);
             int32_t q;
-            if ((ret = rans_dec_symbol(dec, m->gc.cdf[idx], m->gc.n[idx], &q)))
+            if ((ret = rans_dec_symbol_lut(dec, m->gc.cdf[idx],
+                                           m->gc.lut + (size_t)idx * RANS_LUT_SIZE,
+                                           m->gc.n[idx], &q)))
                 break;
-            if (getenv("QLOG")) fprintf(stderr, "Q %d %d %d %zu %d %d\n", k, half, c, p, idx, q);
             y_hat_group[(size_t)c * plane + p] =
                 (float)((int64_t)q + m->gc.offsets[idx]) + mean[(size_t)c * plane + p];
         }
@@ -794,7 +808,9 @@ nic_grouped_decode(const struct nic_model *m, const struct nic_info *info,
     for (int c = 0; c < m->N; c++)
         for (size_t i = 0; i < zplane; i++) {
             int32_t s;
-            if ((ret = rans_dec_symbol(&dec, m->eb.cdf[c], m->eb.n[c], &s)))
+            if ((ret = rans_dec_symbol_lut(&dec, m->eb.cdf[c],
+                                           m->eb.lut + (size_t)c * RANS_LUT_SIZE,
+                                           m->eb.n[c], &s)))
                 goto done;
             z_hat[c * zplane + i] = (float)((int64_t)s + m->eb.offsets[c]) + m->eb_medians[c];
         }
@@ -816,11 +832,6 @@ nic_grouped_decode(const struct nic_model *m, const struct nic_info *info,
 
     if ((ret = rans_dec_init(&dec, body + info->z_len, body_len - info->z_len)))
         goto done;
-    if (getenv("YINIT")) {
-        const unsigned char *yt = body + info->z_len;
-        fprintf(stderr, "YINIT z_len=%u body_len=%zu y0=%02x%02x%02x%02x\n",
-                info->z_len, body_len, yt[0],yt[1],yt[2],yt[3]);
-    }
 
     int start = 0;
     for (int k = 0; k < g->ngroups; k++) {
@@ -947,10 +958,6 @@ nic_grouped_decode(const struct nic_model *m, const struct nic_info *info,
                 }
                 free(o);
             }
-            if (getenv("SCDUMP2")) {
-                char fn[64]; snprintf(fn,sizeof fn,"/home/gwm/code/github/ffpic/c_s_k%d_h%d.f32",k,half);
-                FILE*fp=fopen(fn,"wb"); if(fp){fwrite(scale,4,(size_t)gk*plane,fp); fclose(fp);}
-            }
             if ((ret = code_group(m, &dec, k, gk, mean, scale, yh, yw,
                                   y_hat + (size_t)start * plane, half)))
                 goto done;
@@ -958,10 +965,6 @@ nic_grouped_decode(const struct nic_model *m, const struct nic_info *info,
         free(chan_ctx);
         chan_ctx = NULL;
         start += gk;
-        if (getenv("YDUMP2")) {
-            char fn[80]; snprintf(fn,sizeof fn,"/home/gwm/code/github/ffpic/c_yh2_g%d.f32",k);
-            FILE*fp=fopen(fn,"wb"); if(fp){fwrite(y_hat,4,(size_t)M*plane,fp); fclose(fp);}
-        }
     }
 
     ret = grouped_synthesize(m, y_hat, yh, yw, info->width, info->height, rgb);

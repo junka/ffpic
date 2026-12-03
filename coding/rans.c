@@ -110,6 +110,50 @@ rans_dec_symbol(struct rans_dec *d, const uint32_t *cdf, int n, int32_t *val)
     return 0;
 }
 
+int
+rans_dec_symbol_lut(struct rans_dec *d, const uint32_t *cdf, const uint16_t *lut,
+                    int n, int32_t *val)
+{
+    uint32_t count, nib, target = d->x & RANS_MASK;
+    uint64_t u = 0;
+    int64_t v;
+    int sym, ret;
+
+    /* The LUT names a symbol whose interval starts at or before the bucket.
+     * Walk forward until the interval really contains target; for a table
+     * built at 4-bit resolution that is at most a handful of steps, and
+     * usually zero. */
+    sym = lut[target >> RANS_LUT_SHIFT];
+    while (sym < n && cdf[sym + 1] <= target)
+        sym++;
+
+    ret = rans_dec_advance(d, cdf[sym], cdf[sym + 1] - cdf[sym]);
+    if (ret)
+        return ret;
+    if (sym < n) {
+        *val = sym;
+        return 0;
+    }
+
+    ret = rans_dec_bypass(d, &count);
+    if (ret)
+        return ret;
+    count++;
+    for (uint32_t i = 0; i < count; i++) {
+        ret = rans_dec_bypass(d, &nib);
+        if (ret)
+            return ret;
+        u |= (uint64_t)nib << (RANS_BYPASS_BITS * i);
+    }
+    if (u > (uint64_t)1 << 33)
+        return -EINVAL;
+    v = (u & 1) ? -(int64_t)((u + 1) >> 1) : (int64_t)n + (int64_t)(u >> 1);
+    if (v < INT32_MIN || v > INT32_MAX)
+        return -EINVAL;
+    *val = (int32_t)v;
+    return 0;
+}
+
 void
 rans_enc_init(struct rans_enc *e)
 {

@@ -456,20 +456,19 @@ nic_conv2d(const struct nic_conv *cv, const float *in, int H, int W, float *out)
 #endif
 }
 
+/* PixelShuffle(2) over a convolution result the caller already has.  Split
+ * out so a caller that runs the conv somewhere else (the Vulkan path) does
+ * not have to recompute it. */
 float *
-nic_subpel(const struct nic_conv *cv, const float *in, int *H, int *W)
+nic_subpel_from(const float *conv, const struct nic_conv *cv, int h, int w)
 {
-    int h = *H, w = *W, ch = cv->cout / 4;
+    int ch = cv->cout / 4;
     size_t plane = (size_t)h * w;
-    float *tmp = malloc((size_t)cv->cout * plane * sizeof(float));
+    const float *tmp = conv;
     float *out = malloc((size_t)cv->cout * plane * sizeof(float));
 
-    if (!tmp || !out) {
-        free(tmp);
-        free(out);
+    if (!out)
         return NULL;
-    }
-    nic_conv2d(cv, in, h, w, tmp);
     for (int c = 0; c < ch; c++) {
         for (int i = 0; i < 2; i++) {
             for (int j = 0; j < 2; j++) {
@@ -483,7 +482,23 @@ nic_subpel(const struct nic_conv *cv, const float *in, int *H, int *W)
             }
         }
     }
+    return out;
+}
+
+float *
+nic_subpel(const struct nic_conv *cv, const float *in, int *H, int *W)
+{
+    int h = *H, w = *W;
+    float *tmp = malloc((size_t)cv->cout * (size_t)h * w * sizeof(float));
+    float *out;
+
+    if (!tmp)
+        return NULL;
+    nic_conv2d(cv, in, h, w, tmp);
+    out = nic_subpel_from(tmp, cv, h, w);
     free(tmp);
+    if (!out)
+        return NULL;
     *H = 2 * h;
     *W = 2 * w;
     return out;

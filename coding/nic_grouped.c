@@ -29,6 +29,10 @@
 #include "nic_internal.h"
 #include "rans.h"
 
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+#include "vk_nic.h"
+#endif
+
 /* ------------------------------------------------------------ loading */
 
 static float *
@@ -311,6 +315,24 @@ linear(const float *W, const float *b, const float *v, int cin, float *y, int co
     }
 }
 
+/* y[o] for every row of a stack of tokens, through the GPU when it is
+ * available.  nb rows of cin floats in, nb rows of cout out; the arithmetic
+ * is linear()'s, so the result does not depend on which path ran. */
+static void
+linear_batch(const float *W, const float *b, const float *x, int cin,
+             float *y, int cout, int nb)
+{
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+    static int off = -1;
+    if (off < 0)
+        off = getenv("NIC_NO_VULKAN") != NULL;
+    if (!off && cin >= 64 && vk_nic_gemm(x, cin, W, b, cout, y, nb) == 0)
+        return;
+#endif
+    for (int r = 0; r < nb; r++)
+        linear(W, b, x + (size_t)r * cin, cin, y + (size_t)r * cout, cout);
+}
+
 static float
 gelu(float x)
 {
@@ -386,6 +408,92 @@ build_mask(const struct nic_swin *s, int hp, int wp, int h, int w, int shift, fl
     return 0;
 }
 
+/* Float convolution through the GPU when it can run this shape, else the CPU.
+ * The GPU kernel reproduces conv2d_scalar bit for bit (same reduction order,
+ * same contraction), so the choice does not change the output. */
+static void
+conv2d_fast(const struct nic_conv *cv, const float *in, int H, int W, float *out)
+{
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+    static int off = -1;
+    if (off < 0)
+        off = getenv("NIC_NO_VULKAN") != NULL;
+    if (!off && (cv->k == 3 || cv->k == 5) && (size_t)H * W >= 1024 &&
+        vk_nic_fconv(in, cv->cin, H, W, cv->w, cv->b, cv->cout, cv->k, out) == 0)
+        return;
+#endif
+    nic_conv2d(cv, in, H, W, out);
+}
+
+/* One window's scaled dot-product attention, independent of the head and
+ * query loops' placement.  qkv is this window's n x (3 dim) block, mk the
+ * window's n x n additive mask, out receives n x dim.  This is the original
+ * per-window body, unchanged: the reduction order and the expf calls are what
+ * make the decoder bit-exact, so nothing here is reassociated. */
+static void
+attention_window(const struct nic_swin *s, const float *qkv, const float *mask,
+                 float *out, int n, int dim, int heads, int dh)
+{
+    float *att = malloc((size_t)n * n * sizeof(float));
+    float qscale = (float)pow((double)dh, -0.5);
+
+    if (!att) {
+        memset(out, 0, (size_t)n * dim * sizeof(float));
+        return;
+    }
+    for (int hd = 0; hd < heads; hd++) {
+        for (int qi = 0; qi < n; qi++) {
+            const float *mk = mask + (size_t)qi * n;
+            float mx = -INFINITY;
+            for (int ki = 0; ki < n; ki++) {
+                float sdot = 0.0f;
+                for (int d = 0; d < dh; d++)
+                    sdot += qkv[(size_t)qi * 3 * dim + hd * dh + d] * qscale *
+                            qkv[(size_t)ki * 3 * dim + dim + hd * dh + d];
+                sdot += s->rel_bias[((size_t)hd * n + qi) * n + ki];
+                sdot += mk[ki];
+                att[(size_t)qi * n + ki] = sdot;
+                if (sdot > mx)
+                    mx = sdot;
+            }
+            {
+                /* Masked keys carry -100, so exp(x - mx) is about exp(-100): a
+                 * denormal in float32, and glibc's expf takes its slow path for
+                 * those.  Skipping the call and storing 0 is exact whenever at
+                 * least one key is visible - exp(-100) is 3.8e-44 against a sum
+                 * of order 1.  A fully masked row does not occur in this model
+                 * (the diagonal always shares the query's region), but if it
+                 * ever did the sum would be all denormals and the weights would
+                 * not be zero, so that case keeps the original expf path. */
+                int any = 0;
+                for (int ki = 0; ki < n; ki++)
+                    any |= (mk[ki] == 0.0f);
+                float sum = 0.0f;
+                for (int ki = 0; ki < n; ki++) {
+                    float e;
+                    if (!any)
+                        e = expf(att[(size_t)qi * n + ki] - mx);
+                    else
+                        e = mk[ki] != 0.0f ? 0.0f
+                                           : expf(att[(size_t)qi * n + ki] - mx);
+                    att[(size_t)qi * n + ki] = e;
+                    sum += e;
+                }
+                for (int ki = 0; ki < n; ki++)
+                    att[(size_t)qi * n + ki] /= sum;
+            }
+            for (int d = 0; d < dh; d++) {
+                float v = 0.0f;
+                for (int ki = 0; ki < n; ki++)
+                    v += att[(size_t)qi * n + ki] *
+                         qkv[(size_t)ki * 3 * dim + 2 * dim + hd * dh + d];
+                out[(size_t)qi * dim + hd * dh + d] = v;
+            }
+        }
+    }
+    free(att);
+}
+
 /* One Swin block, planar C x H x W -> a new buffer (shapes unchanged). */
 static float *
 swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, int shifted)
@@ -397,18 +505,21 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
     int nwy = hp / ws, nwx = wp / ws, nw = nwy * nwx;
     size_t plane = (size_t)H * W, pp = (size_t)hp * wp;
     float *t = NULL, *p = NULL, *o = NULL, *mask = NULL, *tok = NULL;
-    float *qkv = NULL, *att = NULL, *acc = NULL, *tmp = NULL;
+    float *qkv = NULL, *acc = NULL, *tmp = NULL;
+    /* the projections run over whole batches of windows, so these three are
+     * sized for WROWS tokens rather than one window */
+    int wbat = nw < 64 ? nw : 64;
+    size_t wrows = (size_t)wbat * n;
 
     t = malloc(plane * C * sizeof(float));
     p = malloc(pp * C * sizeof(float));
     o = malloc(pp * C * sizeof(float));
     mask = malloc((size_t)nw * n * n * sizeof(float));
-    tok = malloc((size_t)n * dim * sizeof(float));
-    qkv = malloc((size_t)n * 3 * dim * sizeof(float));
-    att = malloc((size_t)n * n * sizeof(float));
-    acc = malloc((size_t)n * dim * sizeof(float));
-    tmp = malloc((size_t)n * dim * sizeof(float));
-    if (!t || !p || !o || !mask || !tok || !qkv || !att || !acc || !tmp)
+    tok = malloc(wrows * dim * sizeof(float));
+    qkv = malloc(wrows * 3 * dim * sizeof(float));
+    acc = malloc(wrows * dim * sizeof(float));
+    tmp = malloc(wrows * dim * sizeof(float));
+    if (!t || !p || !o || !mask || !tok || !qkv || !acc || !tmp)
         goto fail;
 
     memcpy(t, xin, plane * C * sizeof(float));
@@ -451,83 +562,44 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
             memset(mask, 0, (size_t)nw * n * n * sizeof(float));
     }
 
-    /* attention, window by window */
-    for (int win = 0; win < nw; win++) {
-        int wy = win / nwx, wx = win % nwx;
-        for (int ti = 0; ti < n; ti++) {
-            int y = wy * ws + ti / ws, x = wx * ws + ti % ws;
-            for (int c = 0; c < dim; c++)
-                tok[(size_t)ti * dim + c] = p[(size_t)c * pp + y * wp + x];
-        }
-        for (int ti = 0; ti < n; ti++)
-            linear(s->qkvw, s->qkvb, tok + (size_t)ti * dim, dim,
-                   qkv + (size_t)ti * 3 * dim, 3 * dim);
-        {
-            float qscale = (float)pow((double)dh, -0.5);
-            for (int hd = 0; hd < heads; hd++) {
-                const float *qv = qkv + hd * dh, *kv = qkv + dim + hd * dh;
-                const float *vv = qkv + 2 * dim + hd * dh;
-                for (int qi = 0; qi < n; qi++) {
-                    const float *mk = mask + ((size_t)win * n + qi) * n;
-                    float mx = -INFINITY;
-                    for (int ki = 0; ki < n; ki++) {
-                        float sdot = 0.0f;
-                        for (int d = 0; d < dh; d++)
-                            sdot += qkv[(size_t)qi * 3 * dim + hd * dh + d] * qscale *
-                                    qkv[(size_t)ki * 3 * dim + dim + hd * dh + d];
-                        sdot += s->rel_bias[((size_t)hd * n + qi) * n + ki];
-                        sdot += mk[ki];
-                        att[(size_t)qi * n + ki] = sdot;
-                        if (sdot > mx)
-                            mx = sdot;
-                    }
-                    {
-                        /* Masked keys carry -100, so exp(x - mx) is about
-                         * exp(-100): a denormal in float32, and glibc's expf
-                         * takes its slow path for those.  Skipping the call
-                         * and storing 0 is exact whenever at least one key is
-                         * visible - exp(-100) is 3.8e-44 against a sum of
-                         * order 1.  A fully masked row does not occur in this
-                         * model (the diagonal always shares the query's
-                         * region), but if it ever did the sum would be all
-                         * denormals and the weights would not be zero, so that
-                         * case keeps the original expf path. */
-                        int any = 0;
-                        for (int ki = 0; ki < n; ki++)
-                            any |= (mk[ki] == 0.0f);
-                        float sum = 0.0f;
-                        for (int ki = 0; ki < n; ki++) {
-                            float e;
-                            if (!any)
-                                e = expf(att[(size_t)qi * n + ki] - mx);
-                            else
-                                e = mk[ki] != 0.0f ? 0.0f
-                                                   : expf(att[(size_t)qi * n + ki] - mx);
-                            att[(size_t)qi * n + ki] = e;
-                            sum += e;
-                        }
-                        for (int ki = 0; ki < n; ki++)
-                            att[(size_t)qi * n + ki] /= sum;
-                    }
-                    for (int d = 0; d < dh; d++) {
-                        float v = 0.0f;
-                        for (int ki = 0; ki < n; ki++)
-                            v += att[(size_t)qi * n + ki] *
-                                 qkv[(size_t)ki * 3 * dim + 2 * dim + hd * dh + d];
-                        acc[(size_t)qi * dim + hd * dh + d] = v;
-                    }
-                    (void)qv; (void)kv; (void)vv;
+    /* Windows are batched for the two projections: the gather is the same
+     * work either way, and one GEMM over many windows replaces nw small ones
+     * (nw is 24 for a 768x512 picture, so the dispatch overhead was the bulk
+     * of the projection time).  The attention between them stays per window
+     * because it is not a GEMM in this formulation and it is bit-sensitive. */
+    {
+        int bat = wbat;
+        for (int w0 = 0; w0 < nw; w0 += bat) {
+            int wb = nw - w0 < bat ? nw - w0 : bat;
+            int rows = wb * n;
+            for (int wi = 0; wi < wb; wi++) {
+                int win = w0 + wi;
+                int wy = win / nwx, wx = win % nwx;
+                for (int ti = 0; ti < n; ti++) {
+                    int y = wy * ws + ti / ws, x = wx * ws + ti % ws;
+                    float *dst = tok + (size_t)(wi * n + ti) * dim;
+                    for (int c = 0; c < dim; c++)
+                        dst[c] = p[(size_t)c * pp + y * wp + x];
                 }
             }
-        }
-        /* one projection after all heads, per token */
-        for (int ti = 0; ti < n; ti++) {
-            linear(s->projw, s->projb, acc + (size_t)ti * dim, dim,
-                   tmp + (size_t)ti * dim, dim);
-            {
-                int y = wy * ws + ti / ws, x = wx * ws + ti % ws;
-                for (int c = 0; c < dim; c++)
-                    o[(size_t)c * pp + y * wp + x] = tmp[(size_t)ti * dim + c];
+            linear_batch(s->qkvw, s->qkvb, tok, dim, qkv, 3 * dim, rows);
+            for (int wi = 0; wi < wb; wi++) {
+                int win = w0 + wi;
+                const float *wqkv = qkv + (size_t)wi * n * 3 * dim;
+                float *wacc = acc + (size_t)wi * n * dim;
+                attention_window(s, wqkv, mask + (size_t)win * n * n, wacc,
+                                 n, dim, heads, dh);
+            }
+            linear_batch(s->projw, s->projb, acc, dim, tmp, dim, rows);
+            for (int wi = 0; wi < wb; wi++) {
+                int win = w0 + wi;
+                int wy = win / nwx, wx = win % nwx;
+                for (int ti = 0; ti < n; ti++) {
+                    int y = wy * ws + ti / ws, x = wx * ws + ti % ws;
+                    const float *src = tmp + (size_t)(wi * n + ti) * dim;
+                    for (int c = 0; c < dim; c++)
+                        o[(size_t)c * pp + y * wp + x] = src[c];
+                }
             }
         }
     }
@@ -566,23 +638,51 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
         }
         memcpy(nrm, t, plane * C * sizeof(float));
         layer_norm(nrm, C, H, W, s->n2w, s->n2b);
-        for (size_t px = 0; px < plane; px++) {
-            for (int c = 0; c < dim; c++)
-                in[c] = nrm[(size_t)c * plane + px];
-            linear(s->w1, s->b1, in, dim, mid, 2 * dim);
-            for (int i = 0; i < 2 * dim; i++)
-                mid[i] = gelu(mid[i]);
-            linear(s->w2, s->b2, mid, 2 * dim, out, dim);
-            for (int c = 0; c < dim; c++)
-                t[(size_t)c * plane + px] += out[c];
+        /* The MLP sees every pixel, so the two projections batch over the
+         * whole map; gelu stays in C because erff is glibc's, and the GPU's
+         * exp/erf approximations would move the last bit.  The per-pixel form
+         * below is kept as the fallback and is what ran before. */
+        if ((size_t)plane >= 1024) {
+            size_t rows = plane;
+            float *tin = malloc(rows * dim * sizeof(float));
+            float *tmid = malloc(rows * 2 * dim * sizeof(float));
+            float *tout = malloc(rows * dim * sizeof(float));
+            if (!tin || !tmid || !tout) {
+                free(tin); free(tmid); free(tout);
+                free(nrm); free(in); free(mid); free(out);
+                goto fail;
+            }
+            /* planar -> token-major, the layout the GEMM reads */
+            for (size_t px = 0; px < rows; px++)
+                for (int c = 0; c < dim; c++)
+                    tin[px * dim + c] = nrm[(size_t)c * plane + px];
+            linear_batch(s->w1, s->b1, tin, dim, tmid, 2 * dim, (int)rows);
+            for (size_t i = 0; i < rows * 2 * dim; i++)
+                tmid[i] = gelu(tmid[i]);
+            linear_batch(s->w2, s->b2, tmid, 2 * dim, tout, dim, (int)rows);
+            for (size_t px = 0; px < rows; px++)
+                for (int c = 0; c < dim; c++)
+                    t[(size_t)c * plane + px] += tout[px * dim + c];
+            free(tin); free(tmid); free(tout);
+        } else {
+            for (size_t px = 0; px < plane; px++) {
+                for (int c = 0; c < dim; c++)
+                    in[c] = nrm[(size_t)c * plane + px];
+                linear(s->w1, s->b1, in, dim, mid, 2 * dim);
+                for (int i = 0; i < 2 * dim; i++)
+                    mid[i] = gelu(mid[i]);
+                linear(s->w2, s->b2, mid, 2 * dim, out, dim);
+                for (int c = 0; c < dim; c++)
+                    t[(size_t)c * plane + px] += out[c];
+            }
         }
         free(nrm); free(in); free(mid); free(out);
     }
-    free(mask); free(tok); free(qkv); free(att); free(acc); free(tmp);
+    free(mask); free(tok); free(qkv); free(acc); free(tmp);
     return t;
 fail:
     free(t); free(p); free(o); free(mask); free(tok); free(qkv);
-    free(att); free(acc); free(tmp);
+    free(acc); free(tmp);
     return NULL;
 }
 
@@ -674,7 +774,21 @@ grouped_synthesize(const struct nic_model *m, float *y_hat, int yh, int yw,
                 W = ow;
             }
         } else {
-            up = nic_subpel(&g->gs_sub[st], cur, &H, &W);
+            {
+                /* nic_subpel is conv2d + PixelShuffle; the conv is the part
+                 * worth the GPU round trip, so only it is redirected */
+                float *nc = malloc((size_t)g->gs_sub[st].cout * (size_t)H * W *
+                                   sizeof(float));
+                if (!nc)
+                    return -ENOMEM;
+                conv2d_fast(&g->gs_sub[st], cur, H, W, nc);
+                up = nic_subpel_from(nc, &g->gs_sub[st], H, W);
+                free(nc);
+                if (up) {
+                    H *= 2;
+                    W *= 2;
+                }
+            }
         }
         free(cur);
         if (!up)

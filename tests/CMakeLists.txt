@@ -85,6 +85,23 @@ target_link_libraries(test_nic_robust ffpic m)
 add_test(NAME test_nic_robust COMMAND test_nic_robust)
 
 
+# The GPU GEMM only exists when Vulkan was found; the test skips itself on a
+# machine with no compute device.
+if (Vulkan_FOUND)
+  set(NIC_GEMM_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_nic_gemm.c)
+  add_executable(test_nic_gemm ${NIC_GEMM_TEST})
+  target_include_directories(test_nic_gemm PRIVATE ${FFPIC_DIRS})
+  target_link_libraries(test_nic_gemm ffpic m)
+  add_test(NAME test_nic_gemm COMMAND test_nic_gemm)
+
+  set(NIC_FCONV_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_nic_fconv.c)
+  add_executable(test_nic_fconv ${NIC_FCONV_TEST})
+  target_include_directories(test_nic_fconv PRIVATE ${FFPIC_DIRS})
+  target_link_libraries(test_nic_fconv ffpic m)
+  add_test(NAME test_nic_fconv COMMAND test_nic_fconv)
+endif()
+
+
 set(JPG_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_jpg.c)
 add_executable(test_jpg ${JPG_TEST})
 target_include_directories(test_jpg PRIVATE ${FFPIC_DIRS})

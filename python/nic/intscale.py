@@ -243,9 +243,11 @@ def export_scale_net_bytes(scale_net):
         for i, layer in enumerate(ch.layers):
             p = "%s.%d" % (cname, i)
             tensors.append((p + ".wq", layer.wq.to(torch.int8).numpy()))
-            # transposed weights (kh*kw, cout, cin) for the NHWC maddubs path;
-            # only worth it for the g_s chains, whose maps are the large ones
-            if cname.startswith("gss") or cname.startswith("gsr"):
+            # transposed weights (kh*kw, cout, cin) for the NHWC maddubs and
+            # GPU paths.  A 1x1 layer only gets it for the g_s chains: the 1x1
+            # GEMM operand is the better CPU layout there, so the copy would
+            # be dead weight in the file.
+            if cname.startswith("gss") or cname.startswith("gsr") or layer.k > 1:
                 k = layer.k
                 # wq is (cout, cin, k, k); -> (k*k, cout, cin)
                 wt = layer.wq.permute(2, 3, 0, 1).reshape(k * k, layer.cout, layer.cin)

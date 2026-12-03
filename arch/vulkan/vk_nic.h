@@ -31,6 +31,30 @@ int vk_nic_conv(const int8_t *act, int cin, int H, int W,
                 const int8_t *wT, const int32_t *bq, const int32_t *wsum,
                 int cout, int k, int32_t *acc);
 
+/* Batched float GEMM for the Swin blocks:
+ *   y[b][o] = bias[o] + sum_i W[o][i] * x[b][i]
+ *
+ * The result is bit-identical to the C linear() in coding/nic_grouped.c: one
+ * accumulator per output, reduction in increasing i, and an explicit fma()
+ * on both sides.  x and y are NHWC (nb x cin, nb x cout); W is cout x cin.
+ *
+ * Returns 0 when it ran, a negative errno when the GPU path is unavailable.
+ */
+int vk_nic_gemm(const float *x, int cin, const float *w, const float *bias,
+                int cout, float *y, int nb);
+
+/* Float convolution for the g_s stages, bit-identical to nic_common.c
+ * conv2d_scalar: the reduction walks channel c outer, tap inner, with one
+ * accumulator per output element and no FMA contraction on either side.
+ *
+ * in:   planar float, cin x H x W
+ * w:    cout x cin x k*k, as stored in the file
+ * bias: cout
+ * out:  planar float, cout x H x W
+ */
+int vk_nic_fconv(const float *in, int cin, int H, int W, const float *w,
+                 const float *bias, int cout, int k, float *out);
+
 void vk_nic_uninit(void);
 
 #ifdef __cplusplus

@@ -100,6 +100,9 @@ void nic_free_tables(struct nic_tables *tb);
 void nic_conv2d(const struct nic_conv *cv, const float *in, int H, int W, float *out);
 /* conv to 4C channels then PixelShuffle(2); returns a new buffer or NULL */
 float *nic_subpel(const struct nic_conv *cv, const float *in, int *H, int *W);
+/* PixelShuffle(2) over an already-computed conv result (the GPU path runs the
+ * convolution itself and hands the buffer here). */
+float *nic_subpel_from(const float *conv, const struct nic_conv *cv, int h, int w);
 void nic_relu(float *x, size_t n);
 /* inverse simplified GDN in place */
 int nic_igdn(const struct nic_gdn *g, float *x, size_t plane);

@@ -1,0 +1,94 @@
+#version 450
+
+/* Float 3x3 / 5x5 convolution for g_s sub-pixel and residual stages.
+ *
+ * The reduction order is the one nic_common.c conv2d_scalar uses - channel c
+ * outer, tap inner - because the decoder's output is compared bit for bit
+ * against a reference.  Reassociating here changes the last bit of the output
+ * pixel, so this kernel does not reorder anything: each output element keeps
+ * one accumulator that walks (c, tap) in the same sequence as the C loop.
+ *
+ * An invocation owns one pixel and NOC output channels, so the activation
+ * value loaded for a given (c, tap) is used NOC times.
+ *
+ * The CPU side fuses: -march=native lets gcc contract `orow[x] += wv * ir[x]`
+ * into vfmadd213ss, so a product and its add are rounded once.  The shader
+ * uses fma() to match that.  (The Swin GEMM is the opposite case - gcc left
+ * linear() as vmulss+vaddss there, so that shader carries `precise` instead.
+ * The two differ because conv2d_scalar's inner loop has a single accumulator
+ * store it can fuse into, while linear() reassociates freely.)
+ *
+ * Activations are NHWC float (hp x wp x cin, zero padded); weights are the
+ * file's (cout, cin, k, k) layout, untouched.
+ */
+
+#define NOC 8
+
+layout(local_size_x = 256, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer Act { float act[]; };  /* hp x wp x cin */
+layout(std430, binding = 1) readonly buffer Wt  { float w[];   };  /* cout x cin x k*k */
+layout(std430, binding = 2) readonly buffer Bs { float bs[];   };  /* cout */
+layout(std430, binding = 3) writeonly buffer Out { float outv[]; }; /* cout x H x W */
+
+layout(push_constant) uniform P {
+    int cin, cout, H, W, k, wp;
+} pc;
+
+/* Named scalars, one per output channel: an indexed array makes the compiler
+ * spill the accumulators to local memory, which cost 3x in the int8 kernel. */
+void main()
+{
+    int idx = int(gl_GlobalInvocationID.x);
+    int npx = pc.H * pc.W;
+    if (idx >= npx)
+        return;
+
+    int o0 = int(gl_WorkGroupID.y) * NOC;
+    if (o0 >= pc.cout)
+        return;
+
+    int y = idx / pc.W;
+    int x = idx - y * pc.W;
+    int k = pc.k;
+    int nob = min(NOC, pc.cout - o0);
+    int kk = k * k;
+
+    float a0 = bs[o0];
+    float a1 = nob > 1 ? bs[o0 + 1] : 0.0f;
+    float a2 = nob > 2 ? bs[o0 + 2] : 0.0f;
+    float a3 = nob > 3 ? bs[o0 + 3] : 0.0f;
+    float a4 = nob > 4 ? bs[o0 + 4] : 0.0f;
+    float a5 = nob > 5 ? bs[o0 + 5] : 0.0f;
+    float a6 = nob > 6 ? bs[o0 + 6] : 0.0f;
+    float a7 = nob > 7 ? bs[o0 + 7] : 0.0f;
+
+    for (int c = 0; c < pc.cin; c++) {
+        for (int ky = 0; ky < k; ky++) {
+            int row = (y + ky) * pc.wp + x;
+            for (int kx = 0; kx < k; kx++) {
+                float v = act[(row + kx) * pc.cin + c];
+                int tap = ky * k + kx;
+                int wbi = c * kk + tap;
+                int wb = o0 * pc.cin * kk + wbi;
+                a0 = fma(w[wb], v, a0);
+                if (nob > 1) a1 = fma(w[wb + pc.cin * kk], v, a1);
+                if (nob > 2) a2 = fma(w[wb + 2 * pc.cin * kk], v, a2);
+                if (nob > 3) a3 = fma(w[wb + 3 * pc.cin * kk], v, a3);
+                if (nob > 4) a4 = fma(w[wb + 4 * pc.cin * kk], v, a4);
+                if (nob > 5) a5 = fma(w[wb + 5 * pc.cin * kk], v, a5);
+                if (nob > 6) a6 = fma(w[wb + 6 * pc.cin * kk], v, a6);
+                if (nob > 7) a7 = fma(w[wb + 7 * pc.cin * kk], v, a7);
+            }
+        }
+    }
+
+    outv[o0 * npx + idx] = a0;
+    if (nob > 1) outv[(o0 + 1) * npx + idx] = a1;
+    if (nob > 2) outv[(o0 + 2) * npx + idx] = a2;
+    if (nob > 3) outv[(o0 + 3) * npx + idx] = a3;
+    if (nob > 4) outv[(o0 + 4) * npx + idx] = a4;
+    if (nob > 5) outv[(o0 + 5) * npx + idx] = a5;
+    if (nob > 6) outv[(o0 + 6) * npx + idx] = a6;
+    if (nob > 7) outv[(o0 + 7) * npx + idx] = a7;
+}

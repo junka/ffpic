@@ -1,0 +1,53 @@
+#version 450
+
+/* Batched float GEMM for the Swin blocks: y[b][o] = bias[o] + sum_i W[o][i] * x[b][i].
+ *
+ * Every choice here exists to keep the result bit-identical to the C linear()
+ * in coding/nic_grouped.c, because the decoder's output is compared against a
+ * reference bitstream:
+ *
+ *  - one output element per invocation, one scalar accumulator
+ *  - the reduction runs i = 0 .. cin-1 in increasing order
+ *  - the accumulation is a plain multiply then add.  gcc does not contract
+ *    `acc += w * x` under this build's flags - objdump shows vmulss followed by
+ *    vaddss - so the CPU rounds twice, and the shader has to round twice as
+ *    well.  Writing fma() here instead produces results that differ by an ulp,
+ *    which the test in tests/test_nic_gemm.c catches.
+ *
+ * The batch dimension removes the per-dispatch overhead: one window is 64
+ * tokens and the decoder runs up to 6 windows per block, so the host gathers
+ * every window of a block into one call.
+ *
+ * Activations are NHWC float: nb x cin floats, one row per batch element.
+ */
+
+#define GX 8
+#define GY 8
+
+layout(local_size_x = GX, local_size_y = GY, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X  { float xs[];    };  /* NB x cin  */
+layout(std430, binding = 1) readonly buffer Wt { float ws[];    };  /* cout x cin */
+layout(std430, binding = 2) readonly buffer Bs { float bs[];    };  /* cout */
+layout(std430, binding = 3) writeonly buffer Y { float ys[];    };  /* NB x cout */
+
+layout(push_constant) uniform P {
+    int cin, cout, nb;
+} pc;
+
+void main()
+{
+    int o = int(gl_GlobalInvocationID.x);
+    int b = int(gl_GlobalInvocationID.y);
+    if (o >= pc.cout || b >= pc.nb)
+        return;
+
+    int wb = o * pc.cin, xb = b * pc.cin;
+    /* `precise` stops the driver from contracting the multiply and add into
+     * one FMA: the CPU rounds twice, so the GPU has to as well.  Without it
+     * the Intel compiler fuses them and results differ in the last bit. */
+    precise float acc = bs[o];
+    for (int i = 0; i < pc.cin; i++)
+        acc += ws[wb + i] * xs[xb + i];
+    ys[b * pc.cout + o] = acc;
+}

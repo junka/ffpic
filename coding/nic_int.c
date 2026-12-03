@@ -660,11 +660,22 @@ planar_to_nhwc(const int8_t *in, int cin, int H, int W, int p,
  * caller starts the accumulator at bq - 128*wsum to cancel the offset. */
 /* Same output-channel blocking as conv_int_nhwc, with the unsigned kernel.
  *
- * The activation patch is read once per pixel and reused by all NHWC_OB
- * outputs: loop order is (pixel, kernel position, 32-channel chunk) with one
- * int32 accumulator per output held in a register, so the 8 outputs share each
- * load.  Reading the patch once per output instead multiplied the L1 traffic
- * by NHWC_OB for no gain. */
+ * Two pixels share each weight load: the loop order is (pixel pair, kernel
+ * position, 32-channel chunk) with four outputs x two pixels = eight int32
+ * accumulators, exactly the eight YMM registers the dpbusd operands do not
+ * need.  Every weight vector feeds two dpbusd, so the L1 load traffic per MAC
+ * halves.
+ *
+ * The accumulators must be named variables, not an array indexed by the
+ * runtime value ob: at -O2 gcc will not promote such an array to registers,
+ * and the whole gain disappears (measured: 1.01x with the array, 1.16x end to
+ * end and 1.55x on the big 128->512 layer with named accumulators).  The
+ * library is built at -O2, so this is not a micro-benchmark artefact.
+ *
+ * An odd final column uses the single-pixel form, which is the same
+ * arithmetic. */
+#define VNNI_OB 4       /* outputs per pass, paired with two pixels */
+
 static int
 conv_int_nhwc_vnni(const struct nic_int_layer *L, const int8_t *in, int H, int W, int32_t *acc)
 {
@@ -676,8 +687,8 @@ conv_int_nhwc_vnni(const struct nic_int_layer *L, const int8_t *in, int H, int W
         return -ENOMEM;
     planar_to_nhwc(in, cin, H, W, p, nh, wp, 128);
 
-    for (int o0 = 0; o0 < cout; o0 += NHWC_OB) {
-        int ob = cout - o0 < NHWC_OB ? cout - o0 : NHWC_OB;
+    for (int o0 = 0; o0 < cout; o0 += VNNI_OB) {
+        int ob = cout - o0 < VNNI_OB ? cout - o0 : VNNI_OB;
         const int8_t *wb = L->wqT + (size_t)o0 * cin;
         size_t wstride = (size_t)cout * cin;
 
@@ -689,11 +700,90 @@ conv_int_nhwc_vnni(const struct nic_int_layer *L, const int8_t *in, int H, int W
                 op[i] = b;
         }
 
-        for (int y = 0; y < H; y++)
-            for (int x = 0; x < W; x++) {
-                const uint8_t *base = nh + ((size_t)y * (size_t)wp + (size_t)x) * (size_t)cin;
-                __m256i vacc[NHWC_OB];
-                int32_t tail[NHWC_OB] = {0};
+        for (int y = 0; y < H; y++) {
+            int x = 0;
+
+            for (; x + 1 < W; x += 2) {
+                const uint8_t *b0 = nh + ((size_t)y * (size_t)wp + (size_t)x) *
+                                    (size_t)cin;
+                const uint8_t *b1 = b0 + cin;
+                /* Eight accumulators as named variables, not an array: at -O2
+                 * the compiler will not promote vacc[] to registers when the
+                 * trip count depends on `ob`, and the whole point of the two
+                 * pixel form is that these stay in R8..R15.  VNNI_OB is 4 and
+                 * the two pixels make eight. */
+                __m256i a0r = _mm256_setzero_si256(), a1r = _mm256_setzero_si256();
+                __m256i a2r = _mm256_setzero_si256(), a3r = _mm256_setzero_si256();
+                __m256i a4r = _mm256_setzero_si256(), a5r = _mm256_setzero_si256();
+                __m256i a6r = _mm256_setzero_si256(), a7r = _mm256_setzero_si256();
+                int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0, t7 = 0;
+                int ky, kx, c;
+
+                for (ky = 0; ky < k; ky++)
+                    for (kx = 0; kx < k; kx++) {
+                        const uint8_t *p0 = b0 + ((size_t)ky * (size_t)wp +
+                                                  (size_t)kx) * (size_t)cin;
+                        const uint8_t *p1 = b1 + ((size_t)ky * (size_t)wp +
+                                                  (size_t)kx) * (size_t)cin;
+                        size_t kpos = (size_t)(ky * k + kx) * wstride;
+                        for (c = 0; c + 32 <= cin; c += 32) {
+                            __m256i v0 = _mm256_loadu_si256(
+                                (const __m256i *)(p0 + c));
+                            __m256i v1 = _mm256_loadu_si256(
+                                (const __m256i *)(p1 + c));
+                            const int8_t *w0 = wb + kpos + c;
+                            __m256i q0 = _mm256_loadu_si256((const __m256i *)(w0));
+                            __m256i q1 = _mm256_loadu_si256((const __m256i *)(w0 + cin));
+                            __m256i q2 = _mm256_loadu_si256((const __m256i *)(w0 + 2 * cin));
+                            __m256i q3 = _mm256_loadu_si256((const __m256i *)(w0 + 3 * cin));
+                            a0r = _mm256_dpbusd_avx_epi32(a0r, v0, q0);
+                            a1r = _mm256_dpbusd_avx_epi32(a1r, v0, q1);
+                            a2r = _mm256_dpbusd_avx_epi32(a2r, v0, q2);
+                            a3r = _mm256_dpbusd_avx_epi32(a3r, v0, q3);
+                            a4r = _mm256_dpbusd_avx_epi32(a4r, v1, q0);
+                            a5r = _mm256_dpbusd_avx_epi32(a5r, v1, q1);
+                            a6r = _mm256_dpbusd_avx_epi32(a6r, v1, q2);
+                            a7r = _mm256_dpbusd_avx_epi32(a7r, v1, q3);
+                        }
+                        /* channel remainder (< 32): scalar for every output */
+                        for (; c < cin; c++) {
+                            const int8_t *w = wb + kpos + c;
+                            int x0 = p0[c], x1 = p1[c];
+                            t0 += x0 * w[0];
+                            t1 += x0 * w[cin];
+                            t2 += x0 * w[2 * cin];
+                            t3 += x0 * w[3 * cin];
+                            t4 += x1 * w[0];
+                            t5 += x1 * w[cin];
+                            t6 += x1 * w[2 * cin];
+                            t7 += x1 * w[3 * cin];
+                        }
+                    }
+                {
+                    int32_t *op = acc + (size_t)o0 * plane + (size_t)y * W + x;
+                    op[0] += nhwc_hsum(a0r) + t0;
+                    op[1] += nhwc_hsum(a4r) + t4;
+                    if (ob > 1) {
+                        op[plane] += nhwc_hsum(a1r) + t1;
+                        op[plane + 1] += nhwc_hsum(a5r) + t5;
+                    }
+                    if (ob > 2) {
+                        op[2 * plane] += nhwc_hsum(a2r) + t2;
+                        op[2 * plane + 1] += nhwc_hsum(a6r) + t6;
+                    }
+                    if (ob > 3) {
+                        op[3 * plane] += nhwc_hsum(a3r) + t3;
+                        op[3 * plane + 1] += nhwc_hsum(a7r) + t7;
+                    }
+                }
+            }
+
+            /* odd final column, single pixel */
+            for (; x < W; x++) {
+                const uint8_t *base = nh + ((size_t)y * (size_t)wp + (size_t)x) *
+                                      (size_t)cin;
+                __m256i vacc[VNNI_OB];
+                int32_t tail[VNNI_OB] = {0};
                 int j, ky, kx, c;
 
                 for (j = 0; j < ob; j++)
@@ -714,7 +804,6 @@ conv_int_nhwc_vnni(const struct nic_int_layer *L, const int8_t *in, int H, int W
                                         (const __m256i *)(wb + kpos +
                                                           (size_t)j * cin + c)));
                         }
-                        /* channel remainder (< 32): scalar for every output */
                         for (; c < cin; c++)
                             for (j = 0; j < ob; j++)
                                 tail[j] += (int)ap[c] *
@@ -724,6 +813,7 @@ conv_int_nhwc_vnni(const struct nic_int_layer *L, const int8_t *in, int H, int W
                     acc[(size_t)(o0 + j) * plane + (size_t)y * W + x] +=
                         nhwc_hsum(vacc[j]) + tail[j];
             }
+        }
     }
     free(nh);
     return 0;

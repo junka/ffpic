@@ -967,19 +967,33 @@ nic_int_run(const struct nic_int_chain *ch, const float *in, int H, int W,
                 free(q);
                 return NULL;
             }
-            for (size_t j = 0; j < nn; j++)
-                fl[j] = (float)q[j] * L->out_scale;
-            if (L->relu)
-                for (size_t j = 0; j < nn; j++)
-                    if (fl[j] < 0.0f) fl[j] = 0.0f;
-
             if (i + 1 < ch->nlayers) {
+                /* dequantise, ReLU and requantise against the next layer's
+                 * input scale in one pass.  The arithmetic is exactly the
+                 * three separate loops it replaces: dequantise is one multiply,
+                 * ReLU one compare, quantise one divide and a round - all
+                 * correctly rounded, so fusing them cannot change a value. */
                 int8_t *q2 = malloc(nn);
                 if (!q2) { free(fl); free(q); return NULL; }
-                quantise(fl, q2, nn, ch->layer[i + 1].in_scale);
+                float os = L->out_scale, ns = ch->layer[i + 1].in_scale;
+                int relu = L->relu;
+                for (size_t j = 0; j < nn; j++) {
+                    float v = (float)q[j] * os;
+                    if (relu && v < 0.0f)
+                        v = 0.0f;
+                    fl[j] = v;
+                    float r = rintf(v / ns);
+                    q2[j] = (int8_t)(r < -127.0f ? -127.0f : (r > 127.0f ? 127.0f : r));
+                }
                 free(fl);
                 cur = q2;
             } else {
+                /* last layer: the float output is what the caller wants */
+                for (size_t j = 0; j < nn; j++)
+                    fl[j] = (float)q[j] * L->out_scale;
+                if (L->relu)
+                    for (size_t j = 0; j < nn; j++)
+                        if (fl[j] < 0.0f) fl[j] = 0.0f;
                 out = fl;
             }
         }

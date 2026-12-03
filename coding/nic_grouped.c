@@ -225,7 +225,40 @@ static void
 layer_norm(float *x, int C, int H, int W, const float *w, const float *b)
 {
     size_t plane = (size_t)H * W;
-    for (size_t p = 0; p < plane; p++) {
+    size_t p = 0;
+
+    /* Four pixels at a time, each keeping its own double accumulators and the
+     * same channel order, so every pixel's mean and variance are bit-identical
+     * to the per-pixel loop; only the loop overhead is shared. */
+    for (; p + 4 <= plane; p += 4) {
+        double m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+        double n0, n1, n2, n3;
+
+        for (int c = 0; c < C; c++) {
+            const float *r = x + (size_t)c * plane + p;
+            m0 += r[0]; m1 += r[1]; m2 += r[2]; m3 += r[3];
+        }
+        m0 /= C; m1 /= C; m2 /= C; m3 /= C;
+        for (int c = 0; c < C; c++) {
+            const float *r = x + (size_t)c * plane + p;
+            double d0 = r[0] - m0, d1 = r[1] - m1, d2 = r[2] - m2, d3 = r[3] - m3;
+            v0 += d0 * d0; v1 += d1 * d1; v2 += d2 * d2; v3 += d3 * d3;
+        }
+        n0 = 1.0 / sqrt(v0 / C + 1e-5);
+        n1 = 1.0 / sqrt(v1 / C + 1e-5);
+        n2 = 1.0 / sqrt(v2 / C + 1e-5);
+        n3 = 1.0 / sqrt(v3 / C + 1e-5);
+        for (int c = 0; c < C; c++) {
+            float *q = x + (size_t)c * plane + p;
+            float wc = w[c], bc = b[c];
+            q[0] = ((float)(q[0] - m0)) * (float)n0 * wc + bc;
+            q[1] = ((float)(q[1] - m1)) * (float)n1 * wc + bc;
+            q[2] = ((float)(q[2] - m2)) * (float)n2 * wc + bc;
+            q[3] = ((float)(q[3] - m3)) * (float)n3 * wc + bc;
+        }
+    }
+    for (; p < plane; p++) {
         double mean = 0.0, var = 0.0;
         for (int c = 0; c < C; c++)
             mean += x[(size_t)c * plane + p];
@@ -242,11 +275,34 @@ layer_norm(float *x, int C, int H, int W, const float *w, const float *b)
     }
 }
 
-/* y[o] = b[o] + sum_i W[o][i] * v[i], W is cout x cin row-major */
+/* y[o] = b[o] + sum_i W[o][i] * v[i], W is cout x cin row-major.
+ *
+ * Four output channels at a time share each load of v[i].  Each output's sum
+ * is still accumulated in increasing i order in a single float, so the result
+ * is bit-identical to the per-output loop - the only change is that v is read
+ * once per four outputs instead of once per output.  Vectorising across i
+ * instead would reassociate the sum and change the last bit. */
 static void
 linear(const float *W, const float *b, const float *v, int cin, float *y, int cout)
 {
-    for (int o = 0; o < cout; o++) {
+    int o = 0;
+
+    for (; o + 4 <= cout; o += 4) {
+        const float *r0 = W + (size_t)o * cin;
+        const float *r1 = r0 + cin;
+        const float *r2 = r1 + cin;
+        const float *r3 = r2 + cin;
+        float s0 = b[o], s1 = b[o + 1], s2 = b[o + 2], s3 = b[o + 3];
+        for (int i = 0; i < cin; i++) {
+            float vi = v[i];
+            s0 += r0[i] * vi;
+            s1 += r1[i] * vi;
+            s2 += r2[i] * vi;
+            s3 += r3[i] * vi;
+        }
+        y[o] = s0; y[o + 1] = s1; y[o + 2] = s2; y[o + 3] = s3;
+    }
+    for (; o < cout; o++) {
         float s = b[o];
         const float *r = W + (size_t)o * cin;
         for (int i = 0; i < cin; i++)
@@ -367,14 +423,22 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
     }
     layer_norm(p, C, hp, wp, s->n1w, s->n1b);
     if (step) {
+        /* roll by (step, step) with wraparound.  The per-pixel form did two
+         * integer divisions (% hp, % wp) in the innermost loop, which made
+         * this 3x the unshifted path; two memcpy runs per row avoid both. */
         float *r = malloc(pp * C * sizeof(float));
         if (!r)
             goto fail;
-        for (int c = 0; c < C; c++)
-            for (int y = 0; y < hp; y++)
-                for (int x = 0; x < wp; x++)
-                    r[(size_t)c * pp + y * wp + x] =
-                        p[(size_t)c * pp + ((y + step) % hp) * wp + ((x + step) % wp)];
+        for (int c = 0; c < C; c++) {
+            const float *srcp = p + (size_t)c * pp;
+            float *dstp = r + (size_t)c * pp;
+            for (int y = 0; y < hp; y++) {
+                const float *srow = srcp + (size_t)((y + step) % hp) * wp;
+                float *drow = dstp + (size_t)y * wp;
+                memcpy(drow, srow + step, (size_t)(wp - step) * sizeof(float));
+                memcpy(drow + (wp - step), srow, (size_t)step * sizeof(float));
+            }
+        }
         free(p);
         p = r;
     }
@@ -404,6 +468,7 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
                 const float *qv = qkv + hd * dh, *kv = qkv + dim + hd * dh;
                 const float *vv = qkv + 2 * dim + hd * dh;
                 for (int qi = 0; qi < n; qi++) {
+                    const float *mk = mask + ((size_t)win * n + qi) * n;
                     float mx = -INFINITY;
                     for (int ki = 0; ki < n; ki++) {
                         float sdot = 0.0f;
@@ -411,16 +476,35 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
                             sdot += qkv[(size_t)qi * 3 * dim + hd * dh + d] * qscale *
                                     qkv[(size_t)ki * 3 * dim + dim + hd * dh + d];
                         sdot += s->rel_bias[((size_t)hd * n + qi) * n + ki];
-                        sdot += mask[((size_t)win * n + qi) * n + ki];
+                        sdot += mk[ki];
                         att[(size_t)qi * n + ki] = sdot;
                         if (sdot > mx)
                             mx = sdot;
                     }
                     {
+                        /* Masked keys carry -100, so exp(x - mx) is about
+                         * exp(-100): a denormal in float32, and glibc's expf
+                         * takes its slow path for those.  Skipping the call
+                         * and storing 0 is exact whenever at least one key is
+                         * visible - exp(-100) is 3.8e-44 against a sum of
+                         * order 1.  A fully masked row does not occur in this
+                         * model (the diagonal always shares the query's
+                         * region), but if it ever did the sum would be all
+                         * denormals and the weights would not be zero, so that
+                         * case keeps the original expf path. */
+                        int any = 0;
+                        for (int ki = 0; ki < n; ki++)
+                            any |= (mk[ki] == 0.0f);
                         float sum = 0.0f;
                         for (int ki = 0; ki < n; ki++) {
-                            att[(size_t)qi * n + ki] = expf(att[(size_t)qi * n + ki] - mx);
-                            sum += att[(size_t)qi * n + ki];
+                            float e;
+                            if (!any)
+                                e = expf(att[(size_t)qi * n + ki] - mx);
+                            else
+                                e = mk[ki] != 0.0f ? 0.0f
+                                                   : expf(att[(size_t)qi * n + ki] - mx);
+                            att[(size_t)qi * n + ki] = e;
+                            sum += e;
                         }
                         for (int ki = 0; ki < n; ki++)
                             att[(size_t)qi * n + ki] /= sum;

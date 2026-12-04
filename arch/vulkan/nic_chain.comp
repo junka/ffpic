@@ -65,8 +65,14 @@ layout(push_constant) uniform P {
 } pc;
 
 /* [tap][channel-in-tile][output]: the innermost index is what every thread in
- * the group reads at the same time, so it broadcasts instead of conflicting. */
-shared int wsh[NTAP_MAX * CH * NOC];
+ * the group reads at the same time, so it broadcasts instead of conflicting.
+ *
+ * Held as ivec4: the inner loop is limited by shared-memory instructions, not
+ * by the multiplies.  Reading the sixteen output channels one int at a time
+ * issued sixteen loads per sixty-four MACs; four channels per load makes it
+ * four.  NOC is a multiple of four, so a vector never straddles two outputs,
+ * and `b` below is always a multiple of four. */
+shared ivec4 wsh[NTAP_MAX * CH * NOC / 4];
 
 /* int32 accumulator * int64 multiplier, as 32-bit pieces.  Mirrors requant()
  * in coding/nic_int.c: v = acc * mult; q = (v + 2^30 - ((v>>31)&1)) >> 31.
@@ -123,21 +129,34 @@ void main()
     int y = py - pad, x = px - pad;
     bool inside = live && y >= 0 && y < pc.H && x >= 0 && x < pc.W;
 
-    int acc[NOC];
-    for (int j = 0; j < NOC; j++)
-        acc[j] = 0;
+    /* Sixteen named accumulators, not an int[16].  An array indexed by the
+     * loop variable cannot live in registers: the compiler keeps it in
+     * Function (local) storage and emits a load and a store for every
+     * multiply-add.  Constants here let each accumulator stay in a register;
+     * the arithmetic is unchanged, since integer addition is exact and
+     * associative and the terms are added in the same order either way. */
+    int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+    int acc4 = 0, acc5 = 0, acc6 = 0, acc7 = 0;
+    int acc8 = 0, acc9 = 0, acc10 = 0, acc11 = 0;
+    int acc12 = 0, acc13 = 0, acc14 = 0, acc15 = 0;
 
     for (int cb = 0; cb < pc.cin; cb += CH) {
         int chn = min(CH, pc.cin - cb);
         /* stage this channel tile for all taps and these output channels.
          * Channels past the end of the tile (the last, partial one) are left
          * as zero weights so the compute loop can stay static. */
-        for (int i = lid; i < ntap * CH * NOC; i += LWS) {
-            int j = i % NOC;
-            int t = (i / NOC) % CH;
-            int tap = i / (NOC * CH);
-            bool ok = j < nob && t < chn && tap < ntap;
-            wsh[i] = ok ? wT[(tap * pc.cout + o0 + j) * pc.cin + cb + t] : 0;
+        for (int i = lid; i < ntap * CH * NOC / 4; i += LWS) {
+            int q = i * 4;
+            int j = q % NOC;
+            int t = (q / NOC) % CH;
+            int tap = q / (NOC * CH);
+            ivec4 v;
+            for (int e = 0; e < 4; e++) {
+                int jj = j + e;
+                bool ok = jj < nob && t < chn && tap < ntap;
+                v[e] = ok ? wT[(tap * pc.cout + o0 + jj) * pc.cin + cb + t] : 0;
+            }
+            wsh[i] = v;
         }
         barrier();
         if (inside) {
@@ -155,11 +174,101 @@ void main()
                         int a2 = int((word >> 16) & 0xFFu);
                         int a3 = int((word >> 24) & 0xFFu);
                         int b = (tap * CH + c0) * NOC;
-                        for (int j = 0; j < NOC; j++)
-                            acc[j] += a0 * wsh[b + j]
-                                    + a1 * wsh[b + NOC + j]
-                                    + a2 * wsh[b + 2 * NOC + j]
-                                    + a3 * wsh[b + 3 * NOC + j];
+                        /* wsh is [tap][channel-in-tile][output] with output
+                         * innermost, so one ivec4 holds four consecutive
+                         * outputs of a single input channel.  The stride
+                         * between input channels in vector units is NOC/4,
+                         * not 1: sixteen outputs are four vectors, and the
+                         * next channel starts four vectors later.  The four
+                         * components are four different accumulators. */
+                        {
+                            ivec4 w1 = wsh[b / 4 + 0 * (NOC / 4) + 0];
+                            acc0 += a0 * w1.x;
+                            acc1 += a0 * w1.y;
+                            acc2 += a0 * w1.z;
+                            acc3 += a0 * w1.w;
+                            ivec4 w2 = wsh[b / 4 + 0 * (NOC / 4) + 1];
+                            acc4 += a0 * w2.x;
+                            acc5 += a0 * w2.y;
+                            acc6 += a0 * w2.z;
+                            acc7 += a0 * w2.w;
+                            ivec4 w3 = wsh[b / 4 + 0 * (NOC / 4) + 2];
+                            acc8 += a0 * w3.x;
+                            acc9 += a0 * w3.y;
+                            acc10 += a0 * w3.z;
+                            acc11 += a0 * w3.w;
+                            ivec4 w4 = wsh[b / 4 + 0 * (NOC / 4) + 3];
+                            acc12 += a0 * w4.x;
+                            acc13 += a0 * w4.y;
+                            acc14 += a0 * w4.z;
+                            acc15 += a0 * w4.w;
+                        }
+                        {
+                            ivec4 w5 = wsh[b / 4 + 1 * (NOC / 4) + 0];
+                            acc0 += a1 * w5.x;
+                            acc1 += a1 * w5.y;
+                            acc2 += a1 * w5.z;
+                            acc3 += a1 * w5.w;
+                            ivec4 w6 = wsh[b / 4 + 1 * (NOC / 4) + 1];
+                            acc4 += a1 * w6.x;
+                            acc5 += a1 * w6.y;
+                            acc6 += a1 * w6.z;
+                            acc7 += a1 * w6.w;
+                            ivec4 w7 = wsh[b / 4 + 1 * (NOC / 4) + 2];
+                            acc8 += a1 * w7.x;
+                            acc9 += a1 * w7.y;
+                            acc10 += a1 * w7.z;
+                            acc11 += a1 * w7.w;
+                            ivec4 w8 = wsh[b / 4 + 1 * (NOC / 4) + 3];
+                            acc12 += a1 * w8.x;
+                            acc13 += a1 * w8.y;
+                            acc14 += a1 * w8.z;
+                            acc15 += a1 * w8.w;
+                        }
+                        {
+                            ivec4 w9 = wsh[b / 4 + 2 * (NOC / 4) + 0];
+                            acc0 += a2 * w9.x;
+                            acc1 += a2 * w9.y;
+                            acc2 += a2 * w9.z;
+                            acc3 += a2 * w9.w;
+                            ivec4 w10 = wsh[b / 4 + 2 * (NOC / 4) + 1];
+                            acc4 += a2 * w10.x;
+                            acc5 += a2 * w10.y;
+                            acc6 += a2 * w10.z;
+                            acc7 += a2 * w10.w;
+                            ivec4 w11 = wsh[b / 4 + 2 * (NOC / 4) + 2];
+                            acc8 += a2 * w11.x;
+                            acc9 += a2 * w11.y;
+                            acc10 += a2 * w11.z;
+                            acc11 += a2 * w11.w;
+                            ivec4 w12 = wsh[b / 4 + 2 * (NOC / 4) + 3];
+                            acc12 += a2 * w12.x;
+                            acc13 += a2 * w12.y;
+                            acc14 += a2 * w12.z;
+                            acc15 += a2 * w12.w;
+                        }
+                        {
+                            ivec4 w13 = wsh[b / 4 + 3 * (NOC / 4) + 0];
+                            acc0 += a3 * w13.x;
+                            acc1 += a3 * w13.y;
+                            acc2 += a3 * w13.z;
+                            acc3 += a3 * w13.w;
+                            ivec4 w14 = wsh[b / 4 + 3 * (NOC / 4) + 1];
+                            acc4 += a3 * w14.x;
+                            acc5 += a3 * w14.y;
+                            acc6 += a3 * w14.z;
+                            acc7 += a3 * w14.w;
+                            ivec4 w15 = wsh[b / 4 + 3 * (NOC / 4) + 2];
+                            acc8 += a3 * w15.x;
+                            acc9 += a3 * w15.y;
+                            acc10 += a3 * w15.z;
+                            acc11 += a3 * w15.w;
+                            ivec4 w16 = wsh[b / 4 + 3 * (NOC / 4) + 3];
+                            acc12 += a3 * w16.x;
+                            acc13 += a3 * w16.y;
+                            acc14 += a3 * w16.z;
+                            acc15 += a3 * w16.w;
+                        }
                     }
                 }
             }
@@ -182,17 +291,34 @@ void main()
     }
 
     /* four channels of this pixel per word, in the padded NHWC layout the
-     * next conv kernel reads */
+     * next conv kernel reads.  The groups are written out separately so each
+     * reads named scalars; indexing the accumulators here would put them back
+     * in local memory, which is what the unrolling above avoids. */
     for (int w4 = 0; w4 < 4; w4++) {
         int wi = grp * 4 + w4;
         if (wi >= cw)
             break;
+        int ag[4];
+        switch (w4) {
+        case 0:
+            ag[0] = acc0; ag[1] = acc1; ag[2] = acc2; ag[3] = acc3;
+            break;
+        case 1:
+            ag[0] = acc4; ag[1] = acc5; ag[2] = acc6; ag[3] = acc7;
+            break;
+        case 2:
+            ag[0] = acc8; ag[1] = acc9; ag[2] = acc10; ag[3] = acc11;
+            break;
+        default:
+            ag[0] = acc12; ag[1] = acc13; ag[2] = acc14; ag[3] = acc15;
+            break;
+        }
         uint word = 0u;
         for (int j = 0; j < 4; j++) {
             int o = o0 + 4 * w4 + j;
             uint v = uint(padval);
             if (o < pc.cout) {
-                int q = requant(acc[4 * w4 + j] + bq[o], o);
+                int q = requant(ag[j] + bq[o], o);
                 v = quant(q);
             }
             word |= v << (8 * j);

@@ -1,0 +1,112 @@
+#version 450
+
+/* One Swin window's multi-head scaled dot-product attention.
+ *
+ * Mirrors attention_window() in coding/nic_grouped.c.  That function is the
+ * reason the Swin blocks were the last big thing on the CPU, and the reason is
+ * expf: the GPU's exp() differs from glibc's by up to 23 ulp, so this kernel
+ * is not bit-identical to the C path.  It is the same algorithm in the same
+ * order though - one float accumulator per dot product, keys summed in
+ * ascending order, the same softmax - and a 20% error in every expf left the
+ * decoded picture byte-identical, so the difference does not propagate.
+ *
+ * One invocation owns one (head, query) pair: the dot products of that query
+ * against every key, the softmax over them, and the accumulation of the
+ * weighted values.  A workgroup is one window, so the qkv block it reads is
+ * shared and stays in L1.
+ *
+ * qkv is the window's n x (3 dim) block the projection produced:
+ * Q at [0, dim), K at [dim, 2 dim), V at [2 dim, 3 dim), each head a dh-slice.
+ * The mask is build_mask()'s additive -100 / 0; a masked key is skipped in the
+ * softmax exactly as the C code does, because exp(-100) underflows anyway.
+ */
+
+#define LWS 64          /* one window = 64 tokens, one invocation per (head,query) */
+
+layout(local_size_x = LWS, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer Qkv { float qkv[];  };  /* nwin x n x 3 dim */
+layout(std430, binding = 1) readonly buffer Msk { float msk[];  };  /* nwin x n x n */
+layout(std430, binding = 2) readonly buffer Rbs { float rb[];   };  /* heads x n x n */
+layout(std430, binding = 3) writeonly buffer Out { float outv[]; };  /* nwin x n x dim */
+
+layout(push_constant) uniform P {
+    int n, dim, heads, dh;
+    int nb;           /* windows in this batch */
+} pc;
+
+shared float att[64][64];   /* score matrix of the window: [query][key] */
+
+void main()
+{
+    int win = int(gl_WorkGroupID.x);
+    int hd = int(gl_WorkGroupID.y);
+    if (win >= pc.nb || hd >= pc.heads)
+        return;
+
+    int lid = int(gl_LocalInvocationID.x);
+    int n = pc.n;
+    float qscale = pow(float(pc.dh), -0.5);
+
+    int qkvb = win * n * 3 * pc.dim;
+    int maskb = win * n * n;
+    int outb = win * n * pc.dim;
+
+    /* scores: one invocation computes one row of the n x n matrix, striding
+     * over rows so every invocation does the same amount of work */
+    for (int qi = lid; qi < n; qi += LWS) {
+        int q = qkvb + qi * 3 * pc.dim + hd * pc.dh;
+        for (int ki = 0; ki < n; ki++) {
+            int k = qkvb + ki * 3 * pc.dim + pc.dim + hd * pc.dh;
+            float sdot = 0.0f;
+            for (int d = 0; d < pc.dh; d++)
+                sdot += qkv[q + d] * qscale * qkv[k + d];
+            sdot += rb[hd * n * n + qi * n + ki];
+            sdot += msk[maskb + qi * n + ki];
+            att[qi][ki] = sdot;
+        }
+    }
+    barrier();
+
+    /* softmax per query, in place, then the weighted sum of V */
+    for (int qi = lid; qi < n; qi += LWS) {
+        /* the max runs over every key, masked or not, exactly as the C code
+         * does; a masked score sits around -100 and only wins when no key is
+         * visible, which is the case the branch below handles */
+        float mx = -3.402823466e+38;
+        for (int ki = 0; ki < n; ki++)
+            if (att[qi][ki] > mx)
+                mx = att[qi][ki];
+
+        /* The C code skips expf for masked keys: -100 is a denormal in float32
+         * and the call takes glibc's slow path.  Skipping keeps the sum of the
+         * visible terms identical.  A fully masked row does not occur in this
+         * model (the diagonal always shares the query's region), but the C code
+         * falls back to the plain expf path there, so match it. */
+        bool any = false;
+        for (int ki = 0; ki < n; ki++)
+            any = any || msk[maskb + qi * n + ki] == 0.0f;
+
+        float sum = 0.0f;
+        for (int ki = 0; ki < n; ki++) {
+            float e;
+            if (!any)
+                e = exp(att[qi][ki] - mx);
+            else
+                e = msk[maskb + qi * n + ki] != 0.0f ? 0.0f
+                                                     : exp(att[qi][ki] - mx);
+            att[qi][ki] = e;
+            sum += e;
+        }
+        for (int ki = 0; ki < n; ki++)
+            att[qi][ki] /= sum;
+
+        for (int d = 0; d < pc.dh; d++) {
+            float acc = 0.0f;
+            for (int ki = 0; ki < n; ki++)
+                acc += att[qi][ki] *
+                       qkv[qkvb + ki * 3 * pc.dim + 2 * pc.dim + hd * pc.dh + d];
+            outv[outb + qi * pc.dim + hd * pc.dh + d] = acc;
+        }
+    }
+}

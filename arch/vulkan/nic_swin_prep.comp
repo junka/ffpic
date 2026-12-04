@@ -1,0 +1,153 @@
+#version 450
+
+/* Swin layer norm + window gather, and the attention mask, in one pass.
+ *
+ * coding/nic_grouped.c's swin_forward does: zero-pad the planar C x H x W map
+ * into hp x wp, optionally roll it by (step,step), layer-normalise, build the
+ * per-window mask from the pad/roll labels, then gather each ws x ws window
+ * into a batch of tokens for the projections.  This kernel produces the token
+ * batch and the mask together, so the padded planar intermediate is never
+ * materialised.
+ *
+ * Bit-exactness of the layer norm.  layer_norm() accumulates mean and variance
+ * in double, divides by C in double, and rounds once to float at each of the
+ * three places the C code does:
+ *
+ *   mean = sum / (double)C
+ *   q    = ((float)(x - mean)) * (float)(1/sqrt(var/C + 1e-5)) * w[c] + b[c]
+ *
+ * The same here, in double.  The channel loop runs c = 0 .. C-1 in order, so
+ * the double sum is the same sequence of roundings.  The device is created
+ * with shaderFloat64 for this; the pipeline is only built when it is offered.
+ *
+ * One invocation owns one work item.  The first `nwin * n` items are tokens
+ * (window, position): each walks all C channels twice, once for the mean and
+ * variance, once to compute and store the output.  That re-reads the source
+ * per channel, but the source is the caller's buffer and the working set for
+ * one window row is small; the win is that the padded copy, the roll copy and
+ * the gather all disappear.  The next `nwin * n` items are mask rows
+ * (window, query).
+ *
+ * mask[win][qi][ki] is build_mask()'s additive mask: -100 where the query and
+ * key sit in different shift regions, or where the key is padding.
+ */
+
+#define LWS 128
+
+layout(local_size_x = LWS, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer Src  { float xs[];    };  /* planar C x H x W */
+layout(std430, binding = 1) readonly buffer Nw   { float nwv[];   };  /* C */
+layout(std430, binding = 2) readonly buffer Nb   { float nbv[];   };  /* C */
+layout(std430, binding = 3) writeonly buffer Tok { float tok[];   };  /* nwin x n x C */
+layout(std430, binding = 4) writeonly buffer Msk { float msk[];   };  /* nwin x n x n */
+layout(std430, binding = 5) readonly buffer Lbl  { int label[];   };  /* hp x wp */
+
+layout(push_constant) uniform P {
+    int C, H, W;      /* the real map */
+    int hp, wp;       /* the padded map */
+    int ws;           /* window side */
+    int nwy, nwx;     /* windows down and across */
+    int step;         /* roll amount, 0 when the block is not shifted */
+    int has_mask;     /* 0 when build_mask() returned -1: every entry 0 */
+} pc;
+
+/* The padded-map coordinate a rolled window token reads.  The C code rolls the
+ * normalised padded map by (step,step) with wraparound and then gathers, which
+ * is the same as gathering from the rolled coordinate. */
+void token_src(int py, int px, out int y, out int x)
+{
+    if (pc.step != 0) {
+        y = (py + pc.step) % pc.hp;
+        x = (px + pc.step) % pc.wp;
+    } else {
+        y = py;
+        x = px;
+    }
+}
+
+void main()
+{
+    int n = pc.ws * pc.ws;
+    int nwin = pc.nwy * pc.nwx;
+    int total = nwin * n;
+    int rows = pc.has_mask != 0 ? nwin * n : 0;
+
+    for (int idx = int(gl_WorkGroupID.x) * LWS + int(gl_LocalInvocationID.x);
+         idx < total + rows;
+         idx += LWS * int(gl_NumWorkGroups.x)) {
+
+    if (idx >= total) {
+        /* the mask: one item per (window, query) row.  build_mask() works in
+         * two coordinate spaces - the shift label is unrolled, the validity
+         * flag is rolled - so the label table the caller passes carries both,
+         * packed as (region + 1) * 2 + valid. */
+        int mi = idx - total;
+        int win = mi / n;
+        int qi = mi - win * n;
+        int wy = win / pc.nwx, wx = win - wy * pc.nwx;
+        int qy = wy * pc.ws + qi / pc.ws, qx = wx * pc.ws + qi % pc.ws;
+        int ly = label[qy * pc.wp + qx];
+        int mb = mi * n;
+        for (int ki = 0; ki < n; ki++) {
+            int ky = wy * pc.ws + ki / pc.ws, kx = wx * pc.ws + ki % pc.ws;
+            int lk = label[ky * pc.wp + kx];
+            /* compare the regions only when the block is shifted; an
+             * unshifted block has one region everywhere and the caller's
+             * table stores just the validity bit there */
+            bool bad = pc.step != 0 ? ((lk >> 1) != (ly >> 1) || (lk & 1) == 0)
+                                    : ((lk & 1) == 0);
+            msk[mb + ki] = bad ? -100.0f : 0.0f;
+        }
+        continue;
+    }
+
+    {   /* a token: (window, position) */
+        int win = idx / n;
+        int t = idx - win * n;
+        int wy = win / pc.nwx, wx = win - wy * pc.nwx;
+        int ty = t / pc.ws, tx = t - ty * pc.ws;
+
+        int sy, sx;
+        token_src(wy * pc.ws + ty, wx * pc.ws + tx, sy, sx);
+
+        /* the zero-padded map is what layer_norm() normalises, so a position
+         * outside the real map contributes 0 to the sums and gets the
+         * normalised value of 0 */
+        bool inside = (sy < pc.H && sx < pc.W);
+        int p = sy * pc.W + sx;
+        int plane = pc.H * pc.W;
+
+        double sum = 0.0;
+        for (int c = 0; c < pc.C; c++)
+            { float v = inside ? xs[c * plane + p] : 0.0f; sum += double(v); }
+        double mean = sum / double(pc.C);
+        /* the exact C steps:
+         *   mean /= C;                        (double division)
+         *   d    = x - mean;                  (float promoted to double)
+         *   var += d * d;                     (double)
+         *   var  = 1.0 / sqrt(var / C + 1e-5) (double sqrt)
+         *   q    = ((float)(x - mean)) * (float)var * w + b
+         */
+
+        double var = 0.0;
+        for (int c = 0; c < pc.C; c++) {
+            float v = inside ? xs[c * plane + p] : 0.0f; double d = double(v) - mean;
+            var += d * d;
+        }
+        double invd = double(1.0) / sqrt(var / double(pc.C) + double(1e-5));
+
+        int dst = idx * pc.C;
+        for (int c = 0; c < pc.C; c++) {
+            float v = inside ? xs[c * plane + p] : 0.0f;
+            /* the C expression is ((float)(x - mean)) * (float)var * w + b:
+             * three separate roundings.  `precise` keeps the driver from
+             * contracting the last multiply and the add into one FMA. */
+            precise float t1 = float(double(v) - mean);
+            precise float t2 = t1 * float(invd);
+            precise float t3 = t2 * nwv[c];
+            tok[dst + c] = t3 + nbv[c];
+        }
+    }
+    }
+}

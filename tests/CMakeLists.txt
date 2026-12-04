@@ -99,6 +99,15 @@ if (Vulkan_FOUND)
   target_include_directories(test_nic_fconv PRIVATE ${FFPIC_DIRS})
   target_link_libraries(test_nic_fconv ffpic m)
   add_test(NAME test_nic_fconv COMMAND test_nic_fconv)
+
+  # the Swin prep kernel is bit-exact against layer_norm()+gather; the
+  # attention kernel is not (the GPU's exp differs from glibc's by a few ulp)
+  # and is checked to a tolerance
+  set(NIC_SWIN_TEST ${CMAKE_CURRENT_SOURCE_DIR}/test_nic_swin.c)
+  add_executable(test_nic_swin ${NIC_SWIN_TEST})
+  target_include_directories(test_nic_swin PRIVATE ${FFPIC_DIRS})
+  target_link_libraries(test_nic_swin ffpic m)
+  add_test(NAME test_nic_swin COMMAND test_nic_swin)
 endif()
 
 

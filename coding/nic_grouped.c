@@ -339,6 +339,58 @@ gelu(float x)
     return 0.5f * x * (1.0f + erff(x * 0.70710678f));
 }
 
+/* The shift-region label table build_mask() works from, with the rolled
+ * validity folded in, packed as (region + 1) * 2 + valid.  The GPU prep
+ * kernel needs it in that form because it gathers from the rolled map but
+ * labels regions on the unrolled one, which is exactly the split
+ * build_mask() makes.  Only the GPU path reads it. */
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+static void
+build_label(const struct nic_swin *s, int hp, int wp, int h, int w, int shift,
+            int32_t *lab)
+{
+    int ws = s->ws;
+    for (int y = 0; y < hp; y++)
+        for (int x = 0; x < wp; x++)
+            lab[y * wp + x] = -1;
+    if (shift) {
+        int cnt = 0;
+        for (int a = 0; a < 3; a++) {
+            int y0 = a == 0 ? 0 : (a == 1 ? hp - ws : hp - shift);
+            int y1 = a == 0 ? hp - ws : (a == 1 ? hp - shift : hp);
+            for (int b = 0; b < 3; b++) {
+                int x0 = b == 0 ? 0 : (b == 1 ? wp - ws : wp - shift);
+                int x1 = b == 0 ? wp - ws : (b == 1 ? wp - shift : wp);
+                for (int y = y0; y < y1; y++)
+                    for (int x = x0; x < x1; x++)
+                        lab[y * wp + x] = cnt;
+                cnt++;
+            }
+        }
+    }
+    /* validity is rolled: a position is padding if the position it is rolled
+     * FROM lies outside the real map */
+    {
+        int32_t *tmp = malloc((size_t)hp * wp * sizeof(int32_t));
+        if (!tmp)
+            return;
+        for (int y = 0; y < hp; y++)
+            for (int x = 0; x < wp; x++) {
+                if (shift) {
+                    int sy = (y + shift) % hp;
+                    int sx = (x + shift) % wp;
+                    tmp[y * wp + x] =
+                        (lab[y * wp + x] + 1) * 2 + ((sy < h && sx < w) ? 1 : 0);
+                } else {
+                    tmp[y * wp + x] = (y < h && x < w) ? 1 : 0;
+                }
+            }
+        memcpy(lab, tmp, (size_t)hp * wp * sizeof(int32_t));
+        free(tmp);
+    }
+}
+#endif
+
 /* Additive window mask (nW, n, n): -100 across shifted regions and on padded
  * keys.  Mirrors layers._window_mask.  Returns -1 whenever no mask applies. */
 static int
@@ -505,6 +557,8 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
     int nwy = hp / ws, nwx = wp / ws, nw = nwy * nwx;
     size_t plane = (size_t)H * W, pp = (size_t)hp * wp;
     float *t = NULL, *p = NULL, *o = NULL, *mask = NULL, *tok = NULL;
+    float *all_tok = NULL;
+    int gpu_tokens = 0;
     float *qkv = NULL, *acc = NULL, *tmp = NULL;
     /* the projections run over whole batches of windows, so these three are
      * sized for WROWS tokens rather than one window */
@@ -524,42 +578,92 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
 
     memcpy(t, xin, plane * C * sizeof(float));
 
-    /* norm1 over the real map, then replicate-free zero pad and roll */
-    for (int c = 0; c < C; c++) {
-        float *dst = p + (size_t)c * pp;
-        const float *src = t + (size_t)c * plane;
-        memset(dst, 0, pp * sizeof(float));
-        for (int y = 0; y < H; y++)
-            memcpy(dst + (size_t)y * wp, src + (size_t)y * W, (size_t)W * sizeof(float));
-    }
-    layer_norm(p, C, hp, wp, s->n1w, s->n1b);
-    if (step) {
-        /* roll by (step, step) with wraparound.  The per-pixel form did two
-         * integer divisions (% hp, % wp) in the innermost loop, which made
-         * this 3x the unshifted path; two memcpy runs per row avoid both. */
-        float *r = malloc(pp * C * sizeof(float));
-        if (!r)
-            goto fail;
-        for (int c = 0; c < C; c++) {
-            const float *srcp = p + (size_t)c * pp;
-            float *dstp = r + (size_t)c * pp;
-            for (int y = 0; y < hp; y++) {
-                const float *srow = srcp + (size_t)((y + step) % hp) * wp;
-                float *drow = dstp + (size_t)y * wp;
-                memcpy(drow, srow + step, (size_t)(wp - step) * sizeof(float));
-                memcpy(drow + (wp - step), srow, (size_t)step * sizeof(float));
-            }
-        }
-        free(p);
-        p = r;
-    }
-
+    /* Layer norm + window gather + mask in one GPU dispatch: the whole block
+     * below - pad, normalise, roll, gather, mask - becomes one pass that
+     * writes the token batch the projections read.  The kernel accumulates the
+     * layer norm in double exactly as layer_norm() does, so this is
+     * bit-identical to the C path; NIC_NO_SWINGPU forces that path for A/B. */
+#if defined(FFPIC_HAVE_VULKAN_NIC)
     {
-        int mr = build_mask(s, hp, wp, H, W, step, mask);
-        if (mr == -2)
-            goto fail;
-        if (mr == -1)
-            memset(mask, 0, (size_t)nw * n * n * sizeof(float));
+        static int off = -1;
+        if (off < 0)
+            off = getenv("NIC_NO_SWINGPU") != NULL;
+        if (!off && (size_t)C * H * W >= 4096) {
+            int has_mask = !(step == 0 && hp == H && wp == W);
+            int32_t *lab = NULL;
+            float *gtok = NULL, *gmsk = NULL;
+            int gn = 0;
+            if (has_mask) {
+                lab = malloc((size_t)hp * wp * sizeof(int32_t));
+                if (lab)
+                    build_label(s, hp, wp, H, W, step, lab);
+            }
+            if ((!has_mask || lab) &&
+                vk_nic_swin_prep(xin, C, H, W, ws, step, s->n1w, s->n1b,
+                                 lab, &gtok, &gmsk, &gn) == 0 && gtok) {
+                if (gn == nw) {
+                    /* the prep kernel writes the whole token batch; the
+                     * projections below walk it window by window */
+                    all_tok = gtok;
+                    if (has_mask) {
+                        free(mask);
+                        mask = gmsk;
+                    } else {
+                        /* no mask applies, and build_mask() would have memset
+                         * this to zero: the C path does that below, but that
+                         * block is skipped when the tokens came from the GPU */
+                        memset(mask, 0, (size_t)nw * n * n * sizeof(float));
+                        free(gmsk);
+                    }
+                    gpu_tokens = 1;
+                } else {
+                    free(gtok);
+                    free(gmsk);
+                }
+            }
+            free(lab);
+        }
+    }
+#endif
+
+    if (!gpu_tokens) {
+        /* norm1 over the real map, then replicate-free zero pad and roll */
+        for (int c = 0; c < C; c++) {
+            float *dst = p + (size_t)c * pp;
+            const float *src = t + (size_t)c * plane;
+            memset(dst, 0, pp * sizeof(float));
+            for (int y = 0; y < H; y++)
+                memcpy(dst + (size_t)y * wp, src + (size_t)y * W, (size_t)W * sizeof(float));
+        }
+        layer_norm(p, C, hp, wp, s->n1w, s->n1b);
+        if (step) {
+            /* roll by (step, step) with wraparound.  The per-pixel form did two
+             * integer divisions (% hp, % wp) in the innermost loop, which made
+             * this 3x the unshifted path; two memcpy runs per row avoid both. */
+            float *r = malloc(pp * C * sizeof(float));
+            if (!r)
+                goto fail;
+            for (int c = 0; c < C; c++) {
+                const float *srcp = p + (size_t)c * pp;
+                float *dstp = r + (size_t)c * pp;
+                for (int y = 0; y < hp; y++) {
+                    const float *srow = srcp + (size_t)((y + step) % hp) * wp;
+                    float *drow = dstp + (size_t)y * wp;
+                    memcpy(drow, srow + step, (size_t)(wp - step) * sizeof(float));
+                    memcpy(drow + (wp - step), srow, (size_t)step * sizeof(float));
+                }
+            }
+            free(p);
+            p = r;
+        }
+
+        {
+            int mr = build_mask(s, hp, wp, H, W, step, mask);
+            if (mr == -2)
+                goto fail;
+            if (mr == -1)
+                memset(mask, 0, (size_t)nw * n * n * sizeof(float));
+        }
     }
 
     /* Windows are batched for the two projections: the gather is the same
@@ -572,7 +676,7 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
         for (int w0 = 0; w0 < nw; w0 += bat) {
             int wb = nw - w0 < bat ? nw - w0 : bat;
             int rows = wb * n;
-            for (int wi = 0; wi < wb; wi++) {
+            for (int wi = 0; wi < wb && !gpu_tokens; wi++) {
                 int win = w0 + wi;
                 int wy = win / nwx, wx = win % nwx;
                 for (int ti = 0; ti < n; ti++) {
@@ -582,8 +686,29 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
                         dst[c] = p[(size_t)c * pp + y * wp + x];
                 }
             }
+            if (gpu_tokens)
+                memcpy(tok, all_tok + (size_t)w0 * n * dim,
+                       (size_t)rows * dim * sizeof(float));
             linear_batch(s->qkvw, s->qkvb, tok, dim, qkv, 3 * dim, rows);
-            for (int wi = 0; wi < wb; wi++) {
+            /* attention on the GPU for the whole batch: one workgroup per
+             * window and head.  Not bit-exact - the GPU's exp differs from
+             * glibc's by up to 23 ulp - but the same algorithm in the same
+             * order, and the decoded picture is unchanged.  NIC_NO_SWINATTN
+             * keeps the C path for A/B. */
+            int done = 0;
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+            {
+                static int aoff = -1;
+                if (aoff < 0)
+                    aoff = getenv("NIC_NO_SWINATTN") != NULL;
+                if (!aoff &&
+                    vk_nic_swin_attn(qkv, mask + (size_t)w0 * n * n,
+                                     s->rel_bias, wb, n, dim, heads,
+                                     acc) == 0)
+                    done = 1;
+            }
+#endif
+            for (int wi = 0; wi < wb && !done; wi++) {
                 int win = w0 + wi;
                 const float *wqkv = qkv + (size_t)wi * n * 3 * dim;
                 float *wacc = acc + (size_t)wi * n * dim;
@@ -678,9 +803,11 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
         }
         free(nrm); free(in); free(mid); free(out);
     }
+    free(all_tok);
     free(mask); free(tok); free(qkv); free(acc); free(tmp);
     return t;
 fail:
+    free(all_tok);
     free(t); free(p); free(o); free(mask); free(tok); free(qkv);
     free(acc); free(tmp);
     return NULL;

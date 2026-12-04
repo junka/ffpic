@@ -34,6 +34,8 @@
 #include "nic_chainr.h"    /* chain tail: dequantise (+residual) -> f32 / int8 */
 #include "nic_chainr2.h"   /* the same for sub-pixel chains */
 #include "nic_quant.h"     /* float activation -> padded unsigned NHWC int8 */
+#include "nic_swin_prep.h" /* layer norm + window gather for the Swin blocks */
+#include "nic_swin_attn.h" /* one window's multi-head attention */
 #include "nic_int.h"       /* struct nic_int_layer / nic_int_chain */
 
 /* Vulkan is loaded at run time, like vk_idct.c does: the library must not
@@ -230,6 +232,10 @@ struct vknic {
     VkPipeline r2pipe;
     VkShaderModule qmodule;
     VkPipeline qpipe;
+    VkShaderModule spmodule;
+    VkPipeline sppipe;
+    VkShaderModule samodule;
+    VkPipeline sapipe;
     VkPhysicalDeviceMemoryProperties memprops;
     /* Buffers kept between layers: allocating four of them per layer cost
      * more than the convolution itself (77 layers x 4 allocations, each a
@@ -330,6 +336,10 @@ static void teardown(void)
     if (g.r2module != VK_NULL_HANDLE) vkDestroyShaderModule(g.device, g.r2module, NULL);
     if (g.qpipe != VK_NULL_HANDLE) vkDestroyPipeline(g.device, g.qpipe, NULL);
     if (g.qmodule != VK_NULL_HANDLE) vkDestroyShaderModule(g.device, g.qmodule, NULL);
+    if (g.sppipe != VK_NULL_HANDLE) vkDestroyPipeline(g.device, g.sppipe, NULL);
+    if (g.spmodule != VK_NULL_HANDLE) vkDestroyShaderModule(g.device, g.spmodule, NULL);
+    if (g.sapipe != VK_NULL_HANDLE) vkDestroyPipeline(g.device, g.sapipe, NULL);
+    if (g.samodule != VK_NULL_HANDLE) vkDestroyShaderModule(g.device, g.samodule, NULL);
     if (g.pl != VK_NULL_HANDLE) vkDestroyPipelineLayout(g.device, g.pl, NULL);
     if (g.dsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(g.device, g.dsl, NULL);
     if (g.module != VK_NULL_HANDLE) vkDestroyShaderModule(g.device, g.module, NULL);
@@ -591,6 +601,8 @@ static int init_once(void)
     MKPIPE(rpipe,  rmodule,  nic_chainr_spv_len,  nic_chainr_spv);
     MKPIPE(r2pipe, r2module, nic_chainr2_spv_len, nic_chainr2_spv);
     MKPIPE(qpipe,  qmodule,  nic_quant_spv_len,  nic_quant_spv);
+    MKPIPE(sppipe, spmodule, nic_swin_prep_spv_len, nic_swin_prep_spv);
+    MKPIPE(sapipe, samodule, nic_swin_attn_spv_len, nic_swin_attn_spv);
 
     goto pipe_done;
 pipe_fail:
@@ -2170,4 +2182,234 @@ vk_nic_run_gs(const struct nic_int_net *net, const float *in, int H, int W,
 out:
     gp_pipe_free(&pp);
     return ret;
+}
+
+/* ------------------------------------------------------- swin primitives */
+
+/* A small pool for the Swin operators: one set per call is enough because each
+ * of them submits before returning. */
+static VkDescriptorPool g_swpool;
+static VkDescriptorSet g_swset[1];
+
+static int
+gp_set_alloc_sw(int n)
+{
+    if (g_swpool != VK_NULL_HANDLE)
+        return 0;
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                (uint32_t)(n * VK_MAX_BUF) };
+    VkDescriptorPoolCreateInfo dpci = {0};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = (uint32_t)n;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(g.device, &dpci, NULL, &g_swpool) != VK_SUCCESS) {
+        g_swpool = VK_NULL_HANDLE;
+        return -ENOMEM;
+    }
+    VkDescriptorSetLayout *dsls = calloc((size_t)n, sizeof(*dsls));
+    if (!dsls)
+        return -ENOMEM;
+    for (int i = 0; i < n; i++)
+        dsls[i] = g.dsl;
+    VkDescriptorSetAllocateInfo dsai = {0};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = g_swpool;
+    dsai.descriptorSetCount = (uint32_t)n;
+    dsai.pSetLayouts = dsls;
+    VkResult r = vkAllocateDescriptorSets(g.device, &dsai, g_swset);
+    free(dsls);
+    return r == VK_SUCCESS ? 0 : -ENOMEM;
+}
+
+/* Buffers for the Swin operators.  Unlike the int8 chains these are float and
+ * come in pairs (in/out), so they get their own small pool rather than
+ * sharing g.bufs with the conv kernels. */
+static struct vkbuf g_sw[8];
+static int g_sw_init;
+
+static int
+sw_bufs(void)
+{
+    if (g_sw_init)
+        return 0;
+    /* zeroed, so the first buf_ensure creates them */
+    g_sw_init = 1;
+    return 0;
+}
+
+int
+vk_nic_swin_prep(const float *xin, int C, int H, int W, int ws, int step,
+                 const float *nw, const float *nb, const int32_t *label,
+                 float **tok, float **mask, int *nwin)
+{
+    /* the padded map, the window grid */
+    int hp = (H + ws - 1) / ws * ws, wp = (W + ws - 1) / ws * ws;
+    int nwy = hp / ws, nwx = wp / ws, nw_ = nwy * nwx;
+    int n = ws * ws;
+
+    if (vk_nic_available() != 1)
+        return -ENODEV;
+    if (sw_bufs() != 0)
+        return -ENOMEM;
+
+    size_t srcbytes = (size_t)C * (size_t)H * W * sizeof(float);
+    size_t wbytes = (size_t)C * sizeof(float);
+    size_t tokbytes = (size_t)nw_ * (size_t)n * (size_t)C * sizeof(float);
+    size_t mbytes = (size_t)nw_ * (size_t)n * (size_t)n * sizeof(float);
+    size_t lbytes = (size_t)hp * (size_t)wp * sizeof(int32_t);
+
+    if (buf_ensure(&g_sw[0], srcbytes, 0) != 0 ||
+        buf_ensure(&g_sw[1], wbytes, 0) != 0 ||
+        buf_ensure(&g_sw[2], wbytes, 0) != 0 ||
+        buf_ensure(&g_sw[3], tokbytes, 1) != 0 ||
+        buf_ensure(&g_sw[4], mbytes, 1) != 0 ||
+        buf_ensure(&g_sw[5], lbytes, 0) != 0)
+        return -ENOMEM;
+
+    memcpy(g_sw[0].map, xin, srcbytes);
+    memcpy(g_sw[1].map, nw, wbytes);
+    memcpy(g_sw[2].map, nb, wbytes);
+    if (label)
+        memcpy(g_sw[5].map, label, lbytes);
+
+    if (gp_set_alloc_sw(1) != 0)
+        return -ENOMEM;
+    VkDescriptorSet set = g_swset[0];
+    struct vkbuf *vb[VK_MAX_BUF] = { &g_sw[0], &g_sw[1], &g_sw[2], &g_sw[3],
+                                     &g_sw[4], &g_sw[5], &g_sw[5] };
+    gp_bind(set, vb, VK_MAX_BUF);
+
+    struct { int32_t C, H, W, hp, wp, ws, nwy, nwx, step, has_mask; } pc = {
+        C, H, W, hp, wp, ws, nwy, nwx, step, label != NULL
+    };
+
+    VkCommandBufferBeginInfo cbi = {0};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(g.cb, &cbi);
+    vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.sppipe);
+    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.pl, 0, 1,
+                            &set, 0, NULL);
+    vkCmdPushConstants(g.cb, g.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    size_t total = (size_t)nw_ * (size_t)n * (label ? 2 : 1);
+    vkCmdDispatch(g.cb, (uint32_t)((total + 127) / 128), 1, 1);
+    buf_end_barrier();
+    vkEndCommandBuffer(g.cb);
+
+    buf_flush(&g_sw[0]);
+    buf_flush(&g_sw[1]);
+    buf_flush(&g_sw[2]);
+    buf_flush(&g_sw[5]);
+
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g.cb;
+    if (vkQueueSubmit(g.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS ||
+        vkQueueWaitIdle(g.queue) != VK_SUCCESS)
+        return -EIO;
+
+    float *out = malloc(tokbytes);
+    float *msk = label ? malloc(mbytes) : NULL;
+    if (!out || (label && !msk)) {
+        free(out); free(msk);
+        return -ENOMEM;
+    }
+    if (g_sw[3].cached) {
+        VkMappedMemoryRange rng = {0};
+        rng.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        rng.memory = g_sw[3].mem;
+        rng.offset = 0;
+        rng.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(g.device, 1, &rng);
+    }
+    memcpy(out, g_sw[3].map, tokbytes);
+    if (msk) {
+        if (g_sw[4].cached) {
+            VkMappedMemoryRange rng = {0};
+            rng.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            rng.memory = g_sw[4].mem;
+            rng.offset = 0;
+            rng.size = VK_WHOLE_SIZE;
+            vkInvalidateMappedMemoryRanges(g.device, 1, &rng);
+        }
+        memcpy(msk, g_sw[4].map, mbytes);
+    }
+    *tok = out;
+    *mask = msk;
+    *nwin = nw_;
+    return 0;
+}
+
+int
+vk_nic_swin_attn(const float *qkv, const float *mask, const float *rel_bias,
+                 int nb, int n, int dim, int heads, float *out)
+{
+    if (vk_nic_available() != 1)
+        return -ENODEV;
+    if (n > 64 || n < 0 || dim <= 0 || heads <= 0 || dim % heads)
+        return -EINVAL;
+    if (sw_bufs() != 0)
+        return -ENOMEM;
+
+    size_t qbytes = (size_t)nb * (size_t)n * 3 * (size_t)dim * sizeof(float);
+    size_t mbytes = (size_t)nb * (size_t)n * (size_t)n * sizeof(float);
+    size_t rbytes = (size_t)heads * (size_t)n * (size_t)n * sizeof(float);
+    size_t obytes = (size_t)nb * (size_t)n * (size_t)dim * sizeof(float);
+
+    if (buf_ensure(&g_sw[0], qbytes, 0) != 0 ||
+        buf_ensure(&g_sw[1], mbytes, 0) != 0 ||
+        buf_ensure(&g_sw[2], rbytes, 0) != 0 ||
+        buf_ensure(&g_sw[3], obytes, 1) != 0)
+        return -ENOMEM;
+
+    memcpy(g_sw[0].map, qkv, qbytes);
+    memcpy(g_sw[1].map, mask, mbytes);
+    memcpy(g_sw[2].map, rel_bias, rbytes);
+
+    if (gp_set_alloc_sw(1) != 0)
+        return -ENOMEM;
+    VkDescriptorSet set = g_swset[0];
+    struct vkbuf *vb[4] = { &g_sw[0], &g_sw[1], &g_sw[2], &g_sw[3] };
+    gp_bind(set, vb, 4);
+
+    struct { int32_t n, dim, heads, dh, nb; } pc = {
+        n, dim, heads, dim / heads, nb
+    };
+
+    VkCommandBufferBeginInfo cbi = {0};
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(g.cb, &cbi);
+    vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.sapipe);
+    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.pl, 0, 1,
+                            &set, 0, NULL);
+    vkCmdPushConstants(g.cb, g.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(g.cb, (uint32_t)nb, (uint32_t)heads, 1);
+    buf_end_barrier();
+    vkEndCommandBuffer(g.cb);
+
+    buf_flush(&g_sw[0]);
+    buf_flush(&g_sw[1]);
+    buf_flush(&g_sw[2]);
+
+    VkSubmitInfo si = {0};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g.cb;
+    if (vkQueueSubmit(g.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS ||
+        vkQueueWaitIdle(g.queue) != VK_SUCCESS)
+        return -EIO;
+
+    if (g_sw[3].cached) {
+        VkMappedMemoryRange rng = {0};
+        rng.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        rng.memory = g_sw[3].mem;
+        rng.offset = 0;
+        rng.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(g.device, 1, &rng);
+    }
+    memcpy(out, g_sw[3].map, obytes);
+    return 0;
 }

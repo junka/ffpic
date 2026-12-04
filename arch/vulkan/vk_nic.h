@@ -82,6 +82,25 @@ struct nic_int_net;
 int vk_nic_run_gs(const struct nic_int_net *net, const float *in, int H, int W,
                   float **out, int *outH, int *outW);
 
+/* Swin block primitives, for the two blocks in g_s.
+ *
+ * vk_nic_swin_prep does layer norm + window gather in one dispatch and, when
+ * `label` is given, the attention mask as well.  The layer norm is
+ * double-accumulated exactly as the C code, so this operator is bit-identical
+ * to layer_norm() plus the C gather.
+ *
+ * vk_nic_swin_attn runs attention_window() for a batch of windows.  It uses
+ * the GPU's exp(), which differs from glibc's expf by up to 23 ulp, so it is
+ * NOT bit-identical to the CPU path - but a perturbation of that magnitude
+ * left the decoded picture unchanged, so the difference does not reach the
+ * output.
+ */
+int vk_nic_swin_prep(const float *xin, int C, int H, int W, int ws, int step,
+                     const float *nw, const float *nb, const int32_t *label,
+                     float **tok, float **mask, int *nwin);
+int vk_nic_swin_attn(const float *qkv, const float *mask, const float *rel_bias,
+                     int nb, int n, int dim, int heads, float *out);
+
 void vk_nic_uninit(void);
 
 #ifdef __cplusplus

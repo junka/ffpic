@@ -199,15 +199,35 @@ endif()
 
 if (Vulkan_FOUND)
   set(SPIRV_DIR ${CMAKE_CURRENT_BINARY_DIR})
+
+  # The glslc to use.  A Vulkan SDK's own glslc is preferred because the
+  # distro shaderc is often too old for the newer extensions (the int8 dot
+  # product needs GL_EXT_integer_dot_product, which shaderc 2023.8 lacks);
+  # GLSLC_EXECUTABLE, then $VULKAN_SDK, then PATH.
+  if (DEFINED GLSLC_EXECUTABLE AND EXISTS "${GLSLC_EXECUTABLE}")
+    set(FFPIC_GLSLC "${GLSLC_EXECUTABLE}")
+  elseif (DEFINED ENV{VULKAN_SDK} AND EXISTS "$ENV{VULKAN_SDK}/bin/glslc")
+    set(FFPIC_GLSLC "$ENV{VULKAN_SDK}/bin/glslc")
+  else()
+    find_program(FFPIC_GLSLC NAMES glslc)
+  endif()
+  if (NOT FFPIC_GLSLC)
+    message(FATAL_ERROR "glslc not found; set GLSLC_EXECUTABLE or VULKAN_SDK")
+  endif()
+  message(STATUS "NIC shaders compiled with ${FFPIC_GLSLC}")
+
   FILE(GLOB_RECURSE SHADER_FILES "${FFPIC_ROOT}/arch/vulkan/*.comp")
   FOREACH(SHADER ${SHADER_FILES})
     get_filename_component(SHADER_NAME ${SHADER} NAME_WE)
+    if (SHADER_NAME MATCHES "_dp4a$" AND NOT FFPIC_GLSLC_HAS_DOT)
+      continue()   # this glslc cannot compile it; vk_nic.c sees no header
+    endif()
     set(SPIRV_FILE ${SPIRV_DIR}/${SHADER_NAME}.spv)
     set(HEADER_FILE ${SPIRV_DIR}/${SHADER_NAME}.h)
 
     add_custom_command(
         OUTPUT ${SPIRV_FILE}
-        COMMAND glslc -c ${SHADER} -fshader-stage=compute -o ${SPIRV_FILE}
+        COMMAND ${FFPIC_GLSLC} -c ${SHADER} -fshader-stage=compute -o ${SPIRV_FILE}
         DEPENDS ${SHADER}
         COMMENT "Compiling ${SHADER_NAME} to SPIR-V"
     )

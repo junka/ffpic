@@ -1,30 +1,42 @@
 #version 450
 
-/* Batched float GEMM for the Swin blocks: y[b][o] = bias[o] + sum_i W[o][i] * x[b][i].
+/* Batched float GEMM for the Swin blocks: y[b][o] = bias[o] + sum_i W[o][i] * x[b][i],
+ * tiled through shared memory.
  *
  * Every choice here exists to keep the result bit-identical to the C linear()
  * in coding/nic_grouped.c, because the decoder's output is compared against a
  * reference bitstream:
  *
- *  - one output element per invocation, one scalar accumulator
- *  - the reduction runs i = 0 .. cin-1 in increasing order
- *  - the accumulation is a plain multiply then add.  gcc does not contract
- *    `acc += w * x` under this build's flags - objdump shows vmulss followed by
- *    vaddss - so the CPU rounds twice, and the shader has to round twice as
- *    well.  Writing fma() here instead produces results that differ by an ulp,
- *    which the test in tests/test_nic_gemm.c catches.
+ *  - one output element per accumulator, reduced i = 0 .. cin-1 in increasing
+ *    order, with a plain multiply then add.  gcc does not contract `acc += w*x`
+ *    under this build's flags - objdump shows vmulss followed by vaddss - so
+ *    the CPU rounds twice and the shader has to round twice as well.  `precise`
+ *    stops the driver from fusing them; without it results differ by an ulp,
+ *    which tests/test_nic_gemm.c catches.
  *
- * The batch dimension removes the per-dispatch overhead: one window is 64
- * tokens and the decoder runs up to 6 windows per block, so the host gathers
- * every window of a block into one call.
+ *  - tiling changes only where the operands are read from, not the order they
+ *    are added in: the k loop still walks the whole reduction from 0 upward,
+ *    one k-tile after the next.
+ *
+ * Why tiling: the first version gave each output element an invocation that
+ * read both full rows from global memory - cin floats of W and cin of x.  At
+ * 1536 x 576 x 192 for the qkv projection that is ~900 MB of traffic for
+ * 340 MFLOP, so the kernel ran at ~20 GFLOP/s and memory bound.  Staging a
+ * 64x16 tile of each operand in shared memory cuts the traffic by 8x and the
+ * arithmetic stays the same.
  *
  * Activations are NHWC float: nb x cin floats, one row per batch element.
  */
 
-#define GX 8
-#define GY 8
+#define BM 64          /* batch rows per workgroup */
+#define BN 64          /* output channels per workgroup */
+#define BK 16          /* reduction depth staged per step */
+#define TM 4           /* rows per thread */
+#define TN 4           /* columns per thread */
+#define TX 16          /* threads across: BN / TN */
+#define TY 16          /* threads down:  BM / TM */
 
-layout(local_size_x = GX, local_size_y = GY, local_size_z = 1) in;
+layout(local_size_x = TX, local_size_y = TY, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer X  { float xs[];    };  /* NB x cin  */
 layout(std430, binding = 1) readonly buffer Wt { float ws[];    };  /* cout x cin */
@@ -35,19 +47,64 @@ layout(push_constant) uniform P {
     int cin, cout, nb;
 } pc;
 
+shared float xs_[BM][BK];
+shared float ws_[BN][BK];
+
 void main()
 {
-    int o = int(gl_GlobalInvocationID.x);
-    int b = int(gl_GlobalInvocationID.y);
-    if (o >= pc.cout || b >= pc.nb)
-        return;
+    int tid = int(gl_LocalInvocationID.y) * TX + int(gl_LocalInvocationID.x);
+    int b0 = int(gl_WorkGroupID.y) * BM;
+    int o0 = int(gl_WorkGroupID.x) * BN;
 
-    int wb = o * pc.cin, xb = b * pc.cin;
-    /* `precise` stops the driver from contracting the multiply and add into
-     * one FMA: the CPU rounds twice, so the GPU has to as well.  Without it
-     * the Intel compiler fuses them and results differ in the last bit. */
-    precise float acc = bs[o];
-    for (int i = 0; i < pc.cin; i++)
-        acc += ws[wb + i] * xs[xb + i];
-    ys[b * pc.cout + o] = acc;
+    /* The C accumulator starts at bias[o] and adds the products onto it;
+     * starting at zero and adding the bias at the end rounds differently. */
+    int ty0 = int(gl_LocalInvocationID.y) * TM;
+    int tx0 = int(gl_LocalInvocationID.x) * TN;
+    precise float acc[TM][TN];
+    for (int r = 0; r < TM; r++)
+        for (int c = 0; c < TN; c++) {
+            int o = o0 + tx0 + c;
+            acc[r][c] = o < pc.cout ? bs[o] : 0.0;
+        }
+
+    for (int k0 = 0; k0 < pc.cin; k0 += BK) {
+        /* stage the tiles; out-of-range rows and columns contribute 0, which
+         * does not change a sum */
+        for (int i = tid; i < BM * BK; i += TX * TY) {
+            int r = i / BK, k = i - r * BK;
+            int b = b0 + r, kk = k0 + k;
+            xs_[r][k] = (b < pc.nb && kk < pc.cin)
+                            ? xs[b * pc.cin + kk] : 0.0;
+        }
+        for (int i = tid; i < BN * BK; i += TX * TY) {
+            int r = i / BK, k = i - r * BK;
+            int o = o0 + r, kk = k0 + k;
+            ws_[r][k] = (o < pc.cout && kk < pc.cin)
+                            ? ws[o * pc.cin + kk] : 0.0;
+        }
+        barrier();
+
+        for (int k = 0; k < BK; k++) {
+            precise float xv[TM];
+            for (int r = 0; r < TM; r++)
+                xv[r] = xs_[ty0 + r][k];
+            for (int c = 0; c < TN; c++) {
+                precise float wv = ws_[tx0 + c][k];
+                for (int r = 0; r < TM; r++)
+                    acc[r][c] += wv * xv[r];
+            }
+        }
+        barrier();
+    }
+
+    for (int r = 0; r < TM; r++) {
+        int b = b0 + ty0 + r;
+        if (b >= pc.nb)
+            continue;
+        for (int c = 0; c < TN; c++) {
+            int o = o0 + tx0 + c;
+            if (o < pc.cout)
+                ys[b * pc.cout + o] = acc[r][c];
+        }
+    }
 }

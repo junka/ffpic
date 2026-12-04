@@ -406,8 +406,15 @@ static int init_once(void)
         teardown();
         return -ENODEV;
     }
+    if (!avail.shaderFloat64) {
+        teardown();
+        return -ENODEV;
+    }
     VkPhysicalDeviceFeatures want = {0};
     want.shaderInt64 = VK_TRUE;
+    /* layer_norm accumulates its mean and variance in double on the CPU and
+     * the output is compared bit for bit, so the GPU kernel has to match it */
+    want.shaderFloat64 = VK_TRUE;
     dci.pEnabledFeatures = &want;
     if (vkCreateDevice(g.phys, &dci, NULL, &g.device) != VK_SUCCESS) {
         teardown();
@@ -949,7 +956,8 @@ vk_nic_gemm(const float *x, int cin, const float *w, const float *bias,
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.pl, 0, 1,
                             &g.dset, 0, NULL);
     vkCmdPushConstants(g.cb, g.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    vkCmdDispatch(g.cb, (uint32_t)((cout + 7) / 8), (uint32_t)nb, 1);
+    /* one workgroup per 64x64 output tile */
+    vkCmdDispatch(g.cb, (uint32_t)((cout + 63) / 64), (uint32_t)((nb + 63) / 64), 1);
     buf_end_barrier();
     vkEndCommandBuffer(g.cb);
 

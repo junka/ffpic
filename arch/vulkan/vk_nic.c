@@ -1244,10 +1244,27 @@ vk_nic_chain(const struct nic_int_chain *ch, const float *in, int H, int W,
     if (ch->nlayers <= 0)
         return -EINVAL;
 
-    /* both ends must be packable and the interior must not change shape */
+    /* both ends must be packable.  The size test is on the work the chain
+     * does, not on its input: h_s starts at the 12x8 z plane and upsamples
+     * twice, so its arithmetic is all in 48x32 x 768 while the input is 96
+     * pixels.  Gating on the input sent that whole chain to the CPU. */
     int c0 = ch->layer[0].cin;
-    if (c0 % 4 || (size_t)H * W < 1024)
+    if (c0 % 4)
         return -EINVAL;
+    {
+        size_t best = (size_t)H * W * (size_t)c0;
+        int h = H, w = W;
+        for (int i = 0; i < ch->nlayers; i++) {
+            const struct nic_int_layer *L = &ch->layer[i];
+            int och = L->subpel ? L->cout / 4 : L->cout;
+            h = L->subpel ? 2 * h : h;
+            w = L->subpel ? 2 * w : w;
+            if ((size_t)h * (size_t)w * (size_t)och > best)
+                best = (size_t)h * (size_t)w * (size_t)och;
+        }
+        if (best < 1024)
+            return -EINVAL;
+    }
     /* every conv reads whole 4-byte words, and an interior output feeds the
      * next conv, so only the last layer may end on a partial word */
     for (int i = 0; i < ch->nlayers; i++) {
@@ -1331,7 +1348,12 @@ vk_nic_chain(const struct nic_int_chain *ch, const float *in, int H, int W,
             ph = nh;
             pw = nw;
         }
-        if (buf_ensure(a0, ain, 1) != 0 || buf_ensure(a1, amax, 1) != 0) {
+        /* Both buffers are written: the layers alternate between them, so a
+         * buffer is a destination on every other layer.  Sizing a0 to the
+         * *input* only is enough for chains whose output is no larger than
+         * their input, and was wrong for h_s - 12x8x128 in, 48x32x768 out -
+         * where the second layer wrote past the end of the input buffer. */
+        if (buf_ensure(a0, amax, 1) != 0 || buf_ensure(a1, amax, 1) != 0) {
             return -ENOMEM;
         }
     }

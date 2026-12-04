@@ -945,7 +945,29 @@ nic_int_run(const struct nic_int_chain *ch, const float *in, int H, int W,
     static int no_chain = -1;
     if (no_chain < 0)
         no_chain = getenv("NIC_NO_CHAIN") != NULL;
-    if (!no_chain && (size_t)H * W >= 4096 && vk_nic_available() == 1) {
+    /* The threshold is on the chain's work, not its input: h_s starts at the
+     * 12x8 z plane and upsamples twice, so its input is 96 pixels while every
+     * convolution in it runs at 48x32 x 768.  Being an upsampling chain is
+     * what earns it the GPU despite the small input - a chain that merely
+     * keeps its (small) shape, like the group heads at 32x48, stays on the
+     * CPU, where the dispatch is not amortised by the layer count. */
+    size_t work = (size_t)H * W * (size_t)ch->layer[0].cin;
+    int upsamples = 0;
+    {
+        int hh = H, ww = W;
+        for (int i = 0; i < ch->nlayers; i++) {
+            const struct nic_int_layer *L = &ch->layer[i];
+            int och = L->subpel ? L->cout / 4 : L->cout;
+            if (L->subpel)
+                upsamples = 1;
+            hh = L->subpel ? 2 * hh : hh;
+            ww = L->subpel ? 2 * ww : ww;
+            if ((size_t)hh * ww * (size_t)och > work)
+                work = (size_t)hh * ww * (size_t)och;
+        }
+    }
+    if (!no_chain && (H * W >= 4096 || upsamples) && work >= 4096 &&
+        vk_nic_available() == 1) {
         float *o = NULL;
         int oh, ow;
         if (vk_nic_chain(ch, in, H, W, &o, &oh, &ow) == 0) {

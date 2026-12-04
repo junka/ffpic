@@ -1,0 +1,146 @@
+#version 450
+
+/* int8 NHWC convolution with the layer boundary fused in: the LAST layer of a
+ * chain, emitting the dequantised float.
+ *
+ * nic_chain.comp keeps a chain's activation in int8 because its consumer is
+ * another conv in the same chain.  This kernel is for the last layer, whose
+ * consumer is the next chain - either as its input (which nic_quant.comp
+ * quantises) or as the residual a residual body adds back.  Emitting the float
+ * here is what lets the g_s sequence stay on the GPU: previously every chain
+ * read its float output back to the host, added the residual there, and
+ * uploaded the quantised copy again, four times at 384x256x128.
+ *
+ * The epilogue is exactly coding/nic_int.c nic_int_run's:
+ *
+ *   q = requant(acc + bq)                32-bit halves via umulExtended
+ *   v = (float)q * out_scale             one correctly-rounded multiply
+ *   ReLU when the layer asks for it
+ *   v += residual                        residual chains only
+ *
+ * The output is planar float (cout x H x W).  There is no halo: padding exists
+ * only for the int8 form, and nic_quant.comp writes the halo it needs.
+ */
+
+#define NOC 16
+#define LWS 256
+#define CH  32
+#define NTAP_MAX 25
+
+layout(local_size_x = LWS, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer Act  { uint act[];  };  /* padded unsigned NHWC */
+layout(std430, binding = 1) readonly buffer Wt   { int wT[];    };
+layout(std430, binding = 2) readonly buffer Bq   { int bq[];    };
+layout(std430, binding = 3) readonly buffer Ml   { uint mult[]; };
+layout(std430, binding = 4) readonly buffer Rs   { float resid[]; };
+layout(std430, binding = 5) writeonly buffer Out { float dst[]; };  /* planar cout x H x W */
+
+layout(push_constant) uniform P {
+    int cin, cout, H, W, k, wp;
+    int relu;
+    int has_resid;
+    float out_scale;
+} pc;
+
+shared int wsh[NTAP_MAX * CH * NOC];
+
+/* int32 accumulator * int64 multiplier, as 32-bit pieces; mirrors requant()
+ * in coding/nic_int.c. */
+int requant(int a, int o)
+{
+    uint ml = mult[2 * o], mh = mult[2 * o + 1];
+    bool neg = a < 0;
+    uint mag = uint(neg ? -a : a);
+    uint hi, lo;
+    umulExtended(mag, ml, hi, lo);
+    hi += mag * mh;
+
+    if (neg) {
+        lo = ~lo + 1u;
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+    }
+    uint add = 0x40000000u - (lo >> 31);
+    uint sum = lo + add;
+    lo = sum;
+    hi += (sum < add) ? 1u : 0u;
+
+    int r = int((hi << 1) | (lo >> 31));
+    return min(max(r, -127), 127);
+}
+
+float dequant(int acc, int o, int idx)
+{
+    float v = float(requant(acc, o)) * pc.out_scale;
+    if (pc.relu != 0 && v < 0.0f)
+        v = 0.0f;
+    if (pc.has_resid != 0)
+        v += resid[o * (pc.H * pc.W) + idx];
+    return v;
+}
+
+void main()
+{
+    int lid = int(gl_LocalInvocationID.x);
+    int idx = int(gl_WorkGroupID.x) * LWS + lid;
+    int grp = int(gl_WorkGroupID.y);
+    int o0 = grp * NOC;
+
+    int nob = min(NOC, pc.cout - o0);
+    int k = pc.k;
+    int ntap = k * k;
+    int nw = pc.cin >> 2;
+
+    bool live = idx < pc.H * pc.W;
+    int y = live ? idx / pc.W : 0;
+    int x = live ? idx - y * pc.W : 0;
+
+    int acc[NOC];
+    for (int j = 0; j < NOC; j++)
+        acc[j] = 0;
+
+    for (int cb = 0; cb < pc.cin; cb += CH) {
+        int chn = min(CH, pc.cin - cb);
+        for (int i = lid; i < ntap * CH * NOC; i += LWS) {
+            int j = i % NOC;
+            int t = (i / NOC) % CH;
+            int tap = i / (NOC * CH);
+            bool ok = j < nob && t < chn && tap < ntap;
+            wsh[i] = ok ? wT[(tap * pc.cout + o0 + j) * pc.cin + cb + t] : 0;
+        }
+        barrier();
+        if (live) {
+            int nwc = chn >> 2;
+            for (int ky = 0; ky < k; ky++) {
+                int row = (y + ky) * pc.wp + x;
+                for (int kx = 0; kx < k; kx++) {
+                    int pbase = (row + kx) * nw + (cb >> 2);
+                    int tap = ky * k + kx;
+                    for (int w = 0; w < nwc; w++) {
+                        uint word = act[pbase + w];
+                        int c0 = w * 4;
+                        int a0 = int(word & 0xFFu);
+                        int a1 = int((word >> 8) & 0xFFu);
+                        int a2 = int((word >> 16) & 0xFFu);
+                        int a3 = int((word >> 24) & 0xFFu);
+                        int b = (tap * CH + c0) * NOC;
+                        for (int j = 0; j < NOC; j++)
+                            acc[j] += a0 * wsh[b + j]
+                                    + a1 * wsh[b + NOC + j]
+                                    + a2 * wsh[b + 2 * NOC + j]
+                                    + a3 * wsh[b + 3 * NOC + j];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (!live)
+        return;
+    for (int j = 0; j < NOC; j++) {
+        int o = o0 + j;
+        if (o < pc.cout)
+            dst[o * (pc.H * pc.W) + idx] = dequant(acc[j] + bq[o], o, idx);
+    }
+}

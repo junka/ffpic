@@ -1,0 +1,80 @@
+#version 450
+
+/* Quantise a planar float activation into the padded unsigned NHWC int8 the
+ * fused convolution kernels read.  This is the boundary nic_int_run does in C:
+ *
+ *   v = rintf(x / in_scale), clamped to +-127, stored as v + 128
+ *
+ * plus the halo the next conv needs (128, i.e. quantised zero).  Doing it on
+ * the GPU is what keeps a multi-stage g_s pipeline resident: the alternative
+ * is a 50 MB readback, a host transpose and a 50 MB upload at every stage
+ * boundary of the deepest residual blocks.
+ *
+ * The division is corrected with one fma (see nic_chainr.comp) so a quotient
+ * that lands within an ulp of k+0.5 rounds the same way the CPU's rintf does.
+ *
+ * in:   planar float, cin x H x W
+ * out:  padded NHWC uint32 words, (H+2p) x (W+2p) x cin/4 words
+ */
+
+#define LWS 256
+#define NOC 16
+
+layout(local_size_x = LWS, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer In  { float src[]; };
+layout(std430, binding = 1) writeonly buffer Out { uint dst[]; };
+
+layout(push_constant) uniform P {
+    int cin, H, W;   /* cin a multiple of 4 */
+    int pad;
+    int wp;          /* padded destination width */
+    float in_scale;
+} pc;
+
+int quantise_exact(float v, float s)
+{
+    precise float q = v / s;
+    precise float y = 1.0 / s;
+    precise float r = fma(-s, q, v);
+    precise float q2 = fma(r, y, q);
+    float k = roundEven(q2);
+    if (k > 127.0)
+        k = 127.0;
+    if (k < -127.0)
+        k = -127.0;
+    return int(k);
+}
+
+void main()
+{
+    int idx = int(gl_WorkGroupID.x) * LWS + int(gl_LocalInvocationID.x);
+    int nw = pc.cin >> 2;
+    int pw = pc.wp;
+    int ph = pc.H + 2 * pc.pad;
+
+    if (idx >= ph * pw)
+        return;
+
+    int py = idx / pw, px = idx - py * pw;
+    int y = py - pc.pad, x = px - pc.pad;
+    int base = idx * nw;
+
+    if (y < 0 || y >= pc.H || x < 0 || x >= pc.W) {
+        for (int w = 0; w < nw; w++)
+            dst[base + w] = 0x80808080u;      /* 128 = quantised zero */
+        return;
+    }
+
+    int o = y * pc.W + x;
+    int plane = pc.H * pc.W;
+    for (int w = 0; w < nw; w++) {
+        uint word = 0u;
+        for (int j = 0; j < 4; j++) {
+            int c = 4 * w + j;
+            word |= uint(quantise_exact(src[c * plane + o], pc.in_scale) + 128)
+                    << (8 * j);
+        }
+        dst[base + w] = word;
+    }
+}

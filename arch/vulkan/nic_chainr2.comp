@@ -1,0 +1,154 @@
+#version 450
+
+/* int8 NHWC convolution with the layer boundary fused in: the LAST layer of a
+ * SUB-PIXEL chain, emitting the dequantised float.
+ *
+ * The sub-pixel twin of nic_chainr.comp.  nic_chain2.comp keeps the chain in
+ * int8 because the next conv is in the same chain; here the chain ends, so the
+ * PixelShuffle(2) result is dequantised, ReLU'd and combined with a residual
+ * exactly as nic_int_run does.
+ *
+ * PixelShuffle(2) maps conv channel 4c+s at source pixel (y,x) to channel c at
+ * output pixel (2y+i, 2x+j), s = 2i+j.  Dispatching per source pixel keeps the
+ * 3x3 window loaded once and one weight tile serving all four shuffles, which
+ * is why this is a separate shader rather than a flag on nic_chainr.comp.
+ */
+
+#define NOC 16
+#define LWS 256
+#define CH  32
+#define NTAP_MAX 25
+
+layout(local_size_x = LWS, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer Act  { uint act[];  };
+layout(std430, binding = 1) readonly buffer Wt   { int wT[];    };
+layout(std430, binding = 2) readonly buffer Bq   { int bq[];    };
+layout(std430, binding = 3) readonly buffer Ml   { uint mult[]; };
+layout(std430, binding = 4) readonly buffer Rs   { float resid[]; };
+layout(std430, binding = 5) writeonly buffer Out { float dst[]; };
+
+layout(push_constant) uniform P {
+    int cin, cout, H, W, k, wp;
+    int relu;
+    int has_resid;
+    float out_scale;
+} pc;
+
+shared int wsh[NTAP_MAX * CH * NOC];
+
+int requant(int a, int o)
+{
+    uint ml = mult[2 * o], mh = mult[2 * o + 1];
+    bool neg = a < 0;
+    uint mag = uint(neg ? -a : a);
+    uint hi, lo;
+    umulExtended(mag, ml, hi, lo);
+    hi += mag * mh;
+
+    if (neg) {
+        lo = ~lo + 1u;
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+    }
+    uint add = 0x40000000u - (lo >> 31);
+    uint sum = lo + add;
+    lo = sum;
+    hi += (sum < add) ? 1u : 0u;
+
+    int r = int((hi << 1) | (lo >> 31));
+    return min(max(r, -127), 127);
+}
+
+/* store one shuffled output pixel; S must be a literal to keep acc static */
+#define SHUFFLE(OY, OX, S)                                                   \
+    do {                                                                     \
+        int oy_ = (OY), ox_ = (OX);                                          \
+        if (oy_ >= 0 && oy_ < oh && ox_ >= 0 && ox_ < ow) {                  \
+            int oidx_ = oy_ * ow + ox_;                                      \
+            for (int t_ = 0; t_ < 4; t_++) {                                 \
+                int c_ = grp * 4 + t_;                                       \
+                if (c_ < och) {                                              \
+                    int o_ = o0 + 4 * t_ + (S);                              \
+                    float f_ = float(requant(acc[4 * t_ + (S)] + bq[o_], o_)) \
+                               * pc.out_scale;                               \
+                    if (pc.relu != 0 && f_ < 0.0f)                           \
+                        f_ = 0.0f;                                           \
+                    if (pc.has_resid != 0)                                   \
+                        f_ += resid[c_ * plane + oidx_];                     \
+                    dst[c_ * plane + oidx_] = f_;                            \
+                }                                                            \
+            }                                                                \
+        }                                                                    \
+    } while (false)
+
+void main()
+{
+    int lid = int(gl_LocalInvocationID.x);
+    int idx = int(gl_WorkGroupID.x) * LWS + lid;
+    int grp = int(gl_WorkGroupID.y);
+    int o0 = grp * NOC;
+
+    int nob = min(NOC, pc.cout - o0);
+    int k = pc.k;
+    int ntap = k * k;
+    int nw = pc.cin >> 2;
+
+    int oh = 2 * pc.H, ow = 2 * pc.W;
+    int plane = oh * ow;
+    int och = pc.cout >> 2;
+
+    /* one invocation per source pixel; the ring of unused threads is simply
+     * not dispatched (the destination here has no halo) */
+    bool live = idx < pc.H * pc.W;
+    int sy = live ? idx / pc.W : 0;
+    int sx = live ? idx - sy * pc.W : 0;
+
+    int acc[NOC];
+    for (int j = 0; j < NOC; j++)
+        acc[j] = 0;
+
+    for (int cb = 0; cb < pc.cin; cb += CH) {
+        int chn = min(CH, pc.cin - cb);
+        for (int i = lid; i < ntap * CH * NOC; i += LWS) {
+            int j = i % NOC;
+            int t = (i / NOC) % CH;
+            int tap = i / (NOC * CH);
+            bool ok = j < nob && t < chn && tap < ntap;
+            wsh[i] = ok ? wT[(tap * pc.cout + o0 + j) * pc.cin + cb + t] : 0;
+        }
+        barrier();
+        if (live) {
+            int nwc = chn >> 2;
+            for (int ky = 0; ky < k; ky++) {
+                int row = (sy + ky) * pc.wp + sx;
+                for (int kx = 0; kx < k; kx++) {
+                    int pbase = (row + kx) * nw + (cb >> 2);
+                    int tap = ky * k + kx;
+                    for (int w = 0; w < nwc; w++) {
+                        uint word = act[pbase + w];
+                        int c0 = w * 4;
+                        int a0 = int(word & 0xFFu);
+                        int a1 = int((word >> 8) & 0xFFu);
+                        int a2 = int((word >> 16) & 0xFFu);
+                        int a3 = int((word >> 24) & 0xFFu);
+                        int b = (tap * CH + c0) * NOC;
+                        for (int j = 0; j < NOC; j++)
+                            acc[j] += a0 * wsh[b + j]
+                                    + a1 * wsh[b + NOC + j]
+                                    + a2 * wsh[b + 2 * NOC + j]
+                                    + a3 * wsh[b + 3 * NOC + j];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (!live)
+        return;
+
+    SHUFFLE(2 * sy + 0, 2 * sx + 0, 0);
+    SHUFFLE(2 * sy + 0, 2 * sx + 1, 1);
+    SHUFFLE(2 * sy + 1, 2 * sx + 0, 2);
+    SHUFFLE(2 * sy + 1, 2 * sx + 1, 3);
+}

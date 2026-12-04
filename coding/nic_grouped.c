@@ -761,7 +761,31 @@ grouped_synthesize(const struct nic_model *m, float *y_hat, int yh, int yw,
      * synthesize() does: sub-pixel stages and residual bodies in int8 (the
      * residual add is the one float op), the Swin blocks in float.  Files from
      * before g_s was integerised have no gss/gsr tensors and fall through to
-     * the float primitives. */
+     * the float primitives.
+     *
+     * The whole sequence is one GPU pipeline when the GPU can take it: these
+     * 13 chains each used to upload their float input and read theirs back,
+     * which at 384x256x128 is a 50 MB round trip per residual block.  The
+     * fallback below is the per-chain path, kept for the CPU build and for
+     * shapes the pipeline declines. */
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+    {
+        static int no_pipe = -1;
+        if (no_pipe < 0)
+            no_pipe = getenv("NIC_NO_GSPIPE") != NULL;
+        if (m->has_int_net && m->int_net.has_gs >= 2 && !no_pipe) {
+            int oh, ow;
+            float *gz = NULL;
+            if (vk_nic_run_gs(&m->int_net, cur, H, W, &gz, &oh, &ow) == 0 && gz) {
+                free(cur);
+                cur = gz;
+                H = oh;
+                W = ow;
+                goto crop;
+            }
+        }
+    }
+#endif
     for (int st = 0; st < 4; st++) {
         float *up;
         if (m->has_int_net && m->int_net.has_gs) {
@@ -814,6 +838,9 @@ grouped_synthesize(const struct nic_model *m, float *y_hat, int yh, int yw,
                 }
             }
     }
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+crop:
+#endif
     {
         size_t plane = (size_t)H * W;
         for (uint32_t r = 0; r < height; r++)

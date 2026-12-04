@@ -936,6 +936,25 @@ float *
 nic_int_run(const struct nic_int_chain *ch, const float *in, int H, int W,
             int *outH, int *outW)
 {
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+    /* Keep a whole chain resident on the GPU: one upload, one readback, no
+     * per-layer host round trip.  The small maps (the z-resolution chains) are
+     * dispatch-bound, so they stay on the CPU - the same threshold conv_int
+     * uses for a single layer.  NIC_NO_CHAIN forces the host path, for A/B
+     * correctness checks. */
+    static int no_chain = -1;
+    if (no_chain < 0)
+        no_chain = getenv("NIC_NO_CHAIN") != NULL;
+    if (!no_chain && (size_t)H * W >= 4096 && vk_nic_available() == 1) {
+        float *o = NULL;
+        int oh, ow;
+        if (vk_nic_chain(ch, in, H, W, &o, &oh, &ow) == 0) {
+            *outH = oh;
+            *outW = ow;
+            return o;
+        }
+    }
+#endif
     size_t n = (size_t)H * W * (ch->layer[0].cin);
     int8_t *cur = malloc(n);
     float *out = NULL;

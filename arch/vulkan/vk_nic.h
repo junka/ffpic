@@ -18,6 +18,8 @@ extern "C" {
  * Returns 0 when the layer ran, a negative errno when the GPU path is
  * unavailable or declined this shape; the caller then runs the CPU kernel.
  */
+struct nic_int_chain;
+
 int vk_nic_available(void);
 
 /* act:  planar int8, cin x H x W
@@ -54,6 +56,31 @@ int vk_nic_gemm(const float *x, int cin, const float *w, const float *bias,
  */
 int vk_nic_fconv(const float *in, int cin, int H, int W, const float *w,
                  const float *bias, int cout, int k, float *out);
+
+/* Run a whole int8 chain with the activation resident on the GPU: one upload
+ * of the quantised input, one upload of each layer's weights (a few KB), and
+ * one readback of the float output.  coding/nic_int.c's nic_int_run instead
+ * round-trips the activation through the host for every layer.
+ *
+ * Returns 0 and fills *out (a malloc'd float buffer of *outH x *outW x cout)
+ * when it ran; a negative errno when the GPU cannot take this chain, in which
+ * case the caller must use the CPU path.
+ */
+int vk_nic_chain(const struct nic_int_chain *ch, const float *in, int H, int W,
+                 float **out, int *outH, int *outW);
+
+/* Run the whole g_s half of arch 2 as one GPU pipeline: every int8 chain from
+ * gs_sub[0] through gs_sub[3], including the residual bodies between them,
+ * recorded into a single command buffer.  The only host round trip is the
+ * input quantisation; the output is read back once.
+ *
+ * Returns 0 and fills *out (planar float, *outH x *outW x cout), or a negative
+ * errno when the GPU path cannot take it, in which case the caller uses the
+ * per-chain path in nic_grouped.c.
+ */
+struct nic_int_net;
+int vk_nic_run_gs(const struct nic_int_net *net, const float *in, int H, int W,
+                  float **out, int *outH, int *outW);
 
 void vk_nic_uninit(void);
 

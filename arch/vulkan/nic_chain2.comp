@@ -1,0 +1,182 @@
+#version 450
+
+/* int8 NHWC convolution with the layer boundary fused in: sub-pixel stages.
+ *
+ * Same kernel as nic_chain.comp except for the indexing after the reduction.
+ * PixelShuffle(2) turns conv channel 4c+s at source pixel (y,x) into channel c
+ * at output pixel (2y+i, 2x+j), s = 2i+j.  Dispatching per *source* pixel, as
+ * the plain conv does, keeps the two things the naive per-output-pixel form
+ * lost: the 3x3 input window is loaded once per source pixel instead of four
+ * times, and one weight tile serves every shuffle of it.
+ *
+ * The source dispatch carries a one-pixel ring: output pixel ox maps to source
+ * ox>>1, so a halo of up to two output pixels is still covered by source
+ * -1 or W (the largest destination halo in the model is k/2 = 2).  Ring
+ * threads write the halo value only.
+ *
+ * in:   padded unsigned (a+128) NHWC int8, cin channels per pixel
+ * out:  padded NHWC int8 words, 2H x 2W x cout/4 channels
+ *
+ * One invocation owns one source pixel and 16 conv channels; each of the
+ * shuffles writes one packed word (four output channels c = 4grp+t).
+ */
+
+#define NOC 16
+#define LWS 256
+#define CH  32
+#define NTAP_MAX 25
+
+layout(local_size_x = LWS, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer Act { uint act[]; };
+layout(std430, binding = 1) readonly buffer Wt  { int wT[];   };
+layout(std430, binding = 2) readonly buffer Bq  { int bq[];   };
+layout(std430, binding = 3) writeonly buffer Out { uint dst[]; };
+layout(std430, binding = 4) readonly buffer Ml  { uint mult[]; };
+
+layout(push_constant) uniform P {
+    int cin, cout, H, W, k, wp;
+    int dw;      /* padded destination width */
+    int dpad;    /* destination halo */
+    int subpel;  /* unused here; the layout is shared with nic_chain.comp */
+    int uns;     /* store a+128, the unsigned form the next conv reads */
+} pc;
+
+shared int wsh[NTAP_MAX * CH * NOC];
+
+int requant(int a, int o)
+{
+    uint ml = mult[2 * o], mh = mult[2 * o + 1];
+    bool neg = a < 0;
+    uint mag = uint(neg ? -a : a);
+    uint hi, lo;
+    umulExtended(mag, ml, hi, lo);
+    hi += mag * mh;
+
+    if (neg) {
+        lo = ~lo + 1u;
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+    }
+    uint add = 0x40000000u - (lo >> 31);
+    uint sum = lo + add;
+    lo = sum;
+    hi += (sum < add) ? 1u : 0u;
+
+    int r = int((hi << 1) | (lo >> 31));
+    return min(max(r, -127), 127);
+}
+
+uint quant(int q)
+{
+    return mult[2 * pc.cout + uint(q + 127)];
+}
+
+/* store one shuffled output pixel; S must be a literal so acc[4*t+S] stays a
+ * static index (a dynamic one would spill the accumulators) */
+#define PACK_PIXEL(OY, OX, S)                                                \
+    do {                                                                     \
+        int oy_ = (OY), ox_ = (OX);                                          \
+        if (oy_ >= -pad && oy_ < oh + pad && ox_ >= -pad && ox_ < ow + pad) {\
+            uint word_ = 0u;                                                 \
+            for (int t_ = 0; t_ < 4; t_++) {                                 \
+                int c_ = grp * 4 + t_;                                       \
+                uint v_ = uint(padval);                                      \
+                if (c_ < och) {                                              \
+                    int o_ = o0 + 4 * t_ + (S);                              \
+                    v_ = quant(requant(acc[4 * t_ + (S)] + bq[o_], o_));     \
+                }                                                            \
+                word_ |= v_ << (8 * t_);                                     \
+            }                                                                \
+            dst[((oy_ + pad) * pw + (ox_ + pad)) * wpix + grp] = word_;       \
+        }                                                                    \
+    } while (false)
+
+void main()
+{
+    int lid = int(gl_LocalInvocationID.x);
+    int idx = int(gl_WorkGroupID.x) * LWS + lid;
+    int grp = int(gl_WorkGroupID.y);
+    int o0 = grp * NOC;
+    int pad = pc.dpad;
+    int padval = pc.uns != 0 ? 128 : 0;
+
+    int oh = 2 * pc.H, ow = 2 * pc.W;
+    int ph = oh + 2 * pad, pw = pc.dw;
+
+    int nob = min(NOC, pc.cout - o0);
+    int k = pc.k;
+    int ntap = k * k;
+    int nw = pc.cin >> 2;
+
+    /* source plane plus the one-pixel ring the destination halo needs */
+    int sh = pc.H + 2, sw = pc.W + 2;
+    bool live = idx < sh * sw;
+    int sy = live ? idx / sw - 1 : 0;
+    int sx = live ? idx - (idx / sw) * sw - 1 : 0;
+    bool src = live && sy >= 0 && sy < pc.H && sx >= 0 && sx < pc.W;
+
+    int acc[NOC];
+    for (int j = 0; j < NOC; j++)
+        acc[j] = 0;
+
+    for (int cb = 0; cb < pc.cin; cb += CH) {
+        int chn = min(CH, pc.cin - cb);
+        for (int i = lid; i < ntap * CH * NOC; i += LWS) {
+            int j = i % NOC;
+            int t = (i / NOC) % CH;
+            int tap = i / (NOC * CH);
+            bool ok = j < nob && t < chn && tap < ntap;
+            wsh[i] = ok ? wT[(tap * pc.cout + o0 + j) * pc.cin + cb + t] : 0;
+        }
+        barrier();
+        if (src) {
+            int nwc = chn >> 2;
+            for (int ky = 0; ky < k; ky++) {
+                int row = (sy + ky) * pc.wp + sx;
+                for (int kx = 0; kx < k; kx++) {
+                    int pbase = (row + kx) * nw + (cb >> 2);
+                    int tap = ky * k + kx;
+                    for (int w = 0; w < nwc; w++) {
+                        uint word = act[pbase + w];
+                        int c0 = w * 4;
+                        int a0 = int(word & 0xFFu);
+                        int a1 = int((word >> 8) & 0xFFu);
+                        int a2 = int((word >> 16) & 0xFFu);
+                        int a3 = int((word >> 24) & 0xFFu);
+                        int b = (tap * CH + c0) * NOC;
+                        for (int j = 0; j < NOC; j++)
+                            acc[j] += a0 * wsh[b + j]
+                                    + a1 * wsh[b + NOC + j]
+                                    + a2 * wsh[b + 2 * NOC + j]
+                                    + a3 * wsh[b + 3 * NOC + j];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (!live)
+        return;
+
+    int och = pc.cout >> 2;                 /* channels after the shuffle */
+    int wpix = (och + 3) >> 2;              /* packed words per pixel */
+
+    if (!src) {
+        /* ring thread: every output pixel it owns is halo */
+        uint halo = uint(padval) * 0x01010101u;
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++) {
+                int oy = 2 * sy + i, ox = 2 * sx + j;
+                if (oy >= -pad && oy < oh + pad &&
+                    ox >= -pad && ox < ow + pad)
+                    dst[((oy + pad) * pw + (ox + pad)) * wpix + grp] = halo;
+            }
+        return;
+    }
+
+    PACK_PIXEL(2 * sy + 0, 2 * sx + 0, 0);
+    PACK_PIXEL(2 * sy + 0, 2 * sx + 1, 1);
+    PACK_PIXEL(2 * sy + 1, 2 * sx + 0, 2);
+    PACK_PIXEL(2 * sy + 1, 2 * sx + 1, 3);
+}

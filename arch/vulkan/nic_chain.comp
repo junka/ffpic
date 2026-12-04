@@ -1,0 +1,202 @@
+#version 450
+
+/* int8 NHWC convolution with the layer boundary fused in: plain layers.
+ *
+ * Same accumulation as nic_conv.comp (the plain single-layer kernel, kept
+ * separate because vk_nic_conv still returns int32 accumulators), but in the
+ * same dispatch it also performs the between-layer step of coding/nic_int.c:
+ *
+ *   requantise   acc * mult, round half to even at bit 31, clamp to +-127
+ *   dequantise   (float)q * out_scale
+ *   ReLU         when the layer asks for it
+ *   quantise     rintf(v / next_in_scale), clamp to +-127
+ *   pack         four channels per word, plus the halo
+ *
+ * A separate boundary dispatch used to write and then re-read a full int32
+ * accumulator plane - four times the bytes of the int8 it produced - and on
+ * this class of GPU that pass cost more than the convolution itself.
+ *
+ * The dequantise/ReLU/quantise chain is a 256-entry table computed on the host
+ * (see vk_nic.c): the driver's float divide is not always correctly rounded,
+ * and a quotient landing exactly on k+0.5 cost 325 bytes of one real block
+ * when it ran here.  The table sits right after the 2*cout multiplier halves.
+ *
+ * The dispatch covers the padded destination, so the halo is written by the
+ * border invocations of this same kernel.  That has to be on the GPU: with two
+ * ping-pong activation buffers the destination is the previous layer's input,
+ * which is already recorded but not yet executed, so a host memset would
+ * destroy it.
+ *
+ * in:   padded unsigned (a+128) NHWC int8, cin channels per pixel
+ * out:  padded NHWC int8 words for the next conv
+ *
+ * One invocation owns one destination pixel and 16 output channels (four
+ * packed words).  The sub-pixel stages use nic_chain2.comp, which dispatches
+ * per source pixel so the four shuffled outputs share one reduction.
+ *
+ * Every loop bound is a compile-time constant.  An earlier version looped to
+ * a runtime `nob` and indexed acc[j]; that bound kept the compiler from
+ * unrolling, so the accumulators landed in local memory and the kernel ran
+ * 3x slower than the same code with static bounds.
+ *
+ * Weights travel as int32 (widened by the host once per layer) because Vulkan
+ * has no portable signed-byte addressing.
+ */
+
+#define NOC 16
+#define LWS 256
+#define CH  32                 /* channels staged per shared-memory tile */
+#define NTAP_MAX 25            /* 5x5, the largest kernel the model uses */
+
+layout(local_size_x = LWS, local_size_y = 1) in;
+
+layout(std430, binding = 0) readonly buffer Act { uint act[]; };  /* packed 4 bytes */
+layout(std430, binding = 1) readonly buffer Wt  { int wT[];   };
+layout(std430, binding = 2) readonly buffer Bq  { int bq[];   };
+layout(std430, binding = 3) writeonly buffer Out { uint dst[]; }; /* packed NHWC int8 */
+layout(std430, binding = 4) readonly buffer Ml  { uint mult[]; }; /* scales + quant table */
+
+layout(push_constant) uniform P {
+    int cin, cout, H, W, k, wp;
+    int dw;      /* padded destination width */
+    int dpad;    /* destination halo */
+    int subpel;  /* unused here; the layout is shared with nic_chain2.comp */
+    int uns;     /* store a+128, the unsigned form the next conv reads */
+} pc;
+
+/* [tap][channel-in-tile][output]: the innermost index is what every thread in
+ * the group reads at the same time, so it broadcasts instead of conflicting. */
+shared int wsh[NTAP_MAX * CH * NOC];
+
+/* int32 accumulator * int64 multiplier, as 32-bit pieces.  Mirrors requant()
+ * in coding/nic_int.c: v = acc * mult; q = (v + 2^30 - ((v>>31)&1)) >> 31.
+ * The driver will not execute a shader that uses the int64 extension, so the
+ * 64-bit product is assembled with umulExtended. */
+int requant(int a, int o)
+{
+    uint ml = mult[2 * o], mh = mult[2 * o + 1];
+    bool neg = a < 0;
+    uint mag = uint(neg ? -a : a);
+    uint hi, lo;
+    umulExtended(mag, ml, hi, lo);
+    hi += mag * mh;
+
+    if (neg) {
+        lo = ~lo + 1u;
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+    }
+    uint add = 0x40000000u - (lo >> 31);
+    uint sum = lo + add;
+    lo = sum;
+    hi += (sum < add) ? 1u : 0u;
+
+    int r = int((hi << 1) | (lo >> 31));
+    return min(max(r, -127), 127);
+}
+
+uint quant(int q)
+{
+    return mult[2 * pc.cout + uint(q + 127)];
+}
+
+void main()
+{
+    int lid = int(gl_LocalInvocationID.x);
+    int idx = int(gl_WorkGroupID.x) * LWS + lid;
+    int grp = int(gl_WorkGroupID.y);      /* 16-channel block, four words */
+    int o0 = grp * NOC;
+    int pad = pc.dpad;
+    int padval = pc.uns != 0 ? 128 : 0;
+
+    int ph = pc.H + 2 * pad, pw = pc.dw;
+
+    int nob = min(NOC, pc.cout - o0);
+    int k = pc.k;
+    int ntap = k * k;
+    int nw = pc.cin >> 2;              /* packed words per pixel per tap */
+
+    /* the dispatch covers the padded destination; border invocations only
+     * write the halo value, and the tail of the last workgroup does nothing */
+    bool live = idx < ph * pw;
+    int py = live ? idx / pw : 0;
+    int px = live ? idx - py * pw : 0;
+    int y = py - pad, x = px - pad;
+    bool inside = live && y >= 0 && y < pc.H && x >= 0 && x < pc.W;
+
+    int acc[NOC];
+    for (int j = 0; j < NOC; j++)
+        acc[j] = 0;
+
+    for (int cb = 0; cb < pc.cin; cb += CH) {
+        int chn = min(CH, pc.cin - cb);
+        /* stage this channel tile for all taps and these output channels.
+         * Channels past the end of the tile (the last, partial one) are left
+         * as zero weights so the compute loop can stay static. */
+        for (int i = lid; i < ntap * CH * NOC; i += LWS) {
+            int j = i % NOC;
+            int t = (i / NOC) % CH;
+            int tap = i / (NOC * CH);
+            bool ok = j < nob && t < chn && tap < ntap;
+            wsh[i] = ok ? wT[(tap * pc.cout + o0 + j) * pc.cin + cb + t] : 0;
+        }
+        barrier();
+        if (inside) {
+            int nwc = chn >> 2;
+            for (int ky = 0; ky < k; ky++) {
+                int row = (y + ky) * pc.wp + x;
+                for (int kx = 0; kx < k; kx++) {
+                    int pbase = (row + kx) * nw + (cb >> 2);
+                    int tap = ky * k + kx;
+                    for (int w = 0; w < nwc; w++) {
+                        uint word = act[pbase + w];
+                        int c0 = w * 4;
+                        int a0 = int(word & 0xFFu);
+                        int a1 = int((word >> 8) & 0xFFu);
+                        int a2 = int((word >> 16) & 0xFFu);
+                        int a3 = int((word >> 24) & 0xFFu);
+                        int b = (tap * CH + c0) * NOC;
+                        for (int j = 0; j < NOC; j++)
+                            acc[j] += a0 * wsh[b + j]
+                                    + a1 * wsh[b + NOC + j]
+                                    + a2 * wsh[b + 2 * NOC + j]
+                                    + a3 * wsh[b + 3 * NOC + j];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (!live)
+        return;
+
+    int cw = (pc.cout + 3) >> 2;      /* words per pixel */
+
+    if (!inside) {
+        uint halo = uint(padval) * 0x01010101u;
+        int base = (py * pw + px) * cw;
+        for (int w4 = 0; w4 < 4; w4++)
+            if (grp * 4 + w4 < cw)
+                dst[base + grp * 4 + w4] = halo;
+        return;
+    }
+
+    /* four channels of this pixel per word, in the padded NHWC layout the
+     * next conv kernel reads */
+    for (int w4 = 0; w4 < 4; w4++) {
+        int wi = grp * 4 + w4;
+        if (wi >= cw)
+            break;
+        uint word = 0u;
+        for (int j = 0; j < 4; j++) {
+            int o = o0 + 4 * w4 + j;
+            uint v = uint(padval);
+            if (o < pc.cout) {
+                int q = requant(acc[4 * w4 + j] + bq[o], o);
+                v = quant(q);
+            }
+            word |= v << (8 * j);
+        }
+        dst[(py * pw + px) * cw + wi] = word;
+    }
+}

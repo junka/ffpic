@@ -42,13 +42,35 @@ layout(std430, binding = 0) readonly buffer X  { float xs[];    };  /* NB x cin 
 layout(std430, binding = 1) readonly buffer Wt { float ws[];    };  /* cout x cin */
 layout(std430, binding = 2) readonly buffer Bs { float bs[];    };  /* cout */
 layout(std430, binding = 3) writeonly buffer Y { float ys[];    };  /* NB x cout */
+layout(std430, binding = 4) readonly buffer Ax { float axs[];   };  /* NB x cout, epilogue */
 
 layout(push_constant) uniform P {
     int cin, cout, nb;
+    /* 0 none, 1 GELU, 2 residual add, 3 both; bit 2 addresses `axs` and `ys`
+     * channel-major (o * nb + b) instead of row-major (b * cout + o), which
+     * lets the residual be the decoder's planar float tensor with no
+     * transpose around the call */
+    int epi;
 } pc;
 
 shared float xs_[BM][BK];
 shared float ws_[BN][BK];
+
+/* GELU, tanh-free: 0.5 x (1 + erf(x / sqrt(2))).  GLSL has no erf, so this is
+ * Abramowitz & Stegun 7.1.26 evaluated in float - max error 4.8e-7 against
+ * glibc's erff, which is about 2 ulp of a typical GELU output.  The C path
+ * calls erff; the difference is far below what the decoder's requantiser can
+ * resolve, but this epilogue is therefore not bit-exact. */
+float gelu(float x)
+{
+    float a = abs(x * 0.70710678);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float y = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 +
+              t * (-1.453152027 + t * 1.061405429))));
+    float e = 1.0 - y * exp(-a * a);
+    float r = x < 0.0 ? -e : e;      /* erf(x / sqrt 2), odd */
+    return 0.5 * x * (1.0 + r);
+}
 
 void main()
 {
@@ -97,14 +119,30 @@ void main()
         barrier();
     }
 
+    /* the epilogue acts where the C code acts: GELU on the w1 output before it
+     * becomes the w2 input, the residual add after the w2 projection.  Both
+     * are applied per element, so folding them here changes no other value. */
+    bool planar = (pc.epi & 4) != 0;
     for (int r = 0; r < TM; r++) {
         int b = b0 + ty0 + r;
         if (b >= pc.nb)
             continue;
         for (int c = 0; c < TN; c++) {
             int o = o0 + tx0 + c;
-            if (o < pc.cout)
-                ys[b * pc.cout + o] = acc[r][c];
+            if (o >= pc.cout)
+                continue;
+            float v = acc[r][c];
+            if ((pc.epi & 1) != 0)
+                v = gelu(v);
+            float w = v;
+            if ((pc.epi & 2) != 0) {
+                float e = planar ? axs[o * pc.nb + b] : axs[b * pc.cout + o];
+                w = e + v;
+            }
+            if (planar)
+                ys[o * pc.nb + b] = w;
+            else
+                ys[b * pc.cout + o] = w;
         }
     }
 }

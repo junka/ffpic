@@ -45,6 +45,23 @@ int vk_nic_conv(const int8_t *act, int cin, int H, int W,
 int vk_nic_gemm(const float *x, int cin, const float *w, const float *bias,
                 int cout, float *y, int nb);
 
+/* The same GEMM with an epilogue applied to each output element:
+ *   epi bit 0: v = gelu(v)                  (the w1 projection's output)
+ *   epi bit 1: v = extra[row][o] + v        (the residual add on w2)
+ *
+ * The epilogue folds into the GEMM's store, so it costs no extra dispatch and
+ * no host round trip - which is the only reason to run gelu or the residual on
+ * the GPU at all.  The GELU differs from the C erff by about 2 ulp; the
+ * residual add is bit-identical.  `extra` is read only when bit 1 is set and
+ * may be NULL otherwise.
+ *
+ * The result of epi == 0 is bit-identical to vk_nic_gemm and to the C
+ * linear(); epi == 2 is bit-identical to the C add (both round v + extra
+ * once).  epi == 1 or 3 carries the GELU approximation.
+ */
+int vk_nic_gemm_epi(const float *x, int cin, const float *w, const float *bias,
+                    int cout, const float *extra, float *y, int nb, int epi);
+
 /* Float convolution for the g_s stages, bit-identical to nic_common.c
  * conv2d_scalar: the reduction walks channel c outer, tap inner, with one
  * accumulator per output element and no FMA contraction on either side.

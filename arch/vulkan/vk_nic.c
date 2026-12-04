@@ -909,6 +909,13 @@ int
 vk_nic_gemm(const float *x, int cin, const float *w, const float *bias,
             int cout, float *y, int nb)
 {
+    return vk_nic_gemm_epi(x, cin, w, bias, cout, NULL, y, nb, 0);
+}
+
+int
+vk_nic_gemm_epi(const float *x, int cin, const float *w, const float *bias,
+                int cout, const float *extra, float *y, int nb, int epi)
+{
     if (vk_nic_available() != 1)
         return -ENODEV;
     if (cin <= 0 || cout <= 0 || nb <= 0)
@@ -916,6 +923,8 @@ vk_nic_gemm(const float *x, int cin, const float *w, const float *bias,
     /* the reduce loop is a plain ascending sum, so a 0-length reduction is
      * just the bias; nothing to gain from the round trip */
     if (cin < 16)
+        return -EINVAL;
+    if ((epi & 2) && !extra)
         return -EINVAL;
 
     if (!g.bufs) {
@@ -932,17 +941,19 @@ vk_nic_gemm(const float *x, int cin, const float *w, const float *bias,
 
     /* every kernel's descriptor set carries all six bindings so one pool
      * serves them all; a kernel that does not read a slot still needs a valid
-     * buffer there */
+     * buffer there.  vb[4] is the epilogue's residual source. */
     if (buf_ensure(&vb[0], xbytes, 0) != 0 ||
         buf_ensure(&vb[1], wbytes, 0) != 0 ||
         buf_ensure(&vb[2], bbytes, 0) != 0 ||
         buf_ensure(&vb[3], ybytes, 1) != 0 ||
-        buf_ensure(&vb[4], 16, 0) != 0 ||
+        buf_ensure(&vb[4], (epi & 2) ? ybytes : 16, 0) != 0 ||
         buf_ensure(&vb[5], 16, 0) != 0)
         return -ENOMEM;
     memcpy(vb[0].map, x, xbytes);
     memcpy(vb[1].map, w, wbytes);
     memcpy(vb[2].map, bias, bbytes);
+    if (epi & 2)
+        memcpy(vb[4].map, extra, ybytes);
 
     VkDescriptorBufferInfo bi[VK_MAX_BUF];
     VkWriteDescriptorSet wd[VK_MAX_BUF] = {0};
@@ -959,7 +970,7 @@ vk_nic_gemm(const float *x, int cin, const float *w, const float *bias,
     }
     vkUpdateDescriptorSets(g.device, VK_MAX_BUF, wd, 0, NULL);
 
-    struct { int32_t cin, cout, nb; } pc = { cin, cout, nb };
+    struct { int32_t cin, cout, nb, epi; } pc = { cin, cout, nb, epi };
     VkCommandBufferBeginInfo cbi = {0};
     cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;

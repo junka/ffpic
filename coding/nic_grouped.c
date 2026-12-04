@@ -764,9 +764,8 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
         memcpy(nrm, t, plane * C * sizeof(float));
         layer_norm(nrm, C, H, W, s->n2w, s->n2b);
         /* The MLP sees every pixel, so the two projections batch over the
-         * whole map; gelu stays in C because erff is glibc's, and the GPU's
-         * exp/erf approximations would move the last bit.  The per-pixel form
-         * below is kept as the fallback and is what ran before. */
+         * whole map.  The per-pixel form below is the fallback for a tiny map
+         * and is what ran before the batch. */
         if ((size_t)plane >= 1024) {
             size_t rows = plane;
             float *tin = malloc(rows * dim * sizeof(float));
@@ -781,13 +780,44 @@ swin_forward(const struct nic_swin *s, const float *xin, int C, int H, int W, in
             for (size_t px = 0; px < rows; px++)
                 for (int c = 0; c < dim; c++)
                     tin[px * dim + c] = nrm[(size_t)c * plane + px];
-            linear_batch(s->w1, s->b1, tin, dim, tmid, 2 * dim, (int)rows);
-            for (size_t i = 0; i < rows * 2 * dim; i++)
-                tmid[i] = gelu(tmid[i]);
-            linear_batch(s->w2, s->b2, tmid, 2 * dim, tout, dim, (int)rows);
-            for (size_t px = 0; px < rows; px++)
-                for (int c = 0; c < dim; c++)
-                    t[(size_t)c * plane + px] += tout[px * dim + c];
+            /* The GELU and the residual add run as the GEMMs' epilogues,
+             * which is the whole reason to put them on the GPU: folding them
+             * into the store costs no extra dispatch and no round trip, where
+             * a standalone GELU kernel would upload and download 2.4 MB
+             * twice.  The w1 projection writes row-major into tmid with the
+             * GELU already applied (row-major because tmid is the w2 input),
+             * and the w2 projection reads t's planar residual, adds, and
+             * stores planar back into t.
+             *
+             * The residual add is exact - both sides round e + v once.  The
+             * GELU uses the shader's A&S erf, about 2 ulp from the C erff;
+             * NIC_NO_VULKAN, or a shape the GEMM declines, keeps the host
+             * loops that call erff. */
+            int gpu_mlp = 0;
+#if defined(FFPIC_HAVE_VULKAN_NIC)
+            {
+                static int eoff = -1;
+                if (eoff < 0)
+                    eoff = getenv("NIC_NO_VULKAN") != NULL;
+                gpu_mlp = !eoff && dim >= 16 &&
+                    /* w1's output is the w2 input, and the GEMM reads its x
+                     * row-major, so the GELU epilogue writes row-major too -
+                     * only the final store (the residual into t) is planar */
+                    vk_nic_gemm_epi(tin, dim, s->w1, s->b1, 2 * dim, NULL,
+                                    tmid, (int)rows, 1) == 0 &&
+                    vk_nic_gemm_epi(tmid, 2 * dim, s->w2, s->b2, dim, t, t,
+                                    (int)rows, 2 | 4) == 0;
+            }
+#endif
+            if (!gpu_mlp) {
+                linear_batch(s->w1, s->b1, tin, dim, tmid, 2 * dim, (int)rows);
+                for (size_t i = 0; i < rows * 2 * dim; i++)
+                    tmid[i] = gelu(tmid[i]);
+                linear_batch(s->w2, s->b2, tmid, 2 * dim, tout, dim, (int)rows);
+                for (size_t px = 0; px < rows; px++)
+                    for (int c = 0; c < dim; c++)
+                        t[(size_t)c * plane + px] += tout[px * dim + c];
+            }
             free(tin); free(tmid); free(tout);
         } else {
             for (size_t px = 0; px < plane; px++) {
